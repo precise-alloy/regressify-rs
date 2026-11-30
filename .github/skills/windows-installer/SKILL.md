@@ -40,9 +40,18 @@ description: 'Use when changing Inno Setup packaging, Windows installer versions
    must follow actual wizard visibility; failure dialogs retain their silent guard.
 1. `ExecAndLogOutput` callback Error means capture failure/limit, not stderr. Normal
    Chromium progress uses stderr; do not remove error checks to display progress.
-1. Preserve user data on upgrade/uninstall. Smoke tests must refuse an existing
-   app registration, shell integration or PATH ownership record; never bypass
-   these guards on this machine.
+1. The `analytics` task (checked by default) maps to the opt-out marker
+   `{localappdata}\regressify\analytics-disabled`, the only stored choice; the desktop
+   About toggle and install.sh change it too. Keep `UsePreviousTasks=no`. Interactive
+   setup starts the task from the marker unless `/TASKS` or `/MERGETASKS` chose, and
+   applies both ways; silent setup (including in-app updates) never removes it and
+   creates it only for `/MERGETASKS=!analytics`. A failed write after files and PATH are
+   committed warns and continues instead of raising. Keep the path in sync with
+   `analytics::opt_out_marker` ([product analytics](../product-analytics/SKILL.md)).
+1. Preserve user data on upgrade/uninstall. The one deliberate exception is
+   `[UninstallDelete]`: the analytics marker (whoever created it) and its folder if
+   empty. Smoke tests must refuse an existing app registration, shell integration,
+   PATH ownership record or analytics marker; never bypass these guards on this machine.
 1. Inno's first-phase uninstaller exits before second-phase PATH cleanup completes.
    Use the smoke helper's bounded `Start-Process -Wait` process-tree wait, not only
    `Process.WaitForExit`. Keep timeout child cleanup and the fixture uninstall log.
@@ -75,6 +84,6 @@ the isolated fixture value before seeding a `REG_SZ` test case.
 
 ## Maintain
 
-Update [desktop docs](../../../docs/desktop.md), release tests, and this skill.
+Update [desktop docs](../../../docs/desktop.md), [install docs](../../../website/src/content/docs/docs/desktop-app/install.md), release tests, and this skill.
 Comment silent-mode/platform workarounds and verify fresh install, upgrade,
 uninstall, running-app rejection, shell paths, and offline preparation failure.

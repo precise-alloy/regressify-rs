@@ -30,6 +30,9 @@ DefaultDirName={localappdata}\Programs\Regressify
 DefaultGroupName=Regressify
 UsePreviousAppDir=no
 UsePreviousGroup=no
+; The analytics marker is the only stored choice (the desktop app can change it too), so a
+; remembered task selection must never override it.
+UsePreviousTasks=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -54,6 +57,11 @@ SetupLogging=yes
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\regressify-desktop.exe
 
+[Tasks]
+; Visible setup starts from the current marker (checked when absent) and applies the result.
+; Silent setup never removes the marker; /MERGETASKS="!analytics" records an opt-out.
+Name: "analytics"; Description: "Send anonymous usage data to help improve Regressify"; GroupDescription: "Privacy:"
+
 [Files]
 Source: "{tmp}\{#DesktopArchiveName}"; DestDir: "{app}"; Hash: "{#DesktopArchiveHash}"; Flags: external extractarchive ignoreversion
 Source: "{tmp}\{#CliArchiveName}"; DestDir: "{app}"; Hash: "{#CliArchiveHash}"; Flags: external extractarchive ignoreversion
@@ -72,6 +80,13 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\RegressifyDeskt
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\RegressifyDesktop"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\regressify-desktop.exe"",0"
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\RegressifyDesktop\command"; ValueType: string; ValueName: ""; ValueData: """{app}\regressify-desktop.exe"" ""%V\."""
 
+; Deliberate exception to preserving user data: uninstall removes the analytics opt-out
+; marker whoever created it (setup, the About toggle, or install.sh), plus its folder only if
+; empty. Workspaces, preferences, and the Chromium cache stay.
+[UninstallDelete]
+Type: files; Name: "{localappdata}\regressify\analytics-disabled"
+Type: dirifempty; Name: "{localappdata}\regressify"
+
 [Run]
 Filename: "{app}\regressify-desktop.exe"; Parameters: "{code:LaunchParameters}"; Flags: nowait runasoriginaluser; Check: ShouldLaunch; BeforeInstall: PrepareChromium
 
@@ -82,9 +97,13 @@ const
   AppRunningMutex = 'Local\Regressify.Desktop.Running.ED6F0908-7E11-4608-A532-E43482AA117B';
   SetupRunningMutex = 'Local\Regressify.Desktop.Setup.ED6F0908-7E11-4608-A532-E43482AA117B';
   BroadcastWindow = $FFFF;
+  { Must match analytics::opt_out_marker (directories' data_local_dir on Windows). }
+  AnalyticsMarkerDir = '{localappdata}\regressify';
+  AnalyticsMarkerName = 'analytics-disabled';
   EnvironmentChangeMessage = $001A;
 
 var
+  AnalyticsTaskInitialized: Boolean;
   ChromiumPrepared: Boolean;
   ChromiumProgress: TOutputMarqueeProgressWizardPage;
   PayloadProgress: TOutputMarqueeProgressWizardPage;
@@ -276,6 +295,59 @@ begin
   end;
 end;
 
+function AnalyticsMarker(): String;
+begin
+  Result := AddBackslash(ExpandConstant(AnalyticsMarkerDir)) + AnalyticsMarkerName;
+end;
+
+function AnalyticsOptedOut(): Boolean;
+begin
+  Result := FileExists(AnalyticsMarker()) or DirExists(AnalyticsMarker());
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  { Show the stored choice instead of the task default, unless the command line chose. }
+  if (CurPageID = wpSelectTasks) and not AnalyticsTaskInitialized then
+  begin
+    AnalyticsTaskInitialized := True;
+    if (ExpandConstant('{param:TASKS|}') = '') and (ExpandConstant('{param:MERGETASKS|}') = '') and
+       AnalyticsOptedOut() then
+      WizardSelectTasks('!analytics');
+  end;
+end;
+
+procedure ApplyAnalyticsChoice;
+var
+  MarkerDir, Marker: String;
+begin
+  MarkerDir := ExpandConstant(AnalyticsMarkerDir);
+  Marker := AnalyticsMarker();
+  if WizardIsTaskSelected('analytics') then
+  begin
+    { Silent updates run without the page, so a default-checked task is not a choice to
+      re-enable tracking that the user turned off in the desktop app. }
+    if WizardSilent then
+      Log('Silent setup keeps the existing analytics choice.')
+    else if FileExists(Marker) and not DeleteFile(Marker) then
+      Log('Cannot remove the analytics opt-out marker; analytics stays disabled: ' + Marker);
+  end
+  else if not AnalyticsOptedOut() then
+  begin
+    { Any existing entry already opts out (see analytics::marker_opts_out). Files and PATH
+      are committed by now, so a failed write must not abort setup and skip the remaining
+      post-install steps; warn instead and point to the in-app toggle. }
+    if not ForceDirectories(MarkerDir) or not SaveStringToFile(Marker, '', False) then
+    begin
+      Log('Cannot record the analytics opt-out at ' + Marker + '; usage data stays enabled.');
+      if not WizardSilent then
+        SuppressibleMsgBox('Regressify was installed, but your choice not to send usage data could not be saved.' + #13#10#13#10 +
+          'Turn it off in Help > About, or set DO_NOT_TRACK=1.' + #13#10#13#10 +
+          'Setup log: ' + ExpandConstant('{log}'), mbError, MB_OK, IDOK);
+    end;
+  end;
+end;
+
 procedure ChromiumInstallLog(const S: String; const Error, FirstLine: Boolean);
 begin
   Log('Chromium: ' + S);
@@ -388,6 +460,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     RegisterCliPath(ExpandConstant('{app}'));
+    ApplyAnalyticsChoice;
     CleanupPreviousInstall(ExpandConstant('{app}'), ExpandConstant('{groupname}'));
     PrepareChromium;
   end;

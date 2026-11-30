@@ -2,6 +2,7 @@ mod outbox;
 
 use std::{
     ffi::OsStr,
+    path::{Path, PathBuf},
     sync::{Mutex, mpsc},
     time::Duration,
 };
@@ -40,10 +41,7 @@ pub fn start() {
         return;
     }
     if let Some(outbox) = local_outbox() {
-        start_using(
-            outbox,
-            opted_out(std::env::var_os("DO_NOT_TRACK").as_deref()),
-        );
+        start_using(outbox, opted_out());
     }
 }
 
@@ -55,14 +53,103 @@ fn start_using(outbox: Outbox, disabled: bool) {
     }
 }
 
-fn opted_out(value: Option<&OsStr>) -> bool {
+/// `DO_NOT_TRACK=1` or the stored opt-out marker. Performs filesystem I/O.
+fn opted_out() -> bool {
+    environment_opted_out() || opt_out_marker().is_some_and(|marker| marker_opts_out(&marker))
+}
+
+/// The Windows installer, install.sh, and the desktop About toggle create this empty file
+/// when the user opts out; it is the only stored copy of that choice. It must stay in sync
+/// with `{localappdata}\regressify` in installer/regressify.iss and the data directory
+/// computed by website/public/install.sh. It sits beside the `analytics` outbox directory.
+pub fn opt_out_marker() -> Option<PathBuf> {
+    // Like the outbox, test-launched binaries must not read or change the user's choice.
+    if std::env::var_os("REGRESSIFY_TEST_NO_ANALYTICS").as_deref() == Some(OsStr::new("1")) {
+        return None;
+    }
+    directories::BaseDirs::new().map(|directories| {
+        directories
+            .data_local_dir()
+            .join("regressify")
+            .join("analytics-disabled")
+    })
+}
+
+/// Whether `DO_NOT_TRACK=1` disables tracking regardless of the stored choice.
+pub fn environment_opted_out() -> bool {
+    do_not_track(std::env::var_os("DO_NOT_TRACK").as_deref())
+}
+
+fn do_not_track(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
+}
+
+/// Whether the marker at `marker` disables tracking. Performs filesystem I/O.
+/// Any entry counts, and so does an error other than NotFound: when the opt-out cannot be
+/// ruled out, privacy wins over delivering events.
+pub fn marker_opts_out(marker: &Path) -> bool {
+    match std::fs::symlink_metadata(marker) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Records (`true`) or clears (`false`) the opt-out marker for the About toggle. Opting out
+/// also purges pending events, as `DO_NOT_TRACK=1` does at launch. Performs filesystem I/O.
+pub fn set_opt_out(marker: &Path, opt_out: bool) -> std::io::Result<()> {
+    // Unit tests never touch the user's queue; they exercise the outbox through
+    // set_opt_out_using with a temporary one.
+    set_opt_out_using(
+        marker,
+        opt_out,
+        if cfg!(test) { None } else { local_outbox() },
+    )
+}
+
+fn set_opt_out_using(marker: &Path, opt_out: bool, outbox: Option<Outbox>) -> std::io::Result<()> {
+    set_marker_opt_out(marker, opt_out)?;
+    if opt_out && let Some(outbox) = outbox {
+        // The marker is the choice; a failed purge stays silent like other analytics
+        // failures, and the next launch purges again because the marker now exists.
+        let _ = outbox.purge();
+    }
+    Ok(())
+}
+
+fn set_marker_opt_out(marker: &Path, opt_out: bool) -> std::io::Result<()> {
+    if opt_out {
+        // An entry that already opts out is kept as is. Check first: Windows reports
+        // create_new on an existing directory as PermissionDenied, not AlreadyExists.
+        if marker_opts_out(marker) {
+            return Ok(());
+        }
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // create_new never follows or truncates an entry created since the check above.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+        {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    } else {
+        // remove_file deletes a symlink itself, never its target. A directory fails here,
+        // so the caller can report that tracking remains disabled.
+        match std::fs::remove_file(marker) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Queue an anonymous `regressify_[object]_[verb]` event. Callers must exclude
 /// credentials and personal data. Only the local write is awaited, never HTTP.
+/// Skipped with `DO_NOT_TRACK=1` or while the opt-out marker exists.
 pub async fn capture(object: &str, verb: &str, properties: Value) {
-    if cfg!(test) || opted_out(std::env::var_os("DO_NOT_TRACK").as_deref()) {
+    if cfg!(test) || opted_out() {
         return;
     }
     let (Some(outbox), Some(event)) = (local_outbox(), anonymous_event(object, verb, properties))
@@ -404,10 +491,125 @@ mod tests {
 
     #[test]
     fn do_not_track_is_respected() {
-        assert!(opted_out(Some(OsStr::new("1"))));
+        assert!(do_not_track(Some(OsStr::new("1"))));
         for value in [None, Some(OsStr::new("")), Some(OsStr::new("0"))] {
-            assert!(!opted_out(value));
+            assert!(!do_not_track(value));
         }
+    }
+
+    #[test]
+    fn installer_marker_opts_out_regardless_of_its_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let folder = directory.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for marker in [&file, &folder] {
+            assert!(marker_opts_out(marker));
+        }
+    }
+
+    #[test]
+    fn unreadable_marker_locations_opt_out_but_missing_markers_do_not() {
+        let directory = tempfile::tempdir().unwrap();
+        // Each path makes the lookup fail with an error other than NotFound, so the
+        // opt-out cannot be ruled out. Windows reports a file used as a parent as
+        // NotFound, so it uses an invalid file name instead.
+        #[cfg(unix)]
+        let unreadable = {
+            let parent = directory.path().join("regressify");
+            std::fs::write(&parent, "").unwrap();
+            parent.join("analytics-disabled")
+        };
+        #[cfg(windows)]
+        let unreadable = directory.path().join("analytics<disabled");
+        assert!(marker_opts_out(&unreadable));
+        assert!(!marker_opts_out(
+            &directory.path().join("missing").join("analytics-disabled")
+        ));
+        // An unreadable location is left alone rather than written through.
+        set_marker_opt_out(&unreadable, true).unwrap();
+    }
+
+    #[test]
+    fn marker_toggle_creates_and_clears_the_opt_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory
+            .path()
+            .join("missing")
+            .join("regressify")
+            .join("analytics-disabled");
+        set_marker_opt_out(&marker, false).unwrap();
+        assert!(!marker_opts_out(&marker));
+        set_marker_opt_out(&marker, true).unwrap();
+        assert!(marker.is_file());
+        assert!(marker_opts_out(&marker));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"");
+        set_marker_opt_out(&marker, true).unwrap();
+        assert!(marker_opts_out(&marker));
+        set_marker_opt_out(&marker, false).unwrap();
+        assert!(!marker.exists());
+        assert!(!marker_opts_out(&marker));
+        set_marker_opt_out(&marker, false).unwrap();
+    }
+
+    #[test]
+    fn marker_toggle_preserves_existing_entries_and_reports_undeletable_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("analytics-disabled");
+        std::fs::write(&file, "kept").unwrap();
+        set_marker_opt_out(&file, true).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        let folder = directory.path().join("folder-marker");
+        std::fs::create_dir(&folder).unwrap();
+        set_marker_opt_out(&folder, true).unwrap();
+        assert!(set_marker_opt_out(&folder, false).is_err());
+        assert!(marker_opts_out(&folder));
+    }
+
+    #[test]
+    fn marker_lives_in_the_shared_regressify_data_directory() {
+        let marker = opt_out_marker().unwrap();
+        assert_eq!(marker.file_name().unwrap(), "analytics-disabled");
+        assert_eq!(marker.parent().unwrap().file_name().unwrap(), "regressify");
+        assert_eq!(
+            marker.parent().unwrap().parent().unwrap(),
+            directories::BaseDirs::new().unwrap().data_local_dir()
+        );
+    }
+
+    #[test]
+    fn opting_out_purges_pending_events_but_opting_in_keeps_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory
+            .path()
+            .join("regressify")
+            .join("analytics-disabled");
+        let outbox = || Outbox::new(directory.path().join("regressify").join("analytics"));
+        outbox()
+            .push(anonymous_event("site", "deployed", json!({})).unwrap())
+            .unwrap();
+        set_opt_out_using(&marker, false, Some(outbox())).unwrap();
+        assert!(!outbox().is_empty().unwrap());
+        set_opt_out_using(&marker, true, Some(outbox())).unwrap();
+        assert!(marker.is_file());
+        assert!(outbox().is_empty().unwrap());
+    }
+
+    #[test]
+    fn a_failed_opt_out_write_reports_the_error_and_keeps_pending_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = || Outbox::new(directory.path().join("analytics"));
+        outbox()
+            .push(anonymous_event("site", "deployed", json!({})).unwrap())
+            .unwrap();
+        // A regular file in place of the marker's parent makes the write fail.
+        let parent = directory.path().join("regressify");
+        std::fs::write(&parent, "").unwrap();
+        assert!(
+            set_opt_out_using(&parent.join("analytics-disabled"), true, Some(outbox())).is_err()
+        );
+        assert!(!outbox().is_empty().unwrap());
     }
 
     #[test]
@@ -416,6 +618,7 @@ mod tests {
         if std::env::var(FLAG).as_deref() == Ok("1") {
             // Resolving a path does no I/O, even if this regression fails.
             assert!(local_outbox().is_none());
+            assert!(opt_out_marker().is_none());
             return;
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())

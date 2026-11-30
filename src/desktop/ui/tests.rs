@@ -11597,6 +11597,145 @@ async fn about_dialog_public_close_preserves_keyboard_focus_and_drafts(cx: &mut 
     cx.update(|_| assert!(weak.upgrade().is_none()));
 }
 
+async fn open_about_with_usage_data(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    view: &Entity<Workbench>,
+    marker: Option<std::path::PathBuf>,
+    environment: bool,
+) {
+    cx.update(|cx| {
+        cx.set_global(super::usage_data::UsageDataSource {
+            marker,
+            environment,
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.show_about(&super::ShowAbout, window, cx)
+        });
+    })
+    .unwrap();
+    settle_dialog(cx, handle).await;
+    // Loading the marker runs on the background executor.
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+async fn close_about(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+    cx.update_window(handle.into(), |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("about-application").is_none()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn about_usage_data_toggle_writes_and_rereads_the_marker(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor(cx, directory.path());
+    let marker = directory.path().join("data/regressify/analytics-disabled");
+    open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), false).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+        assert!(window.try_find("about-usage-data-note").is_none());
+        window.click("about-usage-data", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(marker.is_file());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
+    })
+    .unwrap();
+    // Reopening rereads the stored choice instead of a cached value.
+    close_about(cx, handle).await;
+    open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), false).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
+        window.click("about-usage-data", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!marker.exists());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+    })
+    .unwrap();
+    // A marker created outside the app (an installer, or the user) is picked up on open.
+    close_about(cx, handle).await;
+    std::fs::write(&marker, "").unwrap();
+    open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), false).await;
+    cx.update_window(handle.into(), |_, window, _| {
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn about_usage_data_failures_restore_the_choice_and_explain(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor(cx, directory.path());
+    // A regular file in place of the marker's parent makes the opt-out write fail.
+    let parent = directory.path().join("regressify");
+    std::fs::write(&parent, "").unwrap();
+    let marker = parent.join("analytics-disabled");
+    open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), false).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+        window.click("about-usage-data", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+        assert!(
+            window
+                .find("about-usage-data-note")
+                .label()
+                .unwrap()
+                .starts_with("Cannot save the usage data choice:")
+        );
+    })
+    .unwrap();
+    assert!(parent.is_file());
+
+    // DO_NOT_TRACK overrides the stored choice: shown off, and clicks change nothing.
+    close_about(cx, handle).await;
+    let marker = directory.path().join("env/analytics-disabled");
+    open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), true).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
+        assert_eq!(
+            window.find("about-usage-data-note").label(),
+            Some("Disabled by the DO_NOT_TRACK environment variable.")
+        );
+        window.click("about-usage-data", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!marker.exists());
+
+    // Without a resolvable data directory the control stays read-only and says why.
+    close_about(cx, handle).await;
+    open_about_with_usage_data(cx, handle, &view, None, false).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            window.find("about-usage-data-note").label(),
+            Some("The usage data setting location is unavailable.")
+        );
+        window.click("about-usage-data", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn toolbar_editor_controls_fit_supported_window_sizes(cx: &mut TestAppContext) {
     for (width, height) in [(1000., 640.), (1600., 1000.)] {

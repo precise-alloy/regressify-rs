@@ -107,7 +107,14 @@ const platformNavLink =
             code={id === 'windows' ? windowsCliInstall : unixCliInstall}
             lang={id === 'windows' ? 'powershell' : 'sh'}
           />
-          <a class="mt-[10px] mb-lg inline-block text-(length:--text-xs) text-muted-foreground" href={id === 'windows' ? '/install.ps1' : '/install.sh'}>Review install script</a>
+          <a class="mt-[10px] mb-sm inline-block text-(length:--text-xs) text-muted-foreground" href={id === 'windows' ? '/install.ps1' : '/install.sh'}>Review install script</a>
+          <p class="mt-0 mb-lg text-(length:--text-xs) text-muted-foreground">
+            Regressify sends anonymous usage data when you publish a report.{' '}
+            {id === 'windows'
+              ? <>To opt out, uncheck it during setup or later in <strong>Help</strong> &gt; <strong>About</strong>.</>
+              : <>To opt out, put <code>DO_NOT_TRACK=1</code> before <code>sh</code> in the command above, or uncheck it later in <strong>Help</strong> &gt; <strong>About</strong>.</>}
+            {' '}<a href="/docs/desktop-app/install/#anonymous-usage-data">Learn more</a>
+          </p>
 
           {id === 'windows' && release.status === 'available' && (
             <details class={disclosure}>
