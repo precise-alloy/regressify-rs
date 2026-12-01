@@ -100,14 +100,19 @@ pub fn set_opt_out(marker: &Path, opt_out: bool) -> std::io::Result<()> {
     // Unit tests never touch the user's queue; they exercise the outbox through
     // set_opt_out_using with a temporary one.
     set_opt_out_using(
-        marker,
         opt_out,
         if cfg!(test) { None } else { local_outbox() },
+        || set_marker_opt_out(marker, opt_out),
     )
 }
 
-fn set_opt_out_using(marker: &Path, opt_out: bool, outbox: Option<Outbox>) -> std::io::Result<()> {
-    set_marker_opt_out(marker, opt_out)?;
+/// `write` records the marker; tests inject failures that are portable across platforms.
+fn set_opt_out_using(
+    opt_out: bool,
+    outbox: Option<Outbox>,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write()?;
     if opt_out && let Some(outbox) = outbox {
         // The marker is the choice; a failed purge stays silent like other analytics
         // failures, and the next launch purges again because the marker now exists.
@@ -156,14 +161,22 @@ pub async fn capture(object: &str, verb: &str, properties: Value) {
     else {
         return;
     };
-    enqueue(outbox, event, wake).await;
+    enqueue(outbox, event, opted_out, wake).await;
 }
 
-async fn enqueue(outbox: Outbox, event: Pending, wake: impl FnOnce(Outbox) + Send + 'static) {
+/// The early `opted_out` check in `capture` avoids work; the recheck under the queue lock
+/// is what keeps an opt-out recorded meanwhile (e.g. from About) from being followed by a
+/// queued, and then delivered, event.
+async fn enqueue(
+    outbox: Outbox,
+    event: Pending,
+    opted_out: impl FnOnce() -> bool + Send + 'static,
+    wake: impl FnOnce(Outbox) + Send + 'static,
+) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let _ = runtime
             .spawn_blocking(move || {
-                if outbox.push(event).is_ok() {
+                if let Ok(true) = outbox.push_unless(event, opted_out) {
                     wake(outbox);
                 }
             })
@@ -466,6 +479,7 @@ mod tests {
         futures::executor::block_on(enqueue(
             Outbox::new(root.path().join("analytics")),
             anonymous_event("application", "started", json!({})).unwrap(),
+            || false,
             |_| panic!("Must not start a sender"),
         ));
         assert!(!root.path().join("analytics").exists());
@@ -589,9 +603,9 @@ mod tests {
         outbox()
             .push(anonymous_event("site", "deployed", json!({})).unwrap())
             .unwrap();
-        set_opt_out_using(&marker, false, Some(outbox())).unwrap();
+        set_opt_out_using(false, Some(outbox()), || set_marker_opt_out(&marker, false)).unwrap();
         assert!(!outbox().is_empty().unwrap());
-        set_opt_out_using(&marker, true, Some(outbox())).unwrap();
+        set_opt_out_using(true, Some(outbox()), || set_marker_opt_out(&marker, true)).unwrap();
         assert!(marker.is_file());
         assert!(outbox().is_empty().unwrap());
     }
@@ -603,13 +617,42 @@ mod tests {
         outbox()
             .push(anonymous_event("site", "deployed", json!({})).unwrap())
             .unwrap();
-        // A regular file in place of the marker's parent makes the write fail.
-        let parent = directory.path().join("regressify");
-        std::fs::write(&parent, "").unwrap();
-        assert!(
-            set_opt_out_using(&parent.join("analytics-disabled"), true, Some(outbox())).is_err()
-        );
+        // Inject the failure: filesystem fixtures differ by platform (Unix reports a file
+        // used as a parent as NotADirectory, which already counts as opted out).
+        let result = set_opt_out_using(true, Some(outbox()), || {
+            Err(std::io::Error::other("marker write failed"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "marker write failed");
         assert!(!outbox().is_empty().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_enqueue_that_loses_the_race_with_opt_out_is_dropped_under_the_queue_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("analytics-disabled");
+        let outbox = || Outbox::new(directory.path().join("analytics"));
+        let event = || anonymous_event("site", "deployed", json!({})).unwrap();
+        let recheck = || {
+            let marker = marker.clone();
+            move || marker_opts_out(&marker)
+        };
+        // Before opt-out the write lands and wakes a sender; the opt-out purge erases it.
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = woke.clone();
+        enqueue(outbox(), event(), recheck(), move |_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst));
+        set_opt_out_using(true, Some(outbox()), || set_marker_opt_out(&marker, true)).unwrap();
+        assert!(outbox().is_empty().unwrap());
+        // capture's early check passed before the opt-out, so its write runs afterwards:
+        // the recheck under the queue lock must drop it without waking a sender.
+        enqueue(outbox(), event(), recheck(), |_| {
+            panic!("Must not wake a sender after opt-out")
+        })
+        .await;
+        assert!(outbox().is_empty().unwrap());
     }
 
     #[test]

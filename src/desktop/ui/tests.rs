@@ -11680,20 +11680,20 @@ async fn about_usage_data_toggle_writes_and_rereads_the_marker(cx: &mut TestAppC
 async fn about_usage_data_failures_restore_the_choice_and_explain(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let (handle, view) = editor(cx, directory.path());
-    // A regular file in place of the marker's parent makes the opt-out write fail.
-    let parent = directory.path().join("regressify");
-    std::fs::write(&parent, "").unwrap();
-    let marker = parent.join("analytics-disabled");
+    // A directory marker opts out on every platform, and re-enabling cannot remove it
+    // (remove_file rejects directories), so the write fails portably.
+    let marker = directory.path().join("regressify/analytics-disabled");
+    std::fs::create_dir_all(&marker).unwrap();
     open_about_with_usage_data(cx, handle, &view, Some(marker.clone()), false).await;
     cx.update_window(handle.into(), |_, window, cx| {
-        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
         window.click("about-usage-data", cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("about-usage-data").checked(), Some(true));
+        assert_eq!(window.find("about-usage-data").checked(), Some(false));
         assert!(
             window
                 .find("about-usage-data-note")
@@ -11703,7 +11703,7 @@ async fn about_usage_data_failures_restore_the_choice_and_explain(cx: &mut TestA
         );
     })
     .unwrap();
-    assert!(parent.is_file());
+    assert!(marker.is_dir());
 
     // DO_NOT_TRACK overrides the stored choice: shown off, and clicks change nothing.
     close_about(cx, handle).await;

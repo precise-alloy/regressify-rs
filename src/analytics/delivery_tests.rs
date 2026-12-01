@@ -165,6 +165,7 @@ fn interrupted_sender_replays_the_original_event_without_blocking_producers() {
             .block_on(enqueue(
                 outbox,
                 anonymous_event("suite", "finished", json!({"n":17})).unwrap(),
+                || false,
                 move |_| {
                     let _ = sender.try_send(());
                 },

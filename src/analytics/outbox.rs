@@ -120,7 +120,16 @@ impl Outbox {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn push(&self, item: Pending) -> Result<()> {
+        self.push_unless(item, || false).map(|_| ())
+    }
+
+    /// Appends `item` unless `opted_out` reports an opt-out, returning whether it was
+    /// queued. The check runs under the queue lock that `purge` also takes, and opt-out
+    /// records its marker before purging, so a write either lands before the purge (and is
+    /// erased) or sees the marker; it can never follow a completed opt-out.
+    pub fn push_unless(&self, item: Pending, opted_out: impl FnOnce() -> bool) -> Result<bool> {
         #[cfg(unix)]
         ensure_durable_dir(&self.0, &|dir| File::open(dir)?.sync_all())?;
         #[cfg(not(unix))]
@@ -129,11 +138,15 @@ impl Outbox {
         }
         ensure!(self.exists()?, "Missing analytics directory");
         let _lock = self.lock_queue()?;
+        if opted_out() {
+            return Ok(false);
+        }
         let mut queue = self.read()?;
         prune(&mut queue, Utc::now().timestamp_millis());
         queue.push_back(item);
         queue.drain(..queue.len().saturating_sub(LIMIT));
-        self.save(&queue)
+        self.save(&queue)?;
+        Ok(true)
     }
 
     pub fn select(&self, now: i64) -> Result<Selection> {
