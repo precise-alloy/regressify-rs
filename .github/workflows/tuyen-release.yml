@@ -324,7 +324,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python ci/release_feed.py verify-github --source "$RUNNER_TEMP/downloads"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24.22.1'
 
