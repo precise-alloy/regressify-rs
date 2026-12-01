@@ -35,12 +35,24 @@ pub(super) enum Selection {
     Wait(Duration),
 }
 
+/// The queue root and, for the user's real queue, the opt-out marker that dispatch checks.
 #[derive(Clone)]
-pub(super) struct Outbox(PathBuf);
+pub(super) struct Outbox(PathBuf, Option<PathBuf>);
 
 impl Outbox {
     pub fn new(root: PathBuf) -> Self {
-        Self(root)
+        Self(root, None)
+    }
+
+    /// Blocks dispatch while `marker` opts out. Explicit rather than derived from the root,
+    /// so fixture queues never consult a shared temporary directory.
+    pub fn with_opt_out_marker(mut self, marker: Option<PathBuf>) -> Self {
+        self.1 = marker;
+        self
+    }
+
+    pub fn opted_out(&self) -> bool {
+        self.1.as_deref().is_some_and(super::marker_opts_out)
     }
 
     fn exists(&self) -> Result<bool> {
@@ -198,7 +210,9 @@ impl Outbox {
         let mut request = std::pin::pin!(request);
         let first = {
             let _lock = self.lock_queue()?;
-            if !self.read()?.iter().any(|item| item.id == id) {
+            // Recheck the opt-out here, independently of purge: if its purge failed,
+            // retained events must still never be dispatched after the choice was saved.
+            if self.opted_out() || !self.read()?.iter().any(|item| item.id == id) {
                 return Ok(None);
             }
             // Commit dispatch (first poll) under the same lock as purge/eviction.

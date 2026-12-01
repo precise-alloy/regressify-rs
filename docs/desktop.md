@@ -580,7 +580,9 @@ queue (`%LOCALAPPDATA%`, `~/Library/Application Support`, or
 `$XDG_DATA_HOME`/`~/.local/share`). While it exists, or with `DO_NOT_TRACK=1`, the
 CLI and Desktop collect and deliver nothing, and each launch deletes pending events;
 unchecking About deletes them immediately. A delivery already in flight may finish;
-an event merely selected from the queue cannot start delivery after the purge. About
+an event merely selected from the queue cannot start delivery after the purge. Both
+enqueue and dispatch recheck the marker under the queue lock, so even if deleting
+pending events fails, a running sender keeps them unsent and retries the purge. About
 rereads the file each time it opens and writes it off the UI thread; a failed write
 restores the checkbox and explains the error below it. With `DO_NOT_TRACK=1`, the
 checkbox is unchecked and disabled. Opting out is forward-only: events PostHog already

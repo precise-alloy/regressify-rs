@@ -26,12 +26,15 @@ fn local_outbox() -> Option<Outbox> {
     if std::env::var_os("REGRESSIFY_TEST_NO_ANALYTICS").as_deref() == Some(OsStr::new("1")) {
         return None;
     }
-    Some(Outbox::new(
-        directories::BaseDirs::new()?
-            .data_local_dir()
-            .join("regressify")
-            .join("analytics"),
-    ))
+    Some(
+        Outbox::new(
+            directories::BaseDirs::new()?
+                .data_local_dir()
+                .join("regressify")
+                .join("analytics"),
+        )
+        .with_opt_out_marker(opt_out_marker()),
+    )
 }
 
 /// Resume pending delivery without collecting a launch event. Opt-out purges
@@ -315,6 +318,12 @@ async fn deliver_one(
     let Some(_sender) = outbox.try_sender()? else {
         return Ok(POLL_INTERVAL);
     };
+    // A saved opt-out whose purge failed leaves events behind. Retry the purge and idle
+    // instead of selecting them; dispatch_if_pending also refuses them under the lock.
+    if outbox.opted_out() {
+        let _ = outbox.purge();
+        return Ok(POLL_INTERVAL);
+    }
     let item = match outbox.select(Utc::now().timestamp_millis())? {
         Selection::Wait(delay) => return Ok(delay),
         Selection::Ready(item) => item,
