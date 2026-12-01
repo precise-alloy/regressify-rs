@@ -125,7 +125,7 @@ jobs:
             cp "$RUNNER_TEMP/legacy-mcp/content/catalog.json" "$RUNNER_TEMP/mcp-catalog.json"
           fi
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24.22.1'
 
