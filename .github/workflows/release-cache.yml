@@ -35,7 +35,7 @@ jobs:
           - { application: cli, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, features: '', installer: false }
           - { application: desktop, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, features: gui, installer: false }
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
