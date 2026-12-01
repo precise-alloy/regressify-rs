@@ -115,13 +115,11 @@ fn set_opt_out_using(
     outbox: Option<Outbox>,
     write: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    write()?;
-    if opt_out && let Some(outbox) = outbox {
-        // The marker is the choice; a failed purge stays silent like other analytics
-        // failures, and the next launch purges again because the marker now exists.
-        let _ = outbox.purge();
+    match outbox {
+        // Ordering the marker write against dispatch needs the queue lock (Outbox::opt_out).
+        Some(outbox) if opt_out => outbox.opt_out(write),
+        _ => write(),
     }
-    Ok(())
 }
 
 fn set_marker_opt_out(marker: &Path, opt_out: bool) -> std::io::Result<()> {

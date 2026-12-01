@@ -297,3 +297,42 @@ async fn a_saved_opt_out_blocks_retained_retries_even_when_its_purge_failed() {
     assert!(server.try_recv().unwrap().is_none());
     assert!(outbox.is_empty().unwrap());
 }
+
+#[test]
+fn an_opt_out_waits_for_a_dispatch_that_passed_its_check_before_the_marker_existed() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("analytics-disabled");
+    let outbox =
+        Outbox::new(root.path().join("analytics")).with_opt_out_marker(Some(marker.clone()));
+    let id = put(&outbox, "suite");
+    let (entered, in_lock) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let dispatcher = {
+        let outbox = outbox.clone();
+        std::thread::spawn(move || {
+            // The first poll runs under the queue lock, after the marker check passed.
+            let request = std::future::poll_fn(move |_| {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                std::task::Poll::Ready(1)
+            });
+            futures::executor::block_on(outbox.dispatch_if_pending(id, request)).unwrap()
+        })
+    };
+    in_lock.recv_timeout(DEADLINE).unwrap();
+    let opting_out = {
+        let (outbox, marker) = (outbox.clone(), marker.clone());
+        std::thread::spawn(move || {
+            set_opt_out_using(true, Some(outbox), || set_marker_opt_out(&marker, true))
+        })
+    };
+    // Opt-out cannot record the marker, or return, while that dispatch holds the lock.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists());
+    assert!(!opting_out.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(dispatcher.join().unwrap(), Some(1));
+    opting_out.join().unwrap().unwrap();
+    assert!(marker.is_file());
+    assert!(outbox.is_empty().unwrap());
+}

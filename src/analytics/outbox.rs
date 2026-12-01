@@ -238,6 +238,25 @@ impl Outbox {
         }
         Ok(())
     }
+
+    /// Records an opt-out through `write`, then purges, in one queue-lock scope. A dispatch
+    /// checks the marker and commits its first poll under this lock, so one that passed its
+    /// check before the marker existed has already committed when this returns; none can
+    /// commit afterwards. Without a queue directory nothing can dispatch, and if the lock
+    /// cannot be taken a dispatch cannot take it either, so the choice is still recorded.
+    pub fn opt_out(&self, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let lock = match self.exists() {
+            Ok(true) => self.lock_queue().ok(),
+            _ => None,
+        };
+        write()?;
+        if lock.is_some() {
+            // A failed purge stays silent: dispatch rechecks the marker and the next
+            // launch purges again.
+            let _ = self.save(&VecDeque::new());
+        }
+        Ok(())
+    }
 }
 
 fn prune(queue: &mut VecDeque<Pending>, now: i64) -> bool {

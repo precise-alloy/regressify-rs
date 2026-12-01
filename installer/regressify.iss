@@ -329,8 +329,20 @@ begin
       re-enable tracking that the user turned off in the desktop app. }
     if WizardSilent then
       Log('Silent setup keeps the existing analytics choice.')
-    else if FileExists(Marker) and not DeleteFile(Marker) then
-      Log('Cannot remove the analytics opt-out marker; analytics stays disabled: ' + Marker);
+    else
+    begin
+      if FileExists(Marker) then
+        DeleteFile(Marker);
+      { Any remaining entry, such as a directory, still opts out. Never delete directory
+        contents recursively; report that the choice was not applied instead. }
+      if AnalyticsOptedOut() then
+      begin
+        Log('Cannot remove the analytics opt-out marker; usage data stays disabled: ' + Marker);
+        SuppressibleMsgBox('Regressify was installed, but usage data could not be turned back on.' + #13#10#13#10 +
+          'Remove ' + Marker + ' to turn it back on.' + #13#10#13#10 +
+          'Setup log: ' + ExpandConstant('{log}'), mbError, MB_OK, IDOK);
+      end;
+    end;
   end
   else if not AnalyticsOptedOut() then
   begin

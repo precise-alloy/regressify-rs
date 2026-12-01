@@ -46,7 +46,8 @@ description: 'Use when changing Inno Setup packaging, Windows installer versions
    setup starts the task from the marker unless `/TASKS` or `/MERGETASKS` chose, and
    applies both ways; silent setup (including in-app updates) never removes it and
    creates it only for `/MERGETASKS=!analytics`. A failed write after files and PATH are
-   committed warns and continues instead of raising. Keep the path in sync with
+   committed warns and continues instead of raising; so does an opt-in that leaves any
+   marker entry (such as a directory, never deleted recursively). Keep the path in sync with
    `analytics::opt_out_marker` ([product analytics](../product-analytics/SKILL.md)).
 1. Preserve user data on upgrade/uninstall. The one deliberate exception is
    `[UninstallDelete]`: the analytics marker (whoever created it) and its folder if

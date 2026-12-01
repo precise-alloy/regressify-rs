@@ -2086,6 +2086,13 @@ class ReleaseFeedTests(unittest.TestCase):
         self.assertIn("if WizardIsTaskSelected('analytics') then", apply)
         self.assertIn("DeleteFile(Marker)", apply)
         self.assertLess(apply.index("if WizardSilent then"), apply.index("DeleteFile(Marker)"))
+        # Opting in with a marker that cannot be deleted (e.g. a directory) must report that
+        # usage data stays off, never silently succeed or delete directory contents.
+        opt_in = apply.split("if WizardIsTaskSelected('analytics') then", 1)[1].split("\n  end\n  else", 1)[0]
+        self.assertLess(opt_in.index("DeleteFile(Marker)"), opt_in.index("if AnalyticsOptedOut() then"))
+        self.assertIn("usage data could not be turned back on", opt_in)
+        self.assertNotIn("DelTree", apply)
+        self.assertNotIn("RemoveDir", apply)
         self.assertIn("SaveStringToFile(Marker, '', False)", apply)
         # Files and PATH are committed at ssPostInstall: a failed opt-out write warns and
         # continues instead of aborting the remaining post-install steps.
