@@ -24,6 +24,9 @@ bun run dev
 | `bun run build`   | Build the static site into `dist/`.                       |
 | `bun run preview` | Serve the built `dist/` locally.                          |
 
+The website uses TypeScript 6 because `astro check` does not support TypeScript 7.
+The [MCP Worker](mcp/package.json) uses its own compiler and npm lockfile.
+
 ## Layout
 
 | Path                        | Contents                                                                   |

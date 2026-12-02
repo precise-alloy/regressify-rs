@@ -3,6 +3,19 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Dependency Update Checks (2026-12-02)
+
+- The website deploy stopped at `astro check` with TypeScript 7. The
+  [website](website/package.json) stays on TypeScript 6; its frozen install
+  also uses the patched `astro2tsx` binding with matching WASM runtime peers.
+- GitHub launched an npm security update for `react-router` against the Bun-only
+  frontend. Its [scheduled updater](.github/dependabot.yml) already uses Bun.
+  The [frontend lockfile](frontend/bun.lock) and embedded report now use the
+  patched router. No npm lockfile is needed there.
+- Open, separate from those jobs: the Biome 2.6.9 bump leaves eight warnings
+  in the frontend CSS and browser tests. `bun run lint` treats warnings as
+  errors in the [snapshot asset workflow](.github/workflows/snapshot-assets.yml).
+
 ## Report Route Cache Policy (2026-11-27)
 
 - Resolved: Netlify and Cloudflare match `_headers` against the requested path,
