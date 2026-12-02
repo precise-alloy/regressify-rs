@@ -142,10 +142,13 @@ impl Pending {
         event.set_uuid(self.id);
         let timestamp = chrono::DateTime::from_timestamp_millis(self.created_ms)
             .ok_or(PrepareError::Invalid)?;
-        // The SDK checks the wall clock again after queue selection.
+        // The clock can move behind the selected event. Defer it without spending a retry.
+        if timestamp > Utc::now() {
+            return Err(PrepareError::FutureTimestamp);
+        }
         event
             .set_timestamp(timestamp)
-            .map_err(|_| PrepareError::FutureTimestamp)?;
+            .map_err(|_| PrepareError::Invalid)?;
         for (key, value) in &self.properties {
             event
                 .insert_prop(key, value)
@@ -291,7 +294,7 @@ fn retryable(error: &Error) -> bool {
     match error {
         Error::RateLimit | Error::ServerError { .. } => true,
         Error::Connection(message) => {
-            // posthog-rs v0 exposes unmapped HTTP statuses (including 403 and
+            // The SDK exposes unmapped HTTP statuses (including 403 and
             // 408) as Connection, with this prefix, rather than a typed status.
             let status = message
                 .strip_prefix("Unexpected HTTP status ")

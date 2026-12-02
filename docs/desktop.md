@@ -559,7 +559,8 @@ errors, HTTP 408, 429, and 5xx are retried with backoff: up to three attempts pe
 round, 30 seconds per request, then a five-minute pause for that event. Other HTTP
 rejections discard only the rejected event. Closing the app leaves unfinished work
 for the next CLI or Desktop launch; it does not leave a helper process running.
-Replays use the original event ID and timestamp. Delivery is silent and best effort:
+Replays use the original event ID and timestamp. If the system clock moves behind
+that timestamp, the sender waits without counting a failed attempt. Delivery is silent and best effort:
 tracking failures do not change the deployment result or appear in the UI.
 
 Set `DO_NOT_TRACK=1` before launch to disable collection and delivery and delete

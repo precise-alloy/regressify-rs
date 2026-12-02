@@ -5,6 +5,11 @@ are historical evidence, not open implementation tasks.
 
 ## Dependency Update Checks (2026-12-02)
 
+- Resolved: after the PostHog SDK upgrade, two loopback tests expected the old
+  batch API and the sender relied on the SDK to reject future timestamps. The
+  [delivery tests](src/analytics/delivery_tests.rs) now use the current capture
+  endpoint and per-event acknowledgements; a clock rollback after queue
+  selection leaves the event pending without sending or spending a retry.
 - The website deploy stopped at `astro check` with TypeScript 7. The
   [website](website/package.json) stays on TypeScript 6; its frozen install
   also uses the patched `astro2tsx` binding with matching WASM runtime peers.

@@ -11,11 +11,24 @@ fn request(server: &tiny_http::Server) -> (tiny_http::Request, Value) {
         .unwrap()
         .expect("loopback request");
     assert_eq!(request.method().as_str(), "POST");
-    assert_eq!(request.url(), "/batch/");
+    assert_eq!(request.url(), "/i/v1/analytics/events");
+    let authorization = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Authorization"))
+        .expect("project bearer token");
+    assert_eq!(authorization.value.as_str(), format!("Bearer {TOKEN}"));
     let payload: Value = serde_json::from_reader(request.as_reader()).unwrap();
-    assert_eq!(payload["api_key"], TOKEN);
+    assert!(payload.get("api_key").is_none());
     assert_eq!(payload["batch"].as_array().unwrap().len(), 1);
     (request, payload["batch"][0].clone())
+}
+
+fn acknowledge(request: tiny_http::Request, id: &str) {
+    let body = json!({"results": { (id): {"result": "ok"} }});
+    request
+        .respond(tiny_http::Response::from_string(body.to_string()))
+        .unwrap();
 }
 
 fn put(outbox: &Outbox, object: &str) -> Uuid {
@@ -49,9 +62,13 @@ async fn statuses_retry_only_transient_errors_and_ack_only_the_sent_item() {
             let (req, event) = request(&receiver);
             assert_eq!(event["uuid"], id.to_string());
             assert_eq!(event["event"], "regressify_suite_finished");
-            assert_eq!(event["properties"]["$process_person_profile"], false);
+            assert_eq!(event["options"]["process_person_profile"], false);
             assert_eq!(event["properties"]["$geoip_disable"], true);
-            req.respond(tiny_http::Response::empty(status)).unwrap();
+            if status == 200 {
+                acknowledge(req, &id.to_string());
+            } else {
+                req.respond(tiny_http::Response::empty(status)).unwrap();
+            }
         });
         deliver_one(&outbox, &mut client, &host, TOKEN, REQUEST_TIMEOUT)
             .await
@@ -81,11 +98,21 @@ async fn a_clock_rollback_after_selection_does_not_cost_an_attempt_or_the_event(
     let Selection::Ready(item) = outbox.select(later).unwrap() else {
         panic!("not selected")
     };
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.server_addr());
     let mut client = None;
-    deliver_selected(&outbox, &mut client, "", TOKEN, REQUEST_TIMEOUT, item)
-        .await
-        .unwrap();
+    deliver_selected(
+        &outbox,
+        &mut client,
+        &host,
+        TOKEN,
+        Duration::from_millis(200),
+        item,
+    )
+    .await
+    .unwrap();
     assert!(client.is_none());
+    assert!(server.try_recv().unwrap().is_none());
     assert!(matches!(
         outbox.select(Utc::now().timestamp_millis()).unwrap(),
         Selection::Wait(_)
@@ -203,7 +230,7 @@ fn interrupted_sender_replays_the_original_event_without_blocking_producers() {
             assert_eq!(event["uuid"], second_id.to_string());
             assert_eq!(event["event"], "regressify_report_finished");
         }
-        req.respond(tiny_http::Response::empty(204)).unwrap();
+        acknowledge(req, event["uuid"].as_str().unwrap());
     }
     let until = Instant::now() + DEADLINE;
     while !outbox.is_empty().unwrap() {
