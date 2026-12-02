@@ -4,7 +4,7 @@ description: Deploy reports to Azure Static Web Apps, Netlify, or Cloudflare Wor
 sidebar:
   label: Publish reports
   order: 9
-lastUpdated: 2026-11-26
+lastUpdated: 2026-11-30
 # The DO_NOT_TRACK paragraph applies to every deployment, so it sits before the
 # subsections rather than under Landing apps. (A YAML comment is not rendered.)
 ---
@@ -41,7 +41,9 @@ public workers.dev address and needs a workers.dev subdomain), **Private**, or *
 Reports ask search engines not to index them but aren't private. Use your provider's access controls.
 A successful public deployment queues one anonymous event, including its public URL. Delivery happens
 in the background and resumes on a later CLI or Desktop launch if interrupted. The per-user queue keeps
-up to 100 events for 30 days. Set `DO_NOT_TRACK=1` before launch to disable tracking and clear pending events.
+up to 100 events for 30 days. To turn this off and clear pending events, opt out during setup or in **Help** >
+**About**, or set `DO_NOT_TRACK=1`. Events that were already sent aren't deleted; see
+[Anonymous usage data](/docs/desktop-app/install/#anonymous-usage-data).
 
 ## Update a site
 

@@ -51,6 +51,7 @@ mod sequence;
 mod source;
 mod tokens;
 mod updates;
+mod usage_data;
 
 use design::ContentHeight;
 

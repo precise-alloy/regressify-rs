@@ -96,6 +96,13 @@ entry. Uninstall removes both executables, the license files, shortcuts,
 context-menu entries, and only the PATH entry owned by setup; pre-existing entries
 and later PATH edits are
 preserved. Workspaces and desktop preferences survive updates and uninstall.
+Setup's **Privacy** task keeps anonymous analytics on; unchecking it creates
+`%LOCALAPPDATA%\regressify\analytics-disabled`, and checking it again removes that
+file. The marker is the only stored choice, so interactive setup starts from it
+(checked when absent) rather than from a remembered task, and silent setup, including
+in-app updates, never removes it. Pass `/MERGETASKS=!analytics` to opt out during a
+silent install. Uninstall removes the marker. See [Deploy reports](#deploy-reports)
+for what is tracked.
 Both release executables link the MSVC runtime statically.
 
 Setup is a bootstrapper, not an embedded copy of the binaries. It downloads the
@@ -261,6 +268,8 @@ The script installs into `~/.local/bin`, stores licenses under
 `~/.local/share/regressify`, and attempts Chromium preparation. Set
 `REGRESSIFY_INSTALL_DIR`, `REGRESSIFY_SHARE_DIR`, `REGRESSIFY_CLI_ONLY=1`, or
 `REGRESSIFY_SKIP_CHROMIUM=1` before invoking it to customize those choices.
+Pass `DO_NOT_TRACK=1` to `sh` (not to `curl`) to record the analytics opt-out;
+later runs without it keep an existing opt-out.
 Both macOS architectures and Linux x64 glibc have CLI and desktop binaries.
 Musl distributions and Linux ARM64 are not supported by prebuilt releases; the
 installer rejects them before downloading or changing files. Linux desktop still requires compatible
@@ -563,11 +572,26 @@ Replays use the original event ID and timestamp. If the system clock moves behin
 that timestamp, the sender waits without counting a failed attempt. Delivery is silent and best effort:
 tracking failures do not change the deployment result or appear in the UI.
 
-Set `DO_NOT_TRACK=1` before launch to disable collection and delivery and delete
-pending events. A delivery already in flight may finish; an event merely selected
-from the queue cannot start delivery after the purge. Launching does not
-collect a launch event. New event types can use the same
-[capture API](../src/analytics.rs) and `regressify_[object]_[verb]` namespace.
+To opt out, uncheck **Send anonymous usage data to help improve Regressify** during
+Windows setup or later in **Help > About**, install on macOS/Linux with
+`curl -fsSL https://regressify.eshn.dev/install.sh | DO_NOT_TRACK=1 sh`, or set
+`DO_NOT_TRACK=1` in the application's environment before launch. Installers and
+About record the choice as an empty `regressify/analytics-disabled` file beside the
+queue (`%LOCALAPPDATA%`, `~/Library/Application Support`, or
+`$XDG_DATA_HOME`/`~/.local/share`). While it exists, or with `DO_NOT_TRACK=1`, the
+CLI and Desktop collect and deliver nothing, and each launch deletes pending events;
+unchecking About deletes them immediately. A delivery already in flight may finish;
+an event merely selected from the queue cannot start delivery after the purge. Both
+enqueue and dispatch recheck the marker under the queue lock, so even if deleting
+pending events fails, a running sender keeps them unsent and retries the purge. About
+rereads the file each time it opens and writes it off the UI thread; a failed write
+restores the checkbox and explains the error below it. With `DO_NOT_TRACK=1`, the
+checkbox is unchecked and disabled. Opting out is forward-only: events PostHog already
+received stay, since anonymous IDs cannot be traced back to the user who opted out,
+and the app never contacts a server to delete them. Site removal from those
+statistics is a manual maintainer action on request. Launching does not collect a launch event. New
+event types can use the same [capture API](../src/analytics.rs) and
+`regressify_[object]_[verb]` namespace.
 
 In **Runs**, **Open Site** appears beside **Open Report** in the toolbar and on
 each published suite's row. It opens the most recently deployed site containing

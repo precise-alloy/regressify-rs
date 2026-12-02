@@ -192,6 +192,7 @@ fn interrupted_sender_replays_the_original_event_without_blocking_producers() {
             .block_on(enqueue(
                 outbox,
                 anonymous_event("suite", "finished", json!({"n":17})).unwrap(),
+                || false,
                 move |_| {
                     let _ = sender.try_send(());
                 },
@@ -287,4 +288,78 @@ fn real_worker_retries_three_times_then_defers_the_timed_out_event() {
     );
     drop(req);
     drop(sender);
+}
+
+#[tokio::test]
+async fn a_saved_opt_out_blocks_retained_retries_even_when_its_purge_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("analytics-disabled");
+    let outbox =
+        Outbox::new(root.path().join("analytics")).with_opt_out_marker(Some(marker.clone()));
+    // A pending retry: one transient failure already recorded.
+    let id = put(&outbox, "suite");
+    outbox
+        .finish(id, true, Utc::now().timestamp_millis() - 60_000)
+        .unwrap();
+    // Without an opt-out, dispatch proceeds.
+    assert_eq!(
+        outbox.dispatch_if_pending(id, async { 7 }).await.unwrap(),
+        Some(7)
+    );
+    // The marker was saved but its purge failed, so the retry is still queued.
+    std::fs::write(&marker, []).unwrap();
+    let dispatched = outbox
+        .dispatch_if_pending(id, async { panic!("Must not dispatch after opt-out") })
+        .await
+        .unwrap();
+    assert!(dispatched.is_none());
+    assert!(!outbox.is_empty().unwrap());
+    // A running sender idles and retries the purge instead of uploading the retry.
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.server_addr());
+    let wait = deliver_one(&outbox, &mut None, &host, TOKEN, REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(wait, POLL_INTERVAL);
+    assert!(server.try_recv().unwrap().is_none());
+    assert!(outbox.is_empty().unwrap());
+}
+
+#[test]
+fn an_opt_out_waits_for_a_dispatch_that_passed_its_check_before_the_marker_existed() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("analytics-disabled");
+    let outbox =
+        Outbox::new(root.path().join("analytics")).with_opt_out_marker(Some(marker.clone()));
+    let id = put(&outbox, "suite");
+    let (entered, in_lock) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let dispatcher = {
+        let outbox = outbox.clone();
+        std::thread::spawn(move || {
+            // The first poll runs under the queue lock, after the marker check passed.
+            let request = std::future::poll_fn(move |_| {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                std::task::Poll::Ready(1)
+            });
+            futures::executor::block_on(outbox.dispatch_if_pending(id, request)).unwrap()
+        })
+    };
+    in_lock.recv_timeout(DEADLINE).unwrap();
+    let opting_out = {
+        let (outbox, marker) = (outbox.clone(), marker.clone());
+        std::thread::spawn(move || {
+            set_opt_out_using(true, Some(outbox), || set_marker_opt_out(&marker, true))
+        })
+    };
+    // Opt-out cannot record the marker, or return, while that dispatch holds the lock.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists());
+    assert!(!opting_out.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(dispatcher.join().unwrap(), Some(1));
+    opting_out.join().unwrap().unwrap();
+    assert!(marker.is_file());
+    assert!(outbox.is_empty().unwrap());
 }

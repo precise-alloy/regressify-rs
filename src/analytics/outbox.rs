@@ -35,12 +35,24 @@ pub(super) enum Selection {
     Wait(Duration),
 }
 
+/// The queue root and, for the user's real queue, the opt-out marker that dispatch checks.
 #[derive(Clone)]
-pub(super) struct Outbox(PathBuf);
+pub(super) struct Outbox(PathBuf, Option<PathBuf>);
 
 impl Outbox {
     pub fn new(root: PathBuf) -> Self {
-        Self(root)
+        Self(root, None)
+    }
+
+    /// Blocks dispatch while `marker` opts out. Explicit rather than derived from the root,
+    /// so fixture queues never consult a shared temporary directory.
+    pub fn with_opt_out_marker(mut self, marker: Option<PathBuf>) -> Self {
+        self.1 = marker;
+        self
+    }
+
+    pub fn opted_out(&self) -> bool {
+        self.1.as_deref().is_some_and(super::marker_opts_out)
     }
 
     fn exists(&self) -> Result<bool> {
@@ -120,7 +132,16 @@ impl Outbox {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn push(&self, item: Pending) -> Result<()> {
+        self.push_unless(item, || false).map(|_| ())
+    }
+
+    /// Appends `item` unless `opted_out` reports an opt-out, returning whether it was
+    /// queued. The check runs under the queue lock that `purge` also takes, and opt-out
+    /// records its marker before purging, so a write either lands before the purge (and is
+    /// erased) or sees the marker; it can never follow a completed opt-out.
+    pub fn push_unless(&self, item: Pending, opted_out: impl FnOnce() -> bool) -> Result<bool> {
         #[cfg(unix)]
         ensure_durable_dir(&self.0, &|dir| File::open(dir)?.sync_all())?;
         #[cfg(not(unix))]
@@ -129,11 +150,15 @@ impl Outbox {
         }
         ensure!(self.exists()?, "Missing analytics directory");
         let _lock = self.lock_queue()?;
+        if opted_out() {
+            return Ok(false);
+        }
         let mut queue = self.read()?;
         prune(&mut queue, Utc::now().timestamp_millis());
         queue.push_back(item);
         queue.drain(..queue.len().saturating_sub(LIMIT));
-        self.save(&queue)
+        self.save(&queue)?;
+        Ok(true)
     }
 
     pub fn select(&self, now: i64) -> Result<Selection> {
@@ -185,7 +210,9 @@ impl Outbox {
         let mut request = std::pin::pin!(request);
         let first = {
             let _lock = self.lock_queue()?;
-            if !self.read()?.iter().any(|item| item.id == id) {
+            // Recheck the opt-out here, independently of purge: if its purge failed,
+            // retained events must still never be dispatched after the choice was saved.
+            if self.opted_out() || !self.read()?.iter().any(|item| item.id == id) {
                 return Ok(None);
             }
             // Commit dispatch (first poll) under the same lock as purge/eviction.
@@ -208,6 +235,25 @@ impl Outbox {
         if self.exists()? {
             let _lock = self.lock_queue()?;
             self.save(&VecDeque::new())?;
+        }
+        Ok(())
+    }
+
+    /// Records an opt-out through `write`, then purges, in one queue-lock scope. A dispatch
+    /// checks the marker and commits its first poll under this lock, so one that passed its
+    /// check before the marker existed has already committed when this returns; none can
+    /// commit afterwards. Without a queue directory nothing can dispatch, and if the lock
+    /// cannot be taken a dispatch cannot take it either, so the choice is still recorded.
+    pub fn opt_out(&self, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let lock = match self.exists() {
+            Ok(true) => self.lock_queue().ok(),
+            _ => None,
+        };
+        write()?;
+        if lock.is_some() {
+            // A failed purge stays silent: dispatch rechecks the marker and the next
+            // launch purges again.
+            let _ = self.save(&VecDeque::new());
         }
         Ok(())
     }

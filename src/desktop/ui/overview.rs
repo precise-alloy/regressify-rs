@@ -498,7 +498,8 @@ impl Workbench {
         const LICENSE_URL: &str =
             "https://github.com/precise-alloy/regressify-rs/blob/master/LICENSING.md";
         const SOURCE_URL: &str = "https://github.com/precise-alloy/regressify-rs";
-        window.open_dialog(cx, |dialog, _, _| {
+        let usage = cx.new(usage_data::UsageData::new);
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("About")
                 .child(
@@ -591,6 +592,7 @@ impl Workbench {
                             .accessibility_label(SOURCE_URL),
                     ),
                 )
+                .child(usage_data::render(&usage, window, cx))
                 .footer(
                     gpui_kit::component::dialog::DialogFooter::new().child(
                         // DialogClose owns its trigger ID; retain the application's observation scope.

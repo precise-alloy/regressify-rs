@@ -20,6 +20,10 @@ from unittest import mock
 import release_feed
 import yaml
 
+# install.sh writes the analytics opt-out marker into the real data directory when
+# DO_NOT_TRACK=1; tests that want it set HOME explicitly instead of inheriting it.
+os.environ.pop("DO_NOT_TRACK", None)
+
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = yaml.load(
@@ -428,7 +432,13 @@ gh() {
         self.assertIn("PrivilegesRequired=lowest", installer)
         self.assertIn("CloseApplications=no", installer)
         self.assertIn("if CheckForMutexes(", installer)
-        self.assertNotIn("[UninstallDelete]", installer)
+        # Uninstall removes only the analytics opt-out marker (whoever created it) and its
+        # folder if empty, never workspaces, preferences, or the Chromium cache.
+        uninstall_delete = installer.split("[UninstallDelete]\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(uninstall_delete.splitlines(), [
+            'Type: files; Name: "{localappdata}\\regressify\\analytics-disabled"',
+            'Type: dirifempty; Name: "{localappdata}\\regressify"',
+        ])
 
     def test_windows_installer_foreground_handoff_is_smoke_tested(self):
         step = next(step for step in WORKFLOW["jobs"]["installer"]["steps"]
@@ -448,7 +458,7 @@ gh() {
         desktop = (ROOT / "src/bin/desktop.rs").read_text(encoding="utf-8")
         smoke = (ROOT / "ci/build-installer.ps1").read_text(encoding="utf-8")
         self.assertIn("BeforeInstall: PrepareChromium", installer)
-        self.assertIn("RegisterCliPath(ExpandConstant('{app}'));\n    CleanupPreviousInstall(ExpandConstant('{app}'), ExpandConstant('{groupname}'));\n    PrepareChromium;", installer)
+        self.assertIn("RegisterCliPath(ExpandConstant('{app}'));\n    ApplyAnalyticsChoice;\n    CleanupPreviousInstall(ExpandConstant('{app}'), ExpandConstant('{groupname}'));\n    PrepareChromium;", installer)
         self.assertIn("if ChromiumPrepared then", installer)
         self.assertIn("{param:SKIPCHROMIUM|0}", installer)
         self.assertIn("ExecAndLogOutput(", installer)
@@ -2049,6 +2059,153 @@ class ReleaseFeedTests(unittest.TestCase):
             result = subprocess.run([bash, "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(existing.read_text(encoding="utf-8"), "keep installed binary")
+
+    def test_windows_installer_records_analytics_opt_out_choice(self):
+        installer = (ROOT / "installer/regressify.iss").read_text(encoding="utf-8")
+        tasks = installer.split("[Tasks]\n", 1)[1].split("\n\n", 1)[0]
+        task = next(line for line in tasks.splitlines() if not line.startswith(";"))
+        self.assertIn('Name: "analytics"', task)
+        self.assertIn('Description: "Send anonymous usage data to help improve Regressify"', task)
+        self.assertIn('GroupDescription: "Privacy:"', task)
+        # Checked by default: the task carries no "unchecked" flag.
+        self.assertNotIn("Flags:", task)
+        # The marker is the only stored choice: the desktop About toggle changes it too, so
+        # neither remembered tasks nor silent updates may override it.
+        self.assertIn("UsePreviousTasks=no", installer)
+        page = installer.split("procedure CurPageChanged(CurPageID: Integer);", 1)[1].split("\nend;\n", 1)[0]
+        self.assertIn("CurPageID = wpSelectTasks", page)
+        self.assertIn("{param:TASKS|}", page)
+        self.assertIn("{param:MERGETASKS|}", page)
+        self.assertIn("WizardSelectTasks('!analytics')", page)
+        # The installer and analytics::opt_out_marker must agree on the marker location.
+        self.assertIn("AnalyticsMarkerDir = '{localappdata}\\regressify';", installer)
+        self.assertIn("AnalyticsMarkerName = 'analytics-disabled';", installer)
+        analytics = (ROOT / "src/analytics.rs").read_text(encoding="utf-8")
+        self.assertRegex(analytics, r'\.data_local_dir\(\)\s*\.join\("regressify"\)\s*\.join\("analytics-disabled"\)')
+        apply = installer.split("procedure ApplyAnalyticsChoice;", 1)[1].split("\nend;\n", 1)[0]
+        self.assertIn("if WizardIsTaskSelected('analytics') then", apply)
+        self.assertIn("DeleteFile(Marker)", apply)
+        self.assertLess(apply.index("if WizardSilent then"), apply.index("DeleteFile(Marker)"))
+        # Opting in with a marker that cannot be deleted (e.g. a directory) must report that
+        # usage data stays off, never silently succeed or delete directory contents.
+        opt_in = apply.split("if WizardIsTaskSelected('analytics') then", 1)[1].split("\n  end\n  else", 1)[0]
+        self.assertLess(opt_in.index("DeleteFile(Marker)"), opt_in.index("if AnalyticsOptedOut() then"))
+        self.assertIn("usage data could not be turned back on", opt_in)
+        self.assertNotIn("DelTree", apply)
+        self.assertNotIn("RemoveDir", apply)
+        self.assertIn("SaveStringToFile(Marker, '', False)", apply)
+        # Files and PATH are committed at ssPostInstall: a failed opt-out write warns and
+        # continues instead of aborting the remaining post-install steps.
+        self.assertNotIn("RaiseException", apply)
+        self.assertIn("your choice not to send usage data could not be saved", apply)
+        # In-app updates must stay silent so setup never removes the marker during them.
+        updater = (ROOT / "src/desktop/updates.rs").read_text(encoding="utf-8")
+        self.assertIn('"/VERYSILENT"', updater)
+        self.assertIn('command.args(["/SP-", "/SILENT", "/NORESTART"])', updater)
+        smoke = (ROOT / "ci/build-installer.ps1").read_text(encoding="utf-8")
+        self.assertIn("Installer smoke tests will not modify an existing analytics opt-out", smoke)
+        self.assertNotIn("originalAnalyticsOptOut", smoke)
+        self.assertIn("/MERGETASKS=!analytics", smoke)
+        self.assertIn("Silent opt-out did not record the analytics marker.", smoke)
+        self.assertIn("Upgrade did not keep the previous analytics opt-out.", smoke)
+        self.assertIn("Uninstall left the analytics opt-out marker behind.", smoke)
+
+    def test_unix_install_script_records_analytics_opt_out(self):
+        bash = os.environ.get("BASH_PATH") or shutil.which("bash")
+        if not bash:
+            self.skipTest("Bash is required for install.sh checks")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            assets = root / "assets"
+            assets.mkdir()
+            archives = []
+            for target in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
+                for app, binary in (("cli", "regressify"), ("desktop", "regressify-desktop")):
+                    archive_name = f"regressify-{app}-{target}.zip"
+                    archive_path = assets / archive_name
+                    with zipfile.ZipFile(archive_path, "w") as zf:
+                        zf.writestr(binary, "#!/bin/sh\nexit 0\n")
+                        zf.writestr("LICENSE", "AGPL")
+                        zf.writestr("LICENSING.md", "Exception")
+                    data = archive_path.read_bytes()
+                    archives.append((archive_name, len(data), hashlib.sha256(data).hexdigest()))
+            manifest_path = root / "latest.txt"
+            manifest_path.write_text(
+                release_feed.manifest_text("v1.2.3", "1.2.3.0", 22, "a" * 64, archives),
+                encoding="utf-8",
+            )
+            # Git Bash on Windows needs POSIX paths; absolute XDG_DATA_HOME values too.
+            script = (
+                'if command -v cygpath >/dev/null; then\n'
+                '  REGRESSIFY_MANIFEST_FILE="$(cygpath -u "$REGRESSIFY_MANIFEST_FILE")"\n'
+                '  REGRESSIFY_ASSETS_DIR="$(cygpath -u "$REGRESSIFY_ASSETS_DIR")"\n'
+                '  REGRESSIFY_INSTALL_DIR="$(cygpath -u "$REGRESSIFY_INSTALL_DIR")"\n'
+                '  REGRESSIFY_SHARE_DIR="$(cygpath -u "$REGRESSIFY_SHARE_DIR")"\n'
+                '  REGRESSIFY_APP_DIR="$(cygpath -u "$REGRESSIFY_APP_DIR")"\n'
+                '  HOME="$(cygpath -u "$HOME")"\n'
+                '  case "${XDG_DATA_HOME:-}" in ?:*) XDG_DATA_HOME="$(cygpath -u "$XDG_DATA_HOME")" ;; esac\n'
+                'fi\n'
+                'sh website/public/install.sh'
+            )
+
+            def install(name, os_name, arch, do_not_track, xdg=None):
+                home = root / f"home-{name}"
+                home.mkdir(exist_ok=True)
+                env = dict(
+                    os.environ,
+                    HOME=home.as_posix(),
+                    REGRESSIFY_OS=os_name,
+                    REGRESSIFY_ARCH=arch,
+                    REGRESSIFY_LIBC="gnu" if os_name == "Linux" else "",
+                    REGRESSIFY_MANIFEST_FILE=manifest_path.as_posix(),
+                    REGRESSIFY_ASSETS_DIR=assets.as_posix(),
+                    REGRESSIFY_INSTALL_DIR=(root / f"bin-{name}").as_posix(),
+                    REGRESSIFY_SHARE_DIR=(root / f"share-{name}").as_posix(),
+                    REGRESSIFY_APP_DIR=(root / f"apps-{name}").as_posix(),
+                    REGRESSIFY_SKIP_CHROMIUM="1",
+                )
+                env.pop("XDG_DATA_HOME", None)
+                if do_not_track is not None:
+                    env["DO_NOT_TRACK"] = do_not_track
+                if xdg is not None:
+                    env["XDG_DATA_HOME"] = xdg
+                result = subprocess.run([bash, "-c", script], cwd=ROOT, env=env,
+                                        capture_output=True, text=True, check=False, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return home, result.stdout
+
+            for name, os_name, arch, relative in [
+                ("mac", "Darwin", "arm64", "Library/Application Support/regressify/analytics-disabled"),
+                ("linux", "Linux", "x86_64", ".local/share/regressify/analytics-disabled"),
+            ]:
+                with self.subTest(os=os_name):
+                    # Without DO_NOT_TRACK nothing is written.
+                    home, output = install(name, os_name, arch, None)
+                    marker = home / relative
+                    self.assertFalse(marker.exists())
+                    self.assertNotIn("analytics disabled", output)
+                    # Only the exact value 1 opts out.
+                    install(name, os_name, arch, "0")
+                    self.assertFalse(marker.exists())
+                    home, output = install(name, os_name, arch, "1")
+                    self.assertTrue(marker.is_file())
+                    self.assertEqual(marker.read_bytes(), b"")
+                    self.assertIn("Anonymous usage analytics disabled", output)
+                    # A routine update without DO_NOT_TRACK keeps the opt-out.
+                    install(name, os_name, arch, None)
+                    self.assertTrue(marker.is_file())
+                    # Re-running with the opt-out is idempotent.
+                    install(name, os_name, arch, "1")
+                    self.assertTrue(marker.is_file())
+
+            xdg_data = root / "xdg data"
+            install("xdg", "Linux", "x86_64", "1", xdg=xdg_data.as_posix())
+            self.assertTrue((xdg_data / "regressify/analytics-disabled").is_file())
+            self.assertFalse((root / "home-xdg/.local/share/regressify").exists())
+            # A relative XDG_DATA_HOME is ignored, matching the directories crate.
+            home, _ = install("xdg-relative", "Linux", "x86_64", "1", xdg="relative/data")
+            self.assertTrue((home / ".local/share/regressify/analytics-disabled").is_file())
+            self.assertFalse((ROOT / "relative").exists())
 
     def test_unix_install_script_keeps_previous_app_when_replacement_fails(self):
         bash = os.environ.get("BASH_PATH") or shutil.which("bash")

@@ -88,8 +88,8 @@ Verified: 2026-11-26
   digest fixture counts three paths/15 bytes although only one blob uploads;
   the cached Cloudflare fixture excludes hosting-policy files. Deployment workers
   can exit immediately: await the [durable enqueue](../../src/analytics/outbox.rs),
-  not HTTP. The process-local sender owns its runtime; request futures can log
-  on drop, so its entire lifetime stays silent. See the [analytics skill](../../.github/skills/product-analytics/SKILL.md).
+  not HTTP. The sender stays silent (request futures log on drop). Opt-out marker
+  tests use an invalid name on Windows, which reports a file-as-parent as NotFound; see the [analytics skill](../../.github/skills/product-analytics/SKILL.md).
 - [Status summaries](../../src/snapshot/site.rs) use `/_snapshot/status.json`
   with aggregate counts and generation time. They revalidate and permit anonymous
   CORS reads; exact ZIP/Netlify inventories include this extra file.

@@ -7,7 +7,7 @@ sidebar:
 # would not say which overview the card leads to.
 next:
   label: Desktop app overview
-lastUpdated: 2026-11-04
+lastUpdated: 2026-11-30
 ---
 
 This guide takes you from an empty folder to a reviewed visual check. It is adapted from the repository's
@@ -33,6 +33,9 @@ offline runs:
 ```sh
 regressify install
 ```
+
+Regressify sends anonymous usage data when you publish a report. You can turn it off during setup or later in
+**Help** > **About**; see [Anonymous usage data](/docs/desktop-app/install/#anonymous-usage-data).
 
 ## Create a workspace
 
