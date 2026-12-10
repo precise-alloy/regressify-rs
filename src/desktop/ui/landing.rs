@@ -696,6 +696,73 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_restart_deferred_by_a_preference_save_rechecks_landing_drafts(
+        cx: &mut TestAppContext,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, view) = super::super::tests::editor(cx, root.path());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let relaunch: Relauncher =
+            Arc::new(move |_: &std::path::Path, _: Option<&std::path::Path>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |this, cx| {
+                this.preferences_path = Some(root.path().join("settings.json"));
+                this.updates
+                    .update(cx, |updates, _| updates.seed_macos(Some(relaunch)));
+                // The Restart was already accepted and now waits for the preference save.
+                this.close_after_preferences = true;
+                this.updates
+                    .update(cx, |updates, _| updates.install_on_close = true);
+                this.save_preferences(window, cx);
+                assert!(this.preferences_saving);
+                // A landing draft opened during the save wait.
+                this.landing.update(cx, |state, cx| {
+                    state.catalog_path = Some(root.path().join("landing-apps.json"));
+                    state.set_app(None, window, cx);
+                    state.add_site(
+                        LandingSite {
+                            heading: "Remote".into(),
+                            subheading: String::new(),
+                            url: "https://someone-else.example/".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                assert!(this.landing.read(cx).dirty(cx));
+            });
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            !view.read(cx).preferences_saving && window.try_find("landing-save-pending").is_some()
+        })
+        .await;
+        super::super::tests::settle_dialog(cx, handle).await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            // The landing guard owns the restart: nothing was relaunched, and the deferred
+            // restart intent is cleared until the guard continues it.
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!view.read(cx).updates.read(cx).install_on_close);
+            assert!(!view.read(cx).close_after_preferences);
+            assert!(matches!(
+                view.read(cx).landing.read(cx).pending,
+                Some(LandingAction::Restart)
+            ));
+            assert!(window.find("landing-save-pending").visible());
+            assert!(window.find("landing-discard").visible());
+            assert!(window.find("landing-keep-editing").visible());
+            window.click("landing-discard", cx);
+        })
+        .unwrap();
+        wait_for_relaunch(cx, handle, &calls).await;
+    }
+
+    #[gpui_kit::test]
     async fn restart_continues_into_the_update_after_discarding_the_landing_draft(
         cx: &mut TestAppContext,
     ) {
