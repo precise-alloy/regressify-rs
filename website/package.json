@@ -18,7 +18,7 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/rss": "^4.0.19",
+    "@astrojs/rss": "^4.0.20",
     "@astrojs/sitemap": "^3.7.6",
     "@astrojs/starlight": "0.43.2",
     "@tailwindcss/vite": "4.3.5",
