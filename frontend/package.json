@@ -40,7 +40,7 @@
     "pngjs": "7.0.0",
     "postcss": "^8.5.34",
     "postcss-value-parser": "4.2.0",
-    "tailwindcss": "4.3.3",
+    "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite": "^8.4.0"
   }
