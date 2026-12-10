@@ -16,6 +16,13 @@ are historical evidence, not open implementation tasks.
   already quit and the app must be reopened manually. The `open` wait is bounded at 30 s;
   a launch accepted by LaunchServices can still start afterward and only activates this
   window. Fixing both needs a startup handshake and a workspace ownership protocol.
+- Open (accepted limits, rare edge cases): (1) a confirmed macOS Restart waiting on a
+  preference save is tied to the update notice row, so a newer notice arriving in that window
+  can turn it into "No verified update is ready"; (2) a peer installing a release and the
+  feed then rolling back below it shows Failed instead of Restart; (3) a failed removal of
+  `.Regressify.lock` is not reported separately and the next install refuses it; (4) a
+  404 "no release" result is persisted only together with its check ticket, so a peer may keep
+  an obsolete banner if the cache file was unwritable at reservation time.
 - Resolved in source: killed downloads left `download-*`/`binary-*` files in the update
   cache; each bundle now has its own work subfolder, and its next install (under the bundle's
   lock) removes the leftovers, never another bundle's files
