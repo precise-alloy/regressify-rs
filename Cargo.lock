@@ -6287,9 +6287,9 @@ dependencies = [
 
 [[package]]
 name = "posthog"
-version = "1.9.1"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b078a3d6c3657c47f714ac0513bb46a3ab07349bb0e62a5c46aeeecf5203093e"
+checksum = "cc4f7b62f4e2b5d7036c2d67fed699993dbe103c81ae24ce25683a8775bd23d4"
 dependencies = [
  "brotli",
  "bytes",
@@ -6311,9 +6311,9 @@ dependencies = [
 
 [[package]]
 name = "posthog-rs"
-version = "1.7.1"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "453991e01dad5119911fc8034aa6530a2160d7128fe1963c497422befdc2f32e"
+checksum = "c2c63105729edb63340bf83ad4418a3c671c0078c47d742890241e49ff851280"
 dependencies = [
  "posthog",
 ]
