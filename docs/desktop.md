@@ -341,8 +341,11 @@ folder) only the copy-command flow is offered. Clicking it, and nothing earlier:
    mark persists across restarts: when the live app still reports the recorded version the mark
    is stale (nothing swapped, or the rollback finished) and is cleared; otherwise the updater
    refuses further installs and never deletes that folder. `install.sh` does not read the
-   mark, so restore the preserved app (and delete the mark file) before running any
-   installer, in-app or terminal;
+   mark, so resolve it before running any installer, in-app or terminal: the mark names the
+   stage folder, and the previous app may instead already be in `Regressify.app.previous`
+   (for example when only the final folder flush failed). Restore that previous app only if
+   the live app is broken; if the live app runs correctly, or the recorded stage no longer
+   exists, deleting the mark file is enough;
 6. shows **Restart**. Restart uses the same unsaved-work guards as quitting (including the
    landing-app editor: Save or Discard continues into the restart, Keep editing cancels it),
    then runs `/usr/bin/open -n <app> --args <workspace>` off the UI thread and quits when it
