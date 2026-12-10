@@ -37,7 +37,7 @@ jobs:
       SITE_ORIGIN: https://regressify.eshn.dev
       CLI_ARCHIVE: regressify-cli-x86_64-unknown-linux-gnu.zip
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -77,7 +77,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "cli-sha256=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.release.outputs.tag }}
           path: release-source
@@ -125,7 +125,7 @@ jobs:
             cp "$RUNNER_TEMP/legacy-mcp/content/catalog.json" "$RUNNER_TEMP/mcp-catalog.json"
           fi
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24.22.1'
 

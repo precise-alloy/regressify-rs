@@ -169,6 +169,45 @@ The tests expect the supplied synthetic workspace, not arbitrary user reports.
 - [hosting](hosting): Azure/Netlify fallback, security, and cache policies.
 - [tests](tests): browser workflows and a synthetic screenshot page.
 
+## Styling
+
+Components are styled with Tailwind CSS v4 utilities. [src/styles.css](src/styles.css)
+holds the fonts, the light/dark palette variables (mirrored by the critical palette
+in [index.html](index.html)), element defaults in `@layer base`, and in
+`@layer components` only the classes that markup outside React also uses: the
+landing page pre-rendered by [landing.rs](../src/desktop/landing.rs) and safe
+Markdown inside `.report-subheading`. Keep those class names in sync with the
+renderer. Shared class lists for primitives (icon buttons, segmented controls,
+buttons, status dots) are exported from [ui.tsx](src/components/ui.tsx).
+
+- **Palette utilities.** `@theme inline` maps the variables to `bg-surface`,
+  `bg-subtle`, `text-foreground`, `text-muted`, `border-border`, `text-accent`,
+  `bg-accent-soft`, `text-pass`, `text-fail`, `bg-error-soft`, `bg-canvas`, and so on,
+  so a theme switch changes only the variables.
+- **Hooks.** Semantic classes that tests or scripts select by (for example
+  `.comparison-lane`, `.image-pane`, `.capture-card`, `.results-table`,
+  `.review-scroll`) stay on their elements without styles. Check `tests/` and
+  `querySelector`/`closest` calls before removing one.
+- **Variants.** `hover:` is a plain `:hover` (Tailwind's default requires
+  `@media (hover: hover)`). Write `max-width: 760px` as `max-[761px]:`, because
+  Tailwind's `max-*` variants exclude their value. Name nested groups
+  (`group/card`, `group-hover/card:`).
+- **Class extraction.** Leave a space before `${...}` in class template literals:
+  Tailwind cannot extract a class written directly against an expression, such
+  as `print:hidden${extra}`, and silently omits it.
+- **Text links.** Links that open a page or URL as text (breadcrumbs, back link,
+  suite names, footer, capture URLs, landing site links) use the `link` class:
+  `--link`, `--link-hover`, and `--link-visited` colors, an underline, and a
+  pointer cursor. Markdown links in `.report-subheading` get the same rule.
+  Controls that happen to be links (cards, navigation rows, icon buttons) keep
+  their own styles. The `text links show` browser test explains how `:visited`
+  is checked.
+- **Exact equivalents.** Use `[border:0]`, `[outline:0]`, `[list-style:none]`, and
+  `[box-shadow:...]` when the intent is the CSS shorthand; `border-0`, `outline-0`,
+  `list-none`, and `shadow-*` leave a solid style, keep the list position, or add
+  ring layers. Use `rounded-[50%]` for circles, `text-[13px]` when only the size
+  changes, and `[transition:...]` when the timing should stay `ease`.
+
 ## Landing Pages
 
 The desktop [landing renderer](../src/desktop/landing.rs) pre-renders headings,
@@ -344,7 +383,11 @@ are external source pages, not local report artifacts, and remain unchanged.
 Configure any CDN to **include the `v` query parameter in its cache key** and keep
 it on origin requests. Generated asset policies use immutable one-year caching.
 **The entry HTML must revalidate** so visitors discover new versions; do not cache
-`/`, `/index.html`, or SPA route responses indefinitely. Publish the complete output
+`/`, `/index.html`, or SPA route responses indefinitely. Hosts match header rules
+against the requested path, and a capture route such as
+`/suites/<suite>/images/<capture>.png` is the entry page, so the
+[hosting policies](hosting/_headers) select immutable files by their `_snapshot`
+directory, never by extension. Publish the complete output
 atomically, as the desktop Azure/Netlify/Cloudflare deployers do. Old versions are not retained
 at the origin; reload an old report after a deployment. The local preview rejects
 stale `v` values, making accidental version/content mismatches visible.
@@ -354,9 +397,9 @@ replaces individual files atomically, and writes HTML last. It removes obsolete
 files only inside the generated `_snapshot` directory. Capture history and raw
 comparison reports are untouched. Desktop deployment includes only dependencies
 of the current manifest and refreshes query versions after image compression.
-Azure (250 MiB Free, 500 MiB Standard) and Cloudflare (2 GiB) share budget-aware PNG
-optimization in temporary copies. Original captures and stable filenames remain
-unchanged; diffs and error placeholders stay lossless.
+Azure (250 MiB Free, 500 MiB Standard) applies budget-aware PNG optimization in
+temporary copies; Cloudflare sets no total size budget. Original captures and
+stable filenames remain unchanged; diffs and error placeholders stay lossless.
 
 Deploy at the site's origin root. Routes are `/`, `/suites/:suiteId`, and
 `/suites/:suiteId/images/:captureId`. Serve `/index.html` for suite-route requests,
@@ -456,12 +499,18 @@ Overview and suite footers stay at the bottom of short pages and follow longer
 content without covering it. Image review remains footer-free.
 
 Image comparison uses bounded image panes with independent canvas scrolling.
-Unmodified mouse-wheel, trackpad, and touch scrolling move the active image pane.
+Unmodified mouse-wheel and trackpad scrolling move the active image pane. Drag
+one finger to pan, or pan and pinch with two fingers in one lane. Lifting one
+finger resumes dragging; the gesture does not zoom the page or adjust the blend slider.
+A pinch starts from the current fitted size even if the lane was resized after
+touch-down. Dragging after pointer-wheel zoom preserves its padded scroll range.
 Left-drag pans that pane using pointer capture, without changing zoom or wipe
 position; release, cancellation, lost capture, blur, or a view change clears the
 gesture. Ctrl/Cmd+wheel selects the next zoom preset around the pointer; zoom
-buttons use the same 25-800% presets as desktop. Fit width (the web default) and
-Fit to window remain responsive and never upscale. Actual size selects 100%.
+buttons and `+`/`-` select presets from 25% up to 10000% (100×) around each
+visible lane's center, clamped at the image edges. Magnified comparison images
+show crisp pixels above 100% and a grid above 1000%; fit views retain smooth scaling. Fit width (the
+web default) and Fit to window remain responsive and never upscale. Actual size selects 100%.
 Each mode retains its zoom for the current capture; selecting another capture
 resets it. Double-click toggles actual size and fit-to-window. The focused image
 surface accepts `+`/`-`, `0` (window), `1` (actual), `W` (width), arrow keys to pan,
@@ -472,7 +521,13 @@ Hover any image to show synchronized crosshairs at the same image-pixel coordina
 in all three lanes. White guides with dark outlines stay one screen pixel wide at
 every zoom level. Missing images and coordinates outside a smaller image have no
 guides. Moving off the image, scrolling, changing views, or using touch clears them.
-Wipe follows mouse movement without dragging; its slider supports keyboard and touch.
+Wipe follows mouse movement without snapping to percentage steps. The slider
+supports keyboard and touch in whole percentages. Optional `placeholderImages`
+flags (`reference`, `test`, `diff`) control sampling and grid visibility in the
+viewer. A placeholder cannot send or receive a crosshair, but the remaining real
+lanes still can, even when the capture has an error. Regenerated reports can
+explicitly mark all three false when a diagnostic
+names no lane; older reports without flags keep their diagnostic fallback.
 
 Hover or focus the Info icon for mismatch/threshold statistics, dimensions, capture
 and run details, source URLs, and engine errors. The bubble allows native text

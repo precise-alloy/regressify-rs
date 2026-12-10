@@ -11,7 +11,14 @@ import {
   Scan,
   SquareSplitHorizontal,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  type TouchEvent,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   alignedRowToImageRow,
   type Capture,
@@ -19,8 +26,10 @@ import {
   imageRowToAlignedRow,
 } from "../data/report";
 import { CaptureInfo } from "./CaptureInfo";
-import { IconButton, ReportImage } from "./ui";
+import { IconButton, iconButton, ReportImage, segmented, segmentedItem } from "./ui";
 
+// One-screen-pixel white crosshair strokes with a dark outline.
+const guideLine = "absolute bg-[#ffffff] [box-shadow:0_0_0_1px_#000000b3]";
 const modes = [
   ["side", "Side by side", Columns2],
   ["wipe", "Wipe", SquareSplitHorizontal],
@@ -31,6 +40,15 @@ const modes = [
 ] as const;
 type Mode = (typeof modes)[number][0];
 type Size = { width: number; height: number };
+type Point = { x: number; y: number };
+type Anchor = {
+  scroll: HTMLElement;
+  element: HTMLElement;
+  imageX: number;
+  imageY: number;
+  // Null targets follow the visible center even if zoom changes native scrollbars.
+  target: Point | null;
+};
 type Fit = "width" | "area" | "manual";
 type View = {
   fit: Fit;
@@ -38,10 +56,51 @@ type View = {
   // Fractions of unused lane space keep fitted dragging bounded after resize.
   horizontalPosition?: number;
   verticalPosition?: number;
-  padding?: { left: number; top: number; right: number; bottom: number }[];
+  padding?: { left: number | string; top: number | string; right: number; bottom: number }[];
 };
 const fallback: Size = { width: 640, height: 400 };
+const cssLength = (value: number | string) => (typeof value === "number" ? `${value}px` : value);
 
+type SpanLimit = { finger: 0 | 1; direction: Point; span: number };
+const pinchThreshold = 8;
+
+function pinchStep(
+  scale: number,
+  minimum: number,
+  previousSpan: number,
+  span: number,
+  movement: [Point, Point],
+  limit: SpanLimit | undefined,
+) {
+  // A single clipped finger packet can be half of a parallel pan. Keep just its
+  // unmatched overtravel until the peer catches up; a genuine reversal starts
+  // from the last span, not from an overshoot beyond the zoom limit.
+  const still = (p: Point) => p.x === 0 && p.y === 0;
+  const finger = still(movement[1]) ? 0 : still(movement[0]) ? 1 : undefined;
+  const reversing = scale === minimum ? span > previousSpan : span < previousSpan;
+  const paired =
+    limit &&
+    !(finger === limit.finger && reversing) &&
+    movement.every((p) => still(p) || p.x * limit.direction.x + p.y * limit.direction.y > 0);
+  const reference = paired ? limit.span : previousSpan;
+  const raw = (scale * span) / reference;
+  const next = Math.max(minimum, Math.min(maxZoom, raw));
+  let held: SpanLimit | undefined;
+  if (raw !== next) {
+    if (paired) held = limit;
+    else if (!limit && finger !== undefined) {
+      held = { finger, direction: movement[finger], span: (reference * next) / scale };
+    }
+  }
+  return { next, held, reference };
+}
+
+function anchorTarget(scroll: HTMLElement, target: Point | null) {
+  return target ?? { x: scroll.clientWidth / 2, y: scroll.clientHeight / 2 };
+}
+
+const maxZoom = 100;
+const pixelGridThreshold = 10;
 const zoomLevels = [
   0.25,
   1 / 3,
@@ -62,11 +121,22 @@ const zoomLevels = [
   5,
   6,
   8,
+  10,
+  12.5,
+  15,
+  20,
+  25,
+  32,
+  40,
+  50,
+  64,
+  80,
+  maxZoom,
 ];
 
 export function nextZoom(current: number, increase: boolean): number {
   return increase
-    ? (zoomLevels.find((value) => value > current + 0.001) ?? 8)
+    ? (zoomLevels.find((value) => value > current + 0.001) ?? maxZoom)
     : (zoomLevels.findLast((value) => value < current - 0.001) ?? Math.min(current, 0.25));
 }
 
@@ -74,6 +144,22 @@ export function imageFitScale(image: Size, viewport: Size, fit: Fit): number {
   return Math.max(
     0.001,
     Math.min(1, viewport.width / image.width, fit === "area" ? viewport.height / image.height : 1),
+  );
+}
+
+function PixelGrid({ size, scale }: { size: Size; scale: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="pixel-grid pointer-events-none absolute top-0 left-0 origin-top-left [background-image:linear-gradient(to_right,#c0c0c038_1px,transparent_1px),linear-gradient(to_bottom,#c0c0c038_1px,transparent_1px)]"
+      style={{
+        width: size.width * scale,
+        height: size.height * scale,
+        backgroundSize: `${scale}px ${scale}px`,
+        // The parent scales the screenshot, but the grid strokes stay one CSS pixel wide.
+        transform: `scale(${1 / scale})`,
+      }}
+    />
   );
 }
 
@@ -138,6 +224,7 @@ export function ComparisonViewer({
 }) {
   const { getSize, isLoaded } = useImageSizes(capture);
   const [blend, setBlend] = useState(50);
+  const sliderPercent = Math.round(blend);
   const [zoom, setZoom] = useState<{
     capture: Capture;
     views: Partial<Record<Mode, View>>;
@@ -166,18 +253,21 @@ export function ComparisonViewer({
   const scrollPositions = useRef(new WeakMap<HTMLElement, { left: number; top: number }>());
   const toolbar = useRef<HTMLDivElement>(null);
   const gestureScope = useRef({ capture, mode: requestedMode });
-  const anchors = useRef<
-    {
-      x: number;
-      y: number;
-      imageX: number;
-      imageY: number;
-      element: HTMLElement;
-      scroll: HTMLElement;
-    }[]
-  >([]);
+  const anchors = useRef<Anchor[]>([]);
+  const touchGesture = useRef<{
+    scroll: HTMLElement;
+    ids: number[];
+    startDistance: number;
+    lastDistance: number;
+    lastCenter: Point;
+    points: [Point, Point?];
+    limit?: SpanLimit;
+    minimum: number;
+    currentScale: number;
+    anchors: Anchor[];
+  } | null>(null);
   const pan = useRef<{
-    pointer: number;
+    pointer: number | null;
     x: number;
     y: number;
     left: number;
@@ -211,11 +301,23 @@ export function ComparisonViewer({
   const referenceSize = getSize(capture.reference) || fallback;
   const testSize = getSize(capture.test) || fallback;
   const diffSize = getSize(capture.diff);
+  // Older reports only identify failed lanes through their capture diagnostic.
+  const legacyTestPlaceholder =
+    capture.error !== null && !capture.error.startsWith("Reference scenario failed to capture:");
+  const placeholders = capture.placeholderImages ?? {
+    reference:
+      capture.error !== null &&
+      (capture.error.startsWith("Reference scenario failed to capture:") ||
+        capture.error.startsWith("Both reference and test scenarios failed to capture")),
+    test: legacyTestPlaceholder,
+    diff: legacyTestPlaceholder && capture.test !== null && capture.diff === capture.test,
+  };
   const lanes = [
     {
       label: "Reference",
       path: capture.reference,
       size: referenceSize,
+      placeholder: placeholders.reference,
       gap: imageAlignmentGaps(
         capture.alignment?.referenceGaps ?? capture.alignment?.reference,
         referenceSize.height,
@@ -226,6 +328,7 @@ export function ComparisonViewer({
       label: "Test",
       path: capture.test,
       size: testSize,
+      placeholder: placeholders.test,
       gap: imageAlignmentGaps(
         capture.alignment?.testGaps ?? capture.alignment?.test,
         testSize.height,
@@ -233,12 +336,22 @@ export function ComparisonViewer({
       ),
     },
     ...(capture.diff
-      ? [{ label: "Diff", path: capture.diff, size: diffSize || fallback, gap: null }]
+      ? [
+          {
+            label: "Diff",
+            path: capture.diff,
+            size: diffSize || fallback,
+            placeholder: placeholders.diff,
+            gap: null,
+          },
+        ]
       : []),
   ];
   const laneWidth = Math.max(...lanes.map((lane) => lane.size.width));
   const single =
     mode === "reference" ? capture.reference : mode === "diff" ? capture.diff : capture.test;
+  const singlePlaceholder =
+    mode === "reference" || mode === "test" || mode === "diff" ? placeholders[mode] : false;
   const size =
     mode === "side"
       ? {
@@ -251,7 +364,10 @@ export function ComparisonViewer({
             height: Math.max(referenceSize.height, testSize.height),
           }
         : getSize(single) || fallback;
-  const panes = mode === "side" ? lanes : [{ label: "Comparison", path: single, size, gap: null }];
+  const panes =
+    mode === "side"
+      ? lanes
+      : [{ label: "Comparison", path: single, size, placeholder: singlePlaceholder, gap: null }];
   const paneCount = panes.length;
   useEffect(() => {
     const element = canvas.current;
@@ -293,9 +409,9 @@ export function ComparisonViewer({
     const image = source?.querySelector("img");
     if (
       mode !== "side" ||
-      capture.error !== null ||
       !source ||
       !sourceLane ||
+      sourceLane.placeholder ||
       !isLoaded(sourceLane.path) ||
       !image?.naturalWidth ||
       !image.naturalHeight
@@ -327,7 +443,7 @@ export function ComparisonViewer({
       positions: elements.map((pane, targetIndex) => {
         const target = pane.querySelector("img");
         const lane = lanes[targetIndex];
-        if (!lane) return null;
+        if (!lane || lane.placeholder) return null;
         const row = alignedRowToImageRow(alignedY, lane.gap);
         if (!target?.naturalWidth || !target.naturalHeight || !isLoaded(lane.path) || row === null)
           return null;
@@ -378,73 +494,111 @@ export function ComparisonViewer({
   };
   const cancelPan = () => {
     const pointer = pan.current?.pointer;
+    anchors.current = [];
+    touchGesture.current = null;
     pan.current = null;
     setPanning(false);
-    if (pointer !== undefined && canvas.current?.hasPointerCapture(pointer)) {
+    if (pointer != null && canvas.current?.hasPointerCapture(pointer)) {
       canvas.current.releasePointerCapture(pointer);
     }
   };
   const setView = (next: View) => {
-    cancelPan();
     setCrosshair(null);
     setZoom((current) => ({
       capture,
       views: { ...(current?.capture === capture ? current.views : {}), [mode]: next },
     }));
   };
-  const setScale = (value: number, point?: { x: number; y: number }) => {
-    const next = Math.max(0.001, Math.min(8, value));
-    if (!Number.isFinite(next) || (fit === "manual" && next === scale)) return;
-    let padding: View["padding"];
-    anchors.current = [];
-    const selected = point && scrollRoot(document.elementFromPoint(point.x, point.y));
-    if (point && selected) {
-      const selectedBounds = selected.getBoundingClientRect();
-      padding = Array.from(
-        canvas.current?.querySelectorAll<HTMLElement>(".image-pane") ?? [],
-        (scroll) => {
-          const source = scroll.querySelector<HTMLElement>(".image-surface");
-          const stage = scroll.querySelector<HTMLElement>(".comparison-stage");
-          if (!source || !stage) return { left: 0, top: 0, right: 0, bottom: 0 };
-          const bounds = scroll.getBoundingClientRect();
-          const surface = stage.getBoundingClientRect();
-          const image = source.getBoundingClientRect();
-          const position = {
-            x: bounds.left + point.x - selectedBounds.left,
-            y: bounds.top + point.y - selectedBounds.top,
-          };
-          const imageX = (position.x - image.left) / scale;
-          const imageY = (position.y - image.top) / scale;
-          const originX = surface.left + scroll.scrollLeft;
-          const originY = surface.top + scroll.scrollTop;
-          const left = position.x - originX - imageX * next;
-          const top = position.y - originY - imageY * next;
-          anchors.current.push({ ...position, imageX, imageY, element: source, scroll });
-          // Full inner bounds retain anchor space as scrollbars appear or disappear.
-          return {
-            left: Math.max(0, left),
-            top: Math.max(0, top),
-            right: Math.max(
-              0,
-              bounds.right - scroll.clientLeft - originX - left - size.width * next,
-            ),
-            bottom: Math.max(
-              0,
-              bounds.bottom - scroll.clientTop - originY - top - size.height * next,
-            ),
-          };
-        },
-      );
-    }
+  const readAnchors = (target: Point | null): Anchor[] => {
+    return Array.from(canvas.current?.querySelectorAll<HTMLElement>(".image-pane") ?? []).flatMap(
+      (scroll) => {
+        const element = scroll.querySelector<HTMLElement>(".image-surface");
+        if (!element) return [];
+        const bounds = scroll.getBoundingClientRect();
+        const image = element.getBoundingClientRect();
+        const { x, y } = anchorTarget(scroll, target);
+        return [
+          {
+            scroll,
+            element,
+            target,
+            imageX: (bounds.left + scroll.clientLeft + x - image.left) / scale,
+            imageY: (bounds.top + scroll.clientTop + y - image.top) / scale,
+          },
+        ];
+      },
+    );
+  };
+  const localPoint = (scroll: HTMLElement, point: Point) => {
+    const bounds = scroll.getBoundingClientRect();
+    return {
+      x: point.x - bounds.left - scroll.clientLeft,
+      y: point.y - bounds.top - scroll.clientTop,
+    };
+  };
+  const applyScale = (next: number, targets: Anchor[], bounded: boolean) => {
+    anchors.current = targets;
+    const padding =
+      bounded && mode === "side"
+        ? undefined
+        : targets.map(({ scroll, target, imageX, imageY }) => {
+            if (bounded) {
+              const pad = (
+                axis: "w" | "h",
+                coord: number | undefined,
+                image: number,
+                extent: number,
+              ) =>
+                `clamp(0px, calc(${coord === undefined ? `50cq${axis}` : `${coord}px`} - ${image * next}px), calc(100cq${axis} - ${extent * next}px))`;
+              return {
+                left: pad("w", target?.x, imageX, size.width),
+                top: pad("h", target?.y, imageY, size.height),
+                right: 0,
+                bottom: 0,
+              };
+            }
+            const { x, y } = anchorTarget(scroll, target);
+            const left = x - imageX * next;
+            const top = y - imageY * next;
+            // Wheel anchors may need space beyond the image, including scrollbar transitions.
+            const bounds = scroll.getBoundingClientRect();
+            return {
+              left: Math.max(0, left),
+              top: Math.max(0, top),
+              right:
+                left < 0
+                  ? Math.max(0, bounds.width - 2 * scroll.clientLeft - left - size.width * next)
+                  : 0,
+              bottom:
+                top < 0
+                  ? Math.max(0, bounds.height - 2 * scroll.clientTop - top - size.height * next)
+                  : 0,
+            };
+          });
     setView({
       fit: "manual",
       scale: next,
-      horizontalPosition: point ? undefined : view?.horizontalPosition,
-      verticalPosition: point ? undefined : view?.verticalPosition,
-      padding,
+      horizontalPosition: targets.length ? undefined : view?.horizontalPosition,
+      verticalPosition: targets.length ? undefined : view?.verticalPosition,
+      padding: targets.length ? padding : undefined,
     });
   };
+  const setScale = (value: number, point?: Point | "center") => {
+    if (!Number.isFinite(value) || ((fit === "manual" || point === "center") && value === scale))
+      return;
+    cancelPan();
+    const selected =
+      point && point !== "center" && scrollRoot(document.elementFromPoint(point.x, point.y));
+    const targets =
+      point === "center"
+        ? readAnchors(null)
+        : selected && point
+          ? readAnchors(localPoint(selected, point))
+          : [];
+    applyScale(value, targets, point === "center");
+  };
   const setFit = (next: "width" | "area") => {
+    cancelPan();
     anchors.current = [];
     setView({ fit: next, scale: 1 });
     for (const pane of canvas.current?.querySelectorAll<HTMLElement>(".image-pane") ?? []) {
@@ -455,35 +609,87 @@ export function ComparisonViewer({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Layout inputs change the DOM bounds and native scroll clamping read here.
   useLayoutEffect(() => {
     const pending = view?.fit === "manual" ? anchors.current : [];
+    const first = pending[0];
+    if (mode === "side" && first && view && !view.padding) {
+      // Removing or adding a native scrollbar changes the visible center. Derive
+      // placement only after the new image size has been laid out, before paint.
+      const width = Math.min(...pending.map((a) => a.scroll.clientWidth));
+      const height = Math.min(...pending.map((a) => a.scroll.clientHeight));
+      const target = anchorTarget(first.scroll, first.target);
+      const fraction = (at: number, free: number) =>
+        free > 0 ? Math.max(0, Math.min(1, at / free)) : undefined;
+      const horizontalPosition = fraction(
+        target.x - first.imageX * scale,
+        width - size.width * scale,
+      );
+      const verticalPosition = fraction(
+        target.y - first.imageY * scale,
+        height - size.height * scale,
+      );
+      if (width !== viewport.width || height !== viewport.height) setViewport({ width, height });
+      if (
+        horizontalPosition !== view.horizontalPosition ||
+        verticalPosition !== view.verticalPosition
+      ) {
+        setView({ ...view, horizontalPosition, verticalPosition });
+        return;
+      }
+    }
     anchors.current = [];
     for (const anchor of pending) {
       if (!anchor.element.isConnected) continue;
       const bounds = anchor.element.getBoundingClientRect();
       const scroll = anchor.scroll;
-      scroll.scrollLeft += bounds.left + anchor.imageX * scale - anchor.x;
-      scroll.scrollTop += bounds.top + anchor.imageY * scale - anchor.y;
+      const position = localPoint(scroll, { x: bounds.left, y: bounds.top });
+      const target = anchorTarget(scroll, anchor.target);
+      scroll.scrollLeft =
+        view?.horizontalPosition !== undefined
+          ? 0
+          : scroll.scrollLeft + position.x + anchor.imageX * scale - target.x;
+      scroll.scrollTop =
+        view?.verticalPosition !== undefined
+          ? 0
+          : scroll.scrollTop + position.y + anchor.imageY * scale - target.y;
     }
     // Zoom anchoring and layout clamping are not user scroll gestures.
     for (const pane of canvas.current?.querySelectorAll<HTMLElement>(".image-pane") ?? []) {
       scrollPositions.current.set(pane, { left: pane.scrollLeft, top: pane.scrollTop });
     }
+    const activeTouch = touchGesture.current;
+    if (activeTouch?.anchors.length && activeTouch.scroll.isConnected) {
+      const target = localPoint(activeTouch.scroll, activeTouch.lastCenter);
+      activeTouch.anchors = Array.from(
+        canvas.current?.querySelectorAll<HTMLElement>(".image-pane") ?? [],
+      ).flatMap((scroll, index) => {
+        const element = scroll.querySelector<HTMLElement>(".image-surface");
+        if (!element) return [];
+        const bounds = scroll.getBoundingClientRect();
+        const image = element.getBoundingClientRect();
+        const imageX = (bounds.left + scroll.clientLeft + target.x - image.left) / scale;
+        const imageY = (bounds.top + scroll.clientTop + target.y - image.top) / scale;
+        const prior = activeTouch.anchors[index];
+        return [
+          {
+            scroll,
+            element,
+            target,
+            imageX:
+              prior && Math.abs((imageX - prior.imageX) * scale) <= 0.5 ? prior.imageX : imageX,
+            imageY:
+              prior && Math.abs((imageY - prior.imageY) * scale) <= 0.5 ? prior.imageY : imageY,
+          },
+        ];
+      });
+    }
     refreshCrosshairLayout();
-  }, [
-    scale,
-    view?.fit,
-    view?.horizontalPosition,
-    view?.verticalPosition,
-    viewport.width,
-    viewport.height,
-    size.width,
-    size.height,
-  ]);
+  }, [scale, view, viewport.width, viewport.height, size.width, size.height]);
   const wheelZoom = useEffectEvent((event: WheelEvent) => {
     if ((!event.ctrlKey && !event.metaKey) || !Number.isFinite(event.deltaY) || event.deltaY === 0)
       return;
     event.preventDefault();
     event.stopPropagation();
-    setScale(nextZoom(scale, event.deltaY < 0), { x: event.clientX, y: event.clientY });
+    const next = nextZoom(scale, event.deltaY < 0);
+    if (next !== scale) setScale(next, { x: event.clientX, y: event.clientY });
   });
   const clearGesture = useEffectEvent(() => {
     cancelPan();
@@ -491,6 +697,171 @@ export function ComparisonViewer({
     anchors.current = [];
     activePane.current = null;
   });
+  const startPan = (scroll: HTMLElement, { x, y }: Point, pointer: number | null) => {
+    const bounds = scroll.getBoundingClientRect();
+    const image = scroll.querySelector(".image-surface")?.getBoundingClientRect();
+    pan.current = {
+      pointer,
+      x,
+      y,
+      left: scroll.scrollLeft,
+      top: scroll.scrollTop,
+      imageLeft: image ? image.left - bounds.left - scroll.clientLeft : 0,
+      horizontalSpace:
+        mode === "side" && image && scroll.scrollWidth <= scroll.clientWidth
+          ? Math.max(0, viewport.width - image.width)
+          : 0,
+      imageTop: image ? image.top - bounds.top - scroll.clientTop : 0,
+      verticalSpace:
+        mode === "side" && image && scroll.scrollHeight <= scroll.clientHeight
+          ? Math.max(0, viewport.height - image.height)
+          : 0,
+      moved: false,
+      scroll,
+    };
+  };
+  const movePan = ({ x, y }: Point) => {
+    const drag = pan.current;
+    if (!drag) return;
+    const dx = x - drag.x,
+      dy = y - drag.y;
+    if (!drag.moved && Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
+    drag.moved = true;
+    setPanning(true);
+    setCrosshair(null);
+    if (drag.horizontalSpace > 0 || drag.verticalSpace > 0) {
+      setZoom((current) => {
+        const views = current?.capture === capture ? current.views : {};
+        const placement = { fit, scale, ...views[mode] };
+        if (drag.horizontalSpace > 0)
+          placement.horizontalPosition = Math.max(
+            0,
+            Math.min(1, (drag.imageLeft + dx) / drag.horizontalSpace),
+          );
+        if (drag.verticalSpace > 0)
+          placement.verticalPosition = Math.max(
+            0,
+            Math.min(1, (drag.imageTop + dy) / drag.verticalSpace),
+          );
+        return { capture, views: { ...views, [mode]: placement } };
+      });
+    }
+    drag.scroll.scrollTo({
+      left: drag.horizontalSpace > 0 ? 0 : drag.left - dx,
+      top: drag.verticalSpace > 0 ? 0 : drag.top - dy,
+    });
+    syncScroll(drag.scroll);
+  };
+  const updateTouches = (event: TouchEvent<HTMLElement>) => {
+    const previous = touchGesture.current;
+    if (!previous && event.type !== "touchstart") return;
+    const scroll =
+      previous?.scroll ??
+      (event.target instanceof Element && event.target.closest<HTMLElement>(".image-pane"));
+    if (!scroll) return;
+    // A Touch keeps its original target after leaving the lane. Never borrow a
+    // toolbar contact or a finger from another lane to form a pinch.
+    const touches = Array.from(event.touches)
+      .filter((t) => t.target instanceof Element && scroll.contains(t.target))
+      .sort((a, b) => a.identifier - b.identifier)
+      .slice(0, 2);
+    const [a, b] = touches;
+    if (!a) {
+      cancelPan();
+      return;
+    }
+    const center = b
+      ? { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 }
+      : { x: a.clientX, y: a.clientY };
+    const distance = b ? Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) : 0;
+    const ids = touches.map((t) => t.identifier);
+    const points: [Point, Point?] = [
+      { x: a.clientX, y: a.clientY },
+      b && { x: b.clientX, y: b.clientY },
+    ];
+    if (
+      !previous ||
+      previous.ids.length !== ids.length ||
+      ids.some((id, i) => previous.ids[i] !== id) ||
+      (b && previous.lastDistance === 0)
+    ) {
+      if (!previous) {
+        cancelPan();
+        scroll.focus({ preventScroll: true });
+        activePane.current = scroll;
+        clearCrosshair();
+      }
+      startPan(scroll, center, null);
+      touchGesture.current = {
+        scroll,
+        ids,
+        points,
+        startDistance: distance,
+        lastDistance: distance,
+        lastCenter: center,
+        minimum: Math.min(scale, 0.25),
+        currentScale: scale,
+        anchors: [],
+      };
+      return;
+    }
+    if (event.type !== "touchmove") return;
+    const priorPoints = previous.points;
+    previous.points = points;
+    if (
+      !b ||
+      !priorPoints[1] ||
+      (!previous.anchors.length &&
+        !previous.limit &&
+        Math.abs(distance - previous.startDistance) < pinchThreshold)
+    ) {
+      movePan(center);
+      previous.lastCenter = center;
+      return;
+    }
+    if (!previous.anchors.length) {
+      previous.currentScale = scale;
+      previous.minimum = Math.min(scale, 0.25);
+    }
+    const changed = Array.from(event.changedTouches);
+    const delta = (contact: typeof a, prior: Point) =>
+      changed.some((t) => t.identifier === contact.identifier)
+        ? { x: contact.clientX - prior.x, y: contact.clientY - prior.y }
+        : { x: 0, y: 0 };
+    const { next, held, reference } = pinchStep(
+      previous.currentScale,
+      previous.minimum,
+      previous.lastDistance,
+      distance,
+      [delta(a, priorPoints[0]), delta(b, priorPoints[1])],
+      previous.limit,
+    );
+    previous.limit = held;
+    if (
+      !previous.anchors.length &&
+      fit !== "manual" &&
+      (next === scale || (scale <= 0.25 && distance - reference < pinchThreshold))
+    ) {
+      // A clipped first move is still a fitted pan. Keep the recognition slop
+      // until spread actually changes zoom, including on a peer's catch-up packet.
+      previous.startDistance = previous.lastDistance = next === scale ? distance : reference;
+      movePan(center);
+      previous.lastCenter = center;
+      return;
+    }
+    previous.currentScale = next;
+    previous.lastDistance = distance;
+    if (!previous.anchors.length)
+      previous.anchors = readAnchors(localPoint(scroll, previous.lastCenter));
+    previous.lastCenter = center;
+    setPanning(true);
+    const target = localPoint(scroll, center);
+    applyScale(
+      next,
+      previous.anchors.map((anchor) => ({ ...anchor, target })),
+      true,
+    );
+  };
   useEffect(() => {
     const element = viewer.current?.closest<HTMLElement>(".review-scroll");
     if (!element) return;
@@ -527,9 +898,19 @@ export function ComparisonViewer({
     };
   }, [capture, mode, scale]);
   return (
-    <section ref={viewer} className="comparison-viewer" aria-label="Image comparison">
-      <div ref={toolbar} className="comparison-modes">
-        <fieldset className="segmented mode-segments" aria-label="Comparison mode">
+    <section
+      ref={viewer}
+      className="comparison-viewer flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      aria-label="Image comparison"
+    >
+      <div
+        ref={toolbar}
+        className="comparison-modes sticky top-0 z-3 mb-2 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 bg-bg py-[5px] print:hidden"
+      >
+        <fieldset
+          className={`${segmented} flex-wrap max-[601px]:hidden`}
+          aria-label="Comparison mode"
+        >
           {modes.map(([value, label, Icon]) => (
             <button
               key={value}
@@ -537,14 +918,15 @@ export function ComparisonViewer({
               aria-pressed={mode === value}
               disabled={!available(value)}
               onClick={() => onMode(value)}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-[3px] [border:0] bg-transparent px-2.5 py-[7px] text-[13px] text-muted max-[1201px]:p-[7px] ${segmentedItem}`}
             >
-              <Icon size={15} />
+              <Icon size={15} className="max-[1201px]:hidden" />
               <span>{label}</span>
             </button>
           ))}
         </fieldset>
         <select
-          className="mode-select"
+          className="hidden rounded-[4px] border border-border bg-surface px-3 py-[9px] text-foreground max-[601px]:block max-[601px]:min-w-0 max-[601px]:flex-1"
           aria-label="Comparison mode"
           value={mode}
           onChange={(event) => onMode(event.target.value)}
@@ -555,21 +937,21 @@ export function ComparisonViewer({
             </option>
           ))}
         </select>
-        <div className="zoom-controls">
+        <div className="flex items-center gap-1">
           <IconButton
             label="Zoom out"
             disabled={scale <= 0.25}
-            onClick={() => setScale(nextZoom(scale, false))}
+            onClick={() => setScale(nextZoom(scale, false), "center")}
           >
             <Minus size={16} />
           </IconButton>
-          <output className="mono zoom-value" aria-label="Zoom level">
+          <output className="mono w-14 shrink-0 text-center text-[13px]" aria-label="Zoom level">
             {Math.round(scale * 1000) / 10}%
           </output>
           <IconButton
             label="Zoom in"
-            disabled={scale >= 8}
-            onClick={() => setScale(nextZoom(scale, true))}
+            disabled={scale >= maxZoom}
+            onClick={() => setScale(nextZoom(scale, true), "center")}
           >
             <Plus size={16} />
           </IconButton>
@@ -598,7 +980,7 @@ export function ComparisonViewer({
             <Focus size={17} />
           </IconButton>
         </div>
-        <div className="image-downloads">
+        <div className="flex items-center gap-1">
           {(
             [
               ["reference", capture.reference],
@@ -610,14 +992,17 @@ export function ComparisonViewer({
               path && (
                 <a
                   key={label}
-                  className="icon-button"
+                  className={`${iconButton()} relative`}
                   href={`/${path}`}
                   download={`${capture.id}-${label}.png`}
                   title={`Download ${label}`}
                   aria-label={`Download ${label}`}
                 >
                   <Download size={16} />
-                  <span className="download-letter" aria-hidden="true">
+                  <span
+                    className="absolute right-0 bottom-0 [font:8px_var(--font-mono)]"
+                    aria-hidden="true"
+                  >
                     {label[0]?.toUpperCase()}
                   </span>
                 </a>
@@ -634,23 +1019,46 @@ export function ComparisonViewer({
             .map((lane) => ({ label: lane.label, ...lane.size }))}
         />
         {(mode === "wipe" || mode === "overlay") && (
-          <label className="blend-control">
+          <label className="flex items-center gap-2.5 py-1.5 text-[13px] text-muted max-[601px]:flex-1">
             <span>{mode === "wipe" ? "Wipe" : "Opacity"}</span>
             <input
               type="range"
               min="0"
               max="100"
-              value={blend}
+              value={sliderPercent}
               aria-label={mode === "wipe" ? "Wipe position" : "Test image opacity"}
-              onChange={(event) => setBlend(Number(event.target.value))}
+              className="w-[120px] accent-accent max-[601px]:min-w-[60px] max-[601px]:flex-1"
+              onKeyDown={(event) => {
+                // A native range emits no change when it is already on the requested stop.
+                // Commit its integer value first; let the browser perform any further step.
+                if (
+                  [
+                    "Home",
+                    "End",
+                    "ArrowLeft",
+                    "ArrowRight",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "PageUp",
+                    "PageDown",
+                  ].includes(event.key)
+                ) {
+                  setBlend(event.currentTarget.valueAsNumber);
+                }
+              }}
+              onPointerDown={(event) => {
+                if (event.button === 0) setBlend(event.currentTarget.valueAsNumber);
+              }}
+              onChange={(event) => setBlend(event.currentTarget.valueAsNumber)}
             />
-            <output className="mono">{blend}%</output>
+            <output className="mono w-[34px] text-[12px]">{sliderPercent}%</output>
           </label>
         )}
       </div>
+      {/* `zoom-canvas`, `mode-*`, and `is-panning` are test hooks. */}
       <section
         ref={canvas}
-        className={`zoom-canvas mode-${mode}${panning ? " is-panning" : ""}`}
+        className={`zoom-canvas mode-${mode} grid min-h-0 min-w-0 flex-1 gap-3 overflow-hidden select-none ${panning ? "is-panning cursor-grabbing" : "cursor-grab"}`}
         aria-label="Zoomable comparison images"
         aria-keyshortcuts="+ - 0 1 W"
         // biome-ignore lint/a11y/noNoninteractiveTabindex: This image region owns scoped zoom and pan keys while retaining native scrolling.
@@ -661,7 +1069,7 @@ export function ComparisonViewer({
         }}
         onPointerDown={(event) => {
           clearCrosshair();
-          if (event.button !== 0 || event.pointerType === "touch") return;
+          if (event.button !== 0 || event.pointerType === "touch" || touchGesture.current) return;
           const scroll = scrollRoot(event.target);
           if (!scroll) return;
           const bounds = scroll.getBoundingClientRect();
@@ -672,22 +1080,7 @@ export function ComparisonViewer({
             return;
           event.preventDefault();
           scroll.focus({ preventScroll: true });
-          const image = scroll.querySelector(".image-surface")?.getBoundingClientRect();
-          pan.current = {
-            pointer: event.pointerId,
-            x: event.clientX,
-            y: event.clientY,
-            left: scroll.scrollLeft,
-            top: scroll.scrollTop,
-            imageLeft: image ? image.left - bounds.left - scroll.clientLeft : 0,
-            horizontalSpace:
-              mode === "side" && image ? Math.max(0, viewport.width - image.width) : 0,
-            imageTop: image ? image.top - bounds.top - scroll.clientTop : 0,
-            verticalSpace:
-              mode === "side" && image ? Math.max(0, viewport.height - image.height) : 0,
-            moved: false,
-            scroll,
-          };
+          startPan(scroll, { x: event.clientX, y: event.clientY }, event.pointerId);
           event.currentTarget.setPointerCapture(event.pointerId);
         }}
         onPointerMove={(event) => {
@@ -697,56 +1090,20 @@ export function ComparisonViewer({
               cancelPan();
               return;
             }
-            const deltaX = event.clientX - drag.x;
-            const deltaY = event.clientY - drag.y;
-            if (!drag.moved && Math.max(Math.abs(deltaX), Math.abs(deltaY)) < 4) return;
-            drag.moved = true;
-            setPanning(true);
-            setCrosshair(null);
-            if (drag.horizontalSpace > 0 || drag.verticalSpace > 0) {
-              setZoom((current) => {
-                const views = current?.capture === capture ? current.views : {};
-                const placement = { fit, scale, ...views[mode] };
-                if (drag.horizontalSpace > 0) {
-                  placement.horizontalPosition = Math.max(
-                    0,
-                    Math.min(1, (drag.imageLeft + deltaX) / drag.horizontalSpace),
-                  );
-                }
-                if (drag.verticalSpace > 0) {
-                  placement.verticalPosition = Math.max(
-                    0,
-                    Math.min(1, (drag.imageTop + deltaY) / drag.verticalSpace),
-                  );
-                }
-                return {
-                  capture,
-                  views: {
-                    ...views,
-                    [mode]: placement,
-                  },
-                };
-              });
-            }
-            drag.scroll.scrollTo({
-              left: drag.horizontalSpace > 0 ? 0 : drag.left - deltaX,
-              top: drag.verticalSpace > 0 ? 0 : drag.top - deltaY,
-            });
+            movePan({ x: event.clientX, y: event.clientY });
             return;
           }
           if (mode !== "wipe" || event.pointerType === "touch" || event.buttons !== 0) return;
           const bounds = world.current?.getBoundingClientRect();
           if (bounds && bounds.width > 0) {
             setBlend(
-              Math.round(
-                Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100)),
-              ),
+              Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100)),
             );
           }
         }}
         onPointerUp={(event) => {
-          cancelPan();
           if (event.pointerType === "touch") return;
+          if (pan.current?.pointer === event.pointerId) cancelPan();
           const pane = document
             .elementFromPoint(event.clientX, event.clientY)
             ?.closest(".image-pane");
@@ -755,8 +1112,23 @@ export function ComparisonViewer({
           const index = elements.indexOf(pane);
           if (index >= 0) updateCrosshair(index, { x: event.clientX, y: event.clientY });
         }}
-        onPointerCancel={cancelPan}
-        onLostPointerCapture={cancelPan}
+        onPointerCancel={(event) => {
+          if (pan.current?.pointer === event.pointerId) cancelPan();
+        }}
+        onLostPointerCapture={(event) => {
+          if (pan.current?.pointer === event.pointerId) cancelPan();
+        }}
+        onTouchStart={updateTouches}
+        onTouchMove={updateTouches}
+        onTouchEnd={updateTouches}
+        onTouchCancel={(event) => {
+          const gesture = touchGesture.current;
+          if (
+            gesture &&
+            Array.from(event.changedTouches).some((t) => gesture.ids.includes(t.identifier))
+          )
+            cancelPan();
+        }}
         onContextMenu={cancelPan}
         onDoubleClick={(event) => {
           if (event.button !== 0) return;
@@ -773,8 +1145,8 @@ export function ComparisonViewer({
             event.altKey
           )
             return;
-          if (event.key === "+" || event.key === "=") setScale(nextZoom(scale, true));
-          else if (event.key === "-") setScale(nextZoom(scale, false));
+          if (event.key === "+" || event.key === "=") setScale(nextZoom(scale, true), "center");
+          else if (event.key === "-") setScale(nextZoom(scale, false), "center");
           else if (event.key === "0") setFit("area");
           else if (event.key === "1") setScale(1);
           else if (event.key.toLowerCase() === "w") setFit("width");
@@ -822,9 +1194,11 @@ export function ComparisonViewer({
               ? crosshair.positions[index]
               : null;
           return (
-            <div key={lane.label} className="image-viewport">
+            // The viewport positions the crosshair outside the native scroller so the
+            // guides cannot extend its scroll range.
+            <div key={lane.label} className="relative min-h-0 min-w-0 overflow-hidden">
               <section
-                className={`image-pane${mode === "side" ? " comparison-lane" : ""}`}
+                className={`image-pane group/lane size-full min-h-0 min-w-0 touch-none overflow-auto overscroll-contain border border-border [container-type:size] [scrollbar-gutter:stable] print:[container-type:normal] ${mode === "side" ? "comparison-lane has-[.comparison-crosshair]:cursor-crosshair" : ""}`}
                 aria-label={`${lane.label} image viewport`}
                 // biome-ignore lint/a11y/noNoninteractiveTabindex: Native scroll panes support scoped keyboard zoom and pan.
                 tabIndex={0}
@@ -840,9 +1214,11 @@ export function ComparisonViewer({
                 onPointerCancel={clearCrosshair}
               >
                 <div
-                  className="comparison-stage"
+                  className={`comparison-stage [overflow-anchor:none] ${typeof anchorPadding?.left === "string" ? "print:w-auto! print:p-0!" : ""}`}
                   style={{
-                    width: padding ? size.width * scale + padding.left + padding.right : undefined,
+                    width: padding
+                      ? `calc(${size.width * scale + padding.right}px + ${cssLength(padding.left)})`
+                      : undefined,
                     paddingLeft: padding?.left,
                     paddingTop: padding?.top,
                     paddingRight: padding?.right,
@@ -850,7 +1226,7 @@ export function ComparisonViewer({
                   }}
                 >
                   <div
-                    className="image-surface"
+                    className={`image-surface relative mx-auto overflow-clip bg-canvas [background-image:linear-gradient(45deg,#7d938610_25%,transparent_25%),linear-gradient(-45deg,#7d938610_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#7d938610_75%),linear-gradient(-45deg,transparent_75%,#7d938610_75%)] [background-position:0_0,0_10px,10px_-10px,-10px_0] [background-size:20px_20px] select-none ${panning ? "cursor-grabbing" : "cursor-grab"} ${mode === "side" ? "group-has-[.comparison-crosshair]/lane:cursor-crosshair" : ""}`}
                     style={{
                       width: size.width * scale,
                       height: size.height * scale,
@@ -858,7 +1234,7 @@ export function ComparisonViewer({
                   >
                     <div
                       ref={index === 0 ? world : undefined}
-                      className="image-world"
+                      className="image-world absolute top-0 left-0 shrink-0 [&>div]:shrink-0"
                       style={{
                         width: size.width,
                         height: size.height,
@@ -867,31 +1243,41 @@ export function ComparisonViewer({
                       }}
                     >
                       {mode === "side" ? (
-                        <div className="comparison-image" style={lane.size}>
+                        <div className="comparison-image relative" style={lane.size}>
                           <ReportImage
                             path={lane.path}
                             alt={`${lane.label}: ${capture.label}`}
                             width={lane.size.width}
                             height={lane.size.height}
                             eager
+                            className={`pointer-events-none size-full max-w-none object-contain object-[top_left] select-none ${scale > 1 && !lane.placeholder ? "[image-rendering:pixelated]" : ""}`}
                           />
+                          {scale > pixelGridThreshold &&
+                            !lane.placeholder &&
+                            isLoaded(lane.path) && <PixelGrid size={lane.size} scale={scale} />}
                         </div>
                       ) : mode === "wipe" || mode === "overlay" ? (
                         <>
-                          <div className="image-layer" style={referenceSize}>
+                          <div className="absolute top-0 left-0" style={referenceSize}>
                             <ReportImage
                               path={capture.reference}
                               alt={`Reference: ${capture.label}`}
                               width={referenceSize.width}
                               height={referenceSize.height}
                               eager
+                              className={`pointer-events-none size-full max-w-none object-contain object-[top_left] select-none ${scale > 1 && !placeholders.reference ? "[image-rendering:pixelated]" : ""}`}
                             />
+                            {scale > pixelGridThreshold &&
+                              !placeholders.reference &&
+                              isLoaded(capture.reference) && (
+                                <PixelGrid size={referenceSize} scale={scale} />
+                              )}
                           </div>
                           <div
-                            className="image-layer"
+                            className="absolute top-0 left-0"
                             style={{
                               ...size,
-                              opacity: mode === "overlay" ? blend / 100 : 1,
+                              opacity: mode === "overlay" ? sliderPercent / 100 : 1,
                               clipPath: mode === "wipe" ? `inset(0 0 0 ${blend}%)` : undefined,
                             }}
                           >
@@ -902,28 +1288,43 @@ export function ComparisonViewer({
                                 width={testSize.width}
                                 height={testSize.height}
                                 eager
+                                className={`pointer-events-none size-full max-w-none object-contain object-[top_left] select-none ${scale > 1 && !placeholders.test ? "[image-rendering:pixelated]" : ""}`}
                               />
+                              {scale > pixelGridThreshold &&
+                                !placeholders.test &&
+                                isLoaded(capture.test) && (
+                                  <PixelGrid size={testSize} scale={scale} />
+                                )}
                             </div>
                           </div>
-                          {mode === "wipe" && (
-                            <div className="wipe-divider" style={{ left: `${blend}%` }} />
-                          )}
                         </>
                       ) : (
-                        <ReportImage
-                          path={single}
-                          alt={`${mode}: ${capture.label}`}
-                          width={size.width}
-                          height={size.height}
-                          eager
-                        />
+                        <>
+                          <ReportImage
+                            path={single}
+                            alt={`${mode}: ${capture.label}`}
+                            width={size.width}
+                            height={size.height}
+                            eager
+                            className={`pointer-events-none size-full max-w-none object-contain object-[top_left] select-none ${scale > 1 && !singlePlaceholder ? "[image-rendering:pixelated]" : ""}`}
+                          />
+                          {scale > pixelGridThreshold && !singlePlaceholder && isLoaded(single) && (
+                            <PixelGrid size={size} scale={scale} />
+                          )}
+                        </>
                       )}
                     </div>
+                    {mode === "wipe" && (
+                      <div
+                        className="wipe-divider pointer-events-none absolute top-0 bottom-0 w-[3px] bg-[#008f74] [box-shadow:0_0_0_1px_#ffffffa0]"
+                        style={{ left: `${blend}%` }}
+                      />
+                    )}
                   </div>
                 </div>
                 {guide && (
                   <span
-                    className="comparison-crosshair"
+                    className="comparison-crosshair pointer-events-none absolute top-0 left-0 z-1 overflow-clip [transform-origin:top_left]"
                     aria-hidden="true"
                     style={{
                       left: guide.left,
@@ -932,8 +1333,14 @@ export function ComparisonViewer({
                       height: guide.height,
                     }}
                   >
-                    <span className="crosshair-horizontal" style={{ top: guide.y }} />
-                    <span className="crosshair-vertical" style={{ left: guide.x }} />
+                    <span
+                      className={`crosshair-horizontal left-0 h-px w-full [transform:translateY(-50%)] ${guideLine}`}
+                      style={{ top: guide.y }}
+                    />
+                    <span
+                      className={`crosshair-vertical top-0 h-full w-px [transform:translateX(-50%)] ${guideLine}`}
+                      style={{ left: guide.x }}
+                    />
                   </span>
                 )}
               </section>

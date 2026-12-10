@@ -19,8 +19,10 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderState};
 
 mod log;
+mod pixelated;
 
-const ZOOM_LEVELS: [f32; 19] = [
+const MAX_ZOOM: f32 = 100.;
+const ZOOM_LEVELS: [f32; 30] = [
     0.25,
     1. / 3.,
     0.5,
@@ -40,6 +42,17 @@ const ZOOM_LEVELS: [f32; 19] = [
     5.,
     6.,
     8.,
+    10.,
+    12.5,
+    15.,
+    20.,
+    25.,
+    32.,
+    40.,
+    50.,
+    64.,
+    80.,
+    MAX_ZOOM,
 ];
 
 fn next_zoom(current: f32, increase: bool) -> f32 {
@@ -48,7 +61,7 @@ fn next_zoom(current: f32, increase: bool) -> f32 {
             .iter()
             .copied()
             .find(|zoom| *zoom > current + 0.001)
-            .unwrap_or(ZOOM_LEVELS[ZOOM_LEVELS.len() - 1])
+            .unwrap_or(MAX_ZOOM)
     } else {
         ZOOM_LEVELS
             .iter()
@@ -98,23 +111,58 @@ struct LoadedImage {
     width: usize,
     height: usize,
     path: Option<PathBuf>,
+    content: PreviewContent,
 }
 
-impl LoadedImage {
+#[derive(PartialEq, Eq)]
+enum PreviewContent {
+    Capture,
+    SavedErrorIcon,
+    Replacement,
+}
+
+#[derive(Default)]
+struct PreviewLoader {
+    // Reference, Test, then Diff are loaded in order for a single capture.
+    marked_test: Option<PathBuf>,
+}
+
+impl PreviewLoader {
     fn load(
+        &mut self,
         artifacts: &ReportArtifacts,
         root: &Path,
         label: &'static str,
         path: Option<&str>,
-    ) -> Result<Self> {
+    ) -> Result<LoadedImage> {
+        if label == "Test" {
+            self.marked_test = None;
+        }
         match path.map(|path| artifacts.read_image(root, path)) {
             Some(Ok((image, bytes))) => {
                 if matches!(label, "Reference" | "Test")
                     && crate::test::capture::read_error_marker(&image.path).is_some()
                 {
-                    return Self::error_placeholder();
+                    if label == "Test" {
+                        self.marked_test = Some(image.path);
+                    }
+                    return LoadedImage::error_placeholder();
                 }
-                Ok(Self {
+                if label == "Diff" && self.marked_test.as_ref() == Some(&image.path) {
+                    // Share the marked Test's display artwork, but keep the Diff's
+                    // validated file target. Unrelated Diff sidecars aren't capture evidence.
+                    return Ok(LoadedImage {
+                        path: Some(image.path),
+                        ..LoadedImage::error_placeholder()?
+                    });
+                }
+                Ok(LoadedImage {
+                    // Byte identity selects a sampler, not capture status or file actions.
+                    content: if bytes == crate::test::capture::error_icon_png() {
+                        PreviewContent::SavedErrorIcon
+                    } else {
+                        PreviewContent::Capture
+                    },
                     image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
                     width: image.width,
                     height: image.height,
@@ -127,12 +175,18 @@ impl LoadedImage {
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                Self::error_placeholder()
+                LoadedImage::error_placeholder()
             }
-            None if label == "Reference" => Self::error_placeholder(),
+            None if label == "Reference" => LoadedImage::error_placeholder(),
             Some(Err(error)) => Err(error),
             None => Err(anyhow!("No {} image", label.to_lowercase())),
         }
+    }
+}
+
+impl LoadedImage {
+    fn magnify_pixels(&self, zoom: f32) -> bool {
+        zoom > 1. && self.content == PreviewContent::Capture
     }
 
     fn error_placeholder() -> Result<Self> {
@@ -146,6 +200,7 @@ impl LoadedImage {
             width,
             height,
             path: None,
+            content: PreviewContent::Replacement,
         })
     }
 }
@@ -179,17 +234,61 @@ impl Default for PreviewView {
     }
 }
 
-#[derive(Default, Clone)]
-struct PreviewTexture(Rc<RefCell<Option<Arc<gpui_kit::RenderImage>>>>);
+#[derive(Default)]
+struct PreviewTexture {
+    decoded: Option<Arc<gpui_kit::RenderImage>>,
+    pixelated: pixelated::Tiles,
+}
 
 impl PreviewTexture {
-    fn source(&self, image: Arc<Image>) -> gpui_kit::ImageSource {
-        let texture = self.clone();
-        gpui_kit::ImageSource::from(move |window: &mut Window, cx: &mut App| {
-            let rendered = image.clone().use_render_image(window, cx)?;
-            *texture.0.borrow_mut() = Some(rendered.clone());
-            Some(Ok(rendered))
-        })
+    fn render(
+        texture: &Rc<RefCell<Self>>,
+        image: &LoadedImage,
+        canvas_size: (usize, usize),
+        zoom: f32,
+    ) -> impl IntoElement {
+        let texture = texture.clone();
+        let source = image.image.clone();
+        let pixelated = image.magnify_pixels(zoom);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let Some(source) = source.use_render_image(window, cx) else {
+                    return;
+                };
+                let mut texture = texture.borrow_mut();
+                texture.decoded = Some(source.clone());
+                let image_bounds = ObjectFit::Contain.get_bounds(bounds, source.size(0));
+                if pixelated {
+                    if let Err(error) =
+                        texture
+                            .pixelated
+                            .paint(image_bounds, &source, zoom > 10., window)
+                    {
+                        tracing::warn!(%error, "Cannot paint magnified comparison image");
+                    }
+                } else {
+                    texture.pixelated.clear(|image| {
+                        let _ = window.drop_image(image);
+                    });
+                    if let Err(error) = window.paint_image(
+                        bounds,
+                        image_bounds,
+                        Default::default(),
+                        source,
+                        0,
+                        false,
+                    ) {
+                        tracing::warn!(%error, "Cannot paint comparison image");
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(relative(image.width as f32 / canvas_size.0 as f32))
+        .h(relative(image.height as f32 / canvas_size.1 as f32))
     }
 }
 
@@ -205,6 +304,13 @@ struct PreviewPan {
     vertical_origin: Pixels,
     vertical_space: Pixels,
     dragged: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewPinch {
+    index: usize,
+    position: Point<Pixels>,
+    minimum: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +336,7 @@ impl PointerGeometry {
 struct PointerGuides {
     active: Cell<Option<usize>>,
     bounds: [Cell<Option<Bounds<Pixels>>>; 3],
+    lanes: [Cell<Option<Bounds<Pixels>>>; 3],
     geometry: [RefCell<Option<PointerGeometry>>; 3],
     alignment: RefCell<Option<DiffAlignment>>,
     pan: RefCell<Option<PreviewPan>>,
@@ -271,8 +378,22 @@ impl Render for PointerLayer {
         let guides = self.guides.clone();
         let owner = self.owner.clone();
         canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
+            |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                guides.lanes[index].set(Some(bounds));
+                // GPUI's Div::on_pinch gates on Hitbox::is_hovered, which suppresses hover after
+                // keyboard input until MouseMove; hit-test the gesture position directly so
+                // touchpad pinches work immediately after keyboard shortcuts while honoring overlays.
+                let pinch_owner = owner.clone();
+                window.on_mouse_event(move |event: &gpui_kit::PinchEvent, phase, window, cx| {
+                    if phase == gpui_kit::DispatchPhase::Bubble
+                        && event.phase == gpui_kit::TouchPhase::Started
+                        && hitbox.is_hovered_at(event.position, window)
+                        && let Some(owner) = pinch_owner.upgrade()
+                    {
+                        owner.update(cx, |panel, cx| panel.pinch_preview(index, event, cx));
+                    }
+                });
                 let panning = guides.clone();
                 window.on_mouse_event(
                     move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
@@ -422,6 +543,8 @@ pub(super) struct ResultsPanel {
     capture_list: Entity<CaptureListState>,
     image_mode: usize,
     preview_views: [PreviewView; 6],
+    pinch: Option<PreviewPinch>,
+    _gesture_activation: Subscription,
     preview_scenario: Option<(PathBuf, String)>,
     visible: bool,
     search: Entity<InputState>,
@@ -431,10 +554,11 @@ pub(super) struct ResultsPanel {
     preview_focus: FocusHandle,
     blend_focus: FocusHandle,
     blend: Entity<SliderState>,
+    fractional_wipe: Option<f32>,
     _blend_subscription: Subscription,
     previews: Vec<Preview>,
     image_menu_epoch: u64,
-    preview_textures: [PreviewTexture; 3],
+    preview_textures: [Rc<RefCell<PreviewTexture>>; 3],
     image_task: Option<gpui_kit::Task<()>>,
     image_load_gate: Arc<futures::lock::Mutex<()>>,
     preview_scrolls: [ScrollHandle; 6],
@@ -487,6 +611,7 @@ impl ResultsPanel {
     }
 
     fn reset_view(&mut self) {
+        self.pinch = None;
         self.approval_confirmation = false;
         self.approval_error = None;
         self.image_menu_epoch = self.image_menu_epoch.wrapping_add(1);
@@ -499,18 +624,34 @@ impl ResultsPanel {
         self.pointer_guides.active.set(None);
     }
 
-    fn select_image_mode(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_image_mode(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.preview_views.len() || (index >= 4 && !self.can_blend()) {
             return;
         }
         self.image_menu_epoch = self.image_menu_epoch.wrapping_add(1);
+        self.pinch = None;
         self.image_mode = index;
+        let value = self.blend.read(cx).value().end();
+        // Overlay's accessible control and paint use the same whole percent. Preserve
+        // the finer split for the return trip only while the thumb is still at that stop.
+        if index == 5 && value != value.round() {
+            self.fractional_wipe = Some(value);
+            self.blend
+                .update(cx, |state, cx| state.set_value(value.round(), window, cx));
+        } else if index != 5
+            && let Some(wipe) = self.fractional_wipe.take()
+            && value == wipe.round()
+        {
+            self.blend
+                .update(cx, |state, cx| state.set_value(wipe, window, cx));
+        }
         self.pointer_guides.pan.borrow_mut().take();
         self.pointer_guides.active.set(None);
         cx.notify();
     }
 
     fn set_zoom_mode(&mut self, mode: ZoomMode, cx: &mut Context<Self>) {
+        self.pinch = None;
         let view = &mut self.preview_views[self.image_mode];
         if view.mode == mode
             && view.horizontal_position.is_none()
@@ -529,6 +670,7 @@ impl ResultsPanel {
     }
 
     fn actual_size(&mut self, cx: &mut Context<Self>) {
+        self.pinch = None;
         self.preview_views[self.image_mode] = PreviewView {
             mode: ZoomMode::Manual,
             ..Default::default()
@@ -556,6 +698,7 @@ impl ResultsPanel {
             "1" => self.actual_size(cx),
             "w" => self.set_zoom_mode(ZoomMode::FitWidth, cx),
             "escape" => {
+                self.pinch = None;
                 self.pointer_guides.pan.borrow_mut().take();
                 cx.notify();
             }
@@ -635,6 +778,13 @@ impl ResultsPanel {
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.refresh(root, window, cx);
+    }
+
+    /// Drops run and saved-report pins so the next refresh selects the latest
+    /// default reports, which exclude partial and unfinished runs.
+    pub(super) fn follow_latest(&mut self) {
+        self.preferred_run = None;
+        self.preferred_reports = None;
     }
 
     pub(super) fn show_saved_reports(
@@ -807,6 +957,15 @@ impl ResultsPanel {
             capture_list,
             image_mode: 3,
             preview_views: Default::default(),
+            pinch: None,
+            _gesture_activation: cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.pinch = None;
+                    this.pointer_guides.pan.borrow_mut().take();
+                    this.pointer_guides.active.set(None);
+                    cx.notify();
+                }
+            }),
             preview_scenario: None,
             visible: false,
             search,
@@ -816,6 +975,7 @@ impl ResultsPanel {
             preview_focus: cx.focus_handle().tab_index(0),
             blend_focus: cx.focus_handle().tab_index(0),
             blend,
+            fractional_wipe: None,
             _blend_subscription: blend_subscription,
             previews: Vec::new(),
             image_menu_epoch: 0,
@@ -1063,9 +1223,13 @@ impl ResultsPanel {
             }
         }
         for texture in &self.preview_textures {
-            if let Some(image) = texture.0.borrow_mut().take() {
+            let mut texture = texture.borrow_mut();
+            if let Some(image) = texture.decoded.take() {
                 cx.drop_image(image, window.as_deref_mut());
             }
+            texture.pixelated.clear(|image| {
+                cx.drop_image(image, window.as_deref_mut());
+            });
         }
         self.previews.clear();
         for view in &mut self.preview_views {
@@ -1076,6 +1240,7 @@ impl ResultsPanel {
         self.pointer_guides.pan.borrow_mut().take();
         self.pointer_guides.active.set(None);
         *self.pointer_guides.alignment.borrow_mut() = None;
+        self.pinch = None;
         for geometry in &self.pointer_guides.geometry {
             *geometry.borrow_mut() = None;
         }
@@ -1148,23 +1313,27 @@ impl ResultsPanel {
         let load_gate = self.image_load_gate.clone();
         self.image_task = Some(cx.spawn_in(window, async move |view, cx| {
             let mut previews = Vec::with_capacity(images.len());
+            let mut loader = PreviewLoader::default();
             for (label, path) in images {
                 let root = root.clone();
                 let artifacts = artifacts.clone();
                 let gate = load_gate.clone();
                 let task = cx.background_executor().spawn(async move {
                     let _permit = gate.lock().await;
-                    let result = LoadedImage::load(&artifacts, &root, label, path.as_deref())
+                    let result = loader
+                        .load(&artifacts, &root, label, path.as_deref())
                         .map_err(|error| format!("{error:#}"));
-                    Preview { label, result }
+                    (Preview { label, result }, loader)
                 });
-                previews.push(task.await);
+                let (preview, next_loader) = task.await;
+                loader = next_loader;
+                previews.push(preview);
             }
-            let _ = view.update_in(cx, |this, _, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 if this.generation == generation {
                     this.previews = previews;
                     if this.image_mode >= 4 && !this.can_blend() {
-                        this.select_image_mode(3, cx);
+                        this.select_image_mode(3, window, cx);
                     }
                     *this.pointer_guides.alignment.borrow_mut() = alignment;
                     this.image_loading = false;
@@ -1304,14 +1473,17 @@ impl ResultsPanel {
     }
 
     fn open_browser(&mut self, url: reqwest::Url, window: &mut Window, cx: &mut Context<Self>) {
+        let visited = url.to_string();
         let task = cx
             .background_executor()
             .spawn(async move { webbrowser::open(url.as_str()) });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, _, cx| {
-                if let Err(error) = result {
-                    this.status = format!("Cannot open browser: {error}");
+                match result {
+                    // Links to this URL turn visited only once it really opened.
+                    Ok(()) => design::mark_link_visited(visited, cx),
+                    Err(error) => this.status = format!("Cannot open browser: {error}"),
                 }
                 cx.notify();
             });
@@ -1573,6 +1745,10 @@ impl ResultsPanel {
             })
     }
 
+    fn blend_control_percent(&self, cx: &App) -> f32 {
+        self.blend.read(cx).value().end().round()
+    }
+
     fn image_scroll(&self) -> &ScrollHandle {
         if self.image_mode == 3 {
             &self.comparison_scroll
@@ -1618,7 +1794,7 @@ impl ResultsPanel {
         let canvas_width = self.preview_canvas_size(index).0 as f32;
         let guides = self.pointer_guides.clone();
         div()
-            .w(px(56.))
+            .w(px(76.))
             .self_stretch()
             .flex_shrink_0()
             // Fitted bounds are only current after the image panes have been laid out.
@@ -1660,39 +1836,64 @@ impl ResultsPanel {
             .into_any_element()
     }
 
-    fn step_zoom(&mut self, increase: bool, cx: &mut Context<Self>) {
-        let index = self.zoom_preview_index();
+    fn preview_scale(&self, index: usize) -> f32 {
         let view = self.preview_views[self.image_mode];
-        let current = if view.mode != ZoomMode::Manual {
+        if view.mode != ZoomMode::Manual {
             self.pointer_guides.bounds[index]
                 .get()
                 .map(|bounds| bounds.size.width / px(self.preview_canvas_size(index).0 as f32))
                 .unwrap_or(view.zoom)
         } else {
             view.zoom
+        }
+    }
+
+    fn preview_size(&self, index: usize, zoom: f32) -> Option<gpui_kit::Size<Pixels>> {
+        let rendered = self.pointer_guides.bounds[index].get()?;
+        let (width, height) = self.preview_canvas_size(index);
+        let size = if self.preview_views[self.image_mode].mode == ZoomMode::Manual {
+            size(px(width as f32 * zoom), px(height as f32 * zoom))
+        } else {
+            rendered.size
         };
+        (size.width > px(0.) && size.height > px(0.)).then_some(size)
+    }
+
+    fn image_point(&self, index: usize, position: Point<Pixels>) -> Option<Point<f32>> {
+        let lane = self.pointer_guides.lanes[index].get()?;
+        let scale = self.preview_scale(index);
+        let image_size = self.preview_size(index, scale)?;
+        let origin = lane.origin + self.preview_origin(index, scale)?;
+        let (width, height) = self.preview_canvas_size(index);
+        Some(point(
+            (position.x - origin.x) / image_size.width * width as f32,
+            (position.y - origin.y) / image_size.height * height as f32,
+        ))
+    }
+
+    fn step_zoom(&mut self, increase: bool, cx: &mut Context<Self>) {
+        self.pinch = None;
+        let index = self.zoom_preview_index();
+        let current = self.preview_scale(index);
         let zoom = next_zoom(current, increase);
-        if zoom == current {
+        if zoom == current || self.previews.get(index).is_none_or(|p| p.result.is_err()) {
             return;
         }
-        self.preview_views[self.image_mode] = PreviewView {
-            mode: ZoomMode::Manual,
-            zoom,
-            horizontal_position: view.horizontal_position,
-            vertical_position: view.vertical_position,
-            padding: None,
-        };
-        self.pointer_guides.pan.borrow_mut().take();
-        cx.notify();
+        if let Some(lane) = self.pointer_guides.lanes[index].get()
+            && let Some(image_point) = self.image_point(index, lane.center())
+        {
+            self.zoom_to(index, zoom, image_point, lane.center(), true, cx);
+        }
     }
 
     fn zoom_at_pointer(
         &mut self,
         index: usize,
-        event: &gpui_kit::ScrollWheelEvent,
+        event: &gpui_kit::ScrollEvent,
         cx: &mut Context<Self>,
     ) {
         if !event.modifiers.control && !event.modifiers.platform {
+            self.pan_precise_scroll(index, event, cx);
             return;
         }
         cx.stop_propagation();
@@ -1700,52 +1901,203 @@ impl ResultsPanel {
         if steps == 0. || !steps.is_finite() {
             return;
         }
-        let Some(bounds) = self.pointer_guides.bounds[index].get() else {
-            return;
-        };
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return;
-        }
-        let (width, height) = self.preview_canvas_size(index);
-        let view = self.preview_views[self.image_mode];
-        let scale = if view.mode != ZoomMode::Manual {
-            bounds.size.width / px(width as f32)
-        } else {
-            view.zoom
-        };
+        self.pinch = None;
+        let scale = self.preview_scale(index);
         let zoom = next_zoom(scale, steps > 0.);
-        if zoom == scale {
+        if zoom != scale
+            && let Some(image_point) = self.image_point(index, event.position)
+        {
+            self.zoom_to(index, zoom, image_point, event.position, false, cx);
+        }
+    }
+
+    fn pan_precise_scroll(
+        &mut self,
+        index: usize,
+        event: &gpui_kit::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_mode != 3 || !event.delta.precise() {
             return;
         }
+        let Some(lane) = self.pointer_guides.lanes[index].get() else {
+            return;
+        };
+        let scale = self.preview_scale(index);
+        let Some(image_size) = self.preview_size(index, scale) else {
+            return;
+        };
+        let Some(origin) = self.preview_origin(index, scale) else {
+            return;
+        };
+        let space = size(
+            lane.size.width - image_size.width,
+            lane.size.height - image_size.height,
+        );
+        let delta = event.delta.pixel_delta(px(1.));
+        let view = &mut self.preview_views[3];
+        let padding = view.padding.filter(|_| view.mode == ZoomMode::Manual);
+        let horizontal_overflow = padding
+            .filter(|_| view.horizontal_position.is_none())
+            .is_some_and(|p| image_size.width + p.left + p.right > lane.size.width + px(0.5));
+        let vertical_overflow = padding
+            .filter(|_| view.vertical_position.is_none())
+            .is_some_and(|p| image_size.height + p.top + p.bottom > lane.size.height + px(0.5));
+        let mut moved = false;
+        for (overflow, free, origin, delta, position) in [
+            (
+                horizontal_overflow,
+                space.width,
+                origin.x,
+                delta.x,
+                &mut view.horizontal_position,
+            ),
+            (
+                vertical_overflow,
+                space.height,
+                origin.y,
+                delta.y,
+                &mut view.vertical_position,
+            ),
+        ] {
+            if !overflow && free > px(0.) && delta != px(0.) {
+                *position = Some((position.unwrap_or(origin / free) + delta / free).clamp(0., 1.));
+                moved = true;
+            }
+        }
+        if moved {
+            // GPUI still owns native scrolling on the oversized axis of a diagonal pan.
+            self.pointer_guides.active.set(None);
+            cx.notify();
+        }
+    }
+
+    fn preview_origin(&self, index: usize, zoom: f32) -> Option<Point<Pixels>> {
+        let lane = self.pointer_guides.lanes[index].get()?;
+        let image_size = self.preview_size(index, zoom)?;
+        let view = self.preview_views[self.image_mode];
+        let space = size(
+            lane.size.width - image_size.width,
+            lane.size.height - image_size.height,
+        );
+        let offset = self.image_scroll().offset();
+        let padding = view.padding.filter(|_| view.mode == ZoomMode::Manual);
+        let x = if let Some(padding) = padding.filter(|_| view.horizontal_position.is_none()) {
+            let max_x =
+                (image_size.width + padding.left + padding.right - lane.size.width).max(px(0.));
+            padding.left + offset.x.clamp(-max_x, px(0.))
+        } else if space.width > px(0.) {
+            space.width * view.horizontal_position.unwrap_or(0.5)
+        } else {
+            offset.x.clamp(space.width, px(0.))
+        };
+        let y = if space.height > px(0.)
+            && (view.mode == ZoomMode::FitArea || view.vertical_position.is_some())
+        {
+            space.height * view.vertical_position.unwrap_or(0.)
+        } else if let Some(padding) = padding.filter(|_| view.vertical_position.is_none()) {
+            let max_y =
+                (image_size.height + padding.top + padding.bottom - lane.size.height).max(px(0.));
+            padding.top + offset.y.clamp(-max_y, px(0.))
+        } else {
+            offset.y.clamp(space.height.min(px(0.)), px(0.))
+        };
+        Some(point(x, y))
+    }
+
+    fn pinch_preview(
+        &mut self,
+        index: usize,
+        event: &gpui_kit::PinchEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::TouchPhase;
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.pinch = None;
+            cx.stop_propagation();
+            return;
+        }
+        if event.phase == TouchPhase::Started {
+            let zoom = self.preview_scale(index);
+            self.pinch = self.preview_size(index, zoom).map(|_| PreviewPinch {
+                index,
+                position: event.position,
+                minimum: zoom.min(ZOOM_LEVELS[0]),
+            });
+            self.pointer_guides.pan.borrow_mut().take();
+            self.pointer_guides.active.set(None);
+            cx.notify();
+        }
+        let Some(pinch) = self.pinch.filter(|p| p.index == index) else {
+            return;
+        };
+        cx.stop_propagation();
+        if !event.delta.is_finite()
+            || event.delta <= -1.
+            || (event.phase == TouchPhase::Started && event.delta == 0.)
+        {
+            return;
+        }
+        let fitted = self.preview_views[self.image_mode].mode != ZoomMode::Manual;
+        let zoom = self.preview_scale(index);
+        let minimum = if fitted {
+            zoom.min(ZOOM_LEVELS[0])
+        } else {
+            pinch.minimum
+        };
+        let next_zoom = (zoom * (1. + event.delta)).clamp(minimum, MAX_ZOOM);
+        // Use the pixel currently under the previous midpoint: a fit resize, an edge
+        // clamp or an intervening scroll can all change it without a new pinch event.
+        let Some(image_point) = self.image_point(index, pinch.position) else {
+            return;
+        };
+        self.pinch = Some(PreviewPinch {
+            index,
+            position: event.position,
+            minimum,
+        });
+        if !fitted || (next_zoom - zoom).abs() > f32::EPSILON {
+            self.zoom_to(index, next_zoom, image_point, event.position, true, cx);
+        }
+    }
+
+    fn zoom_to(
+        &mut self,
+        index: usize,
+        zoom: f32,
+        image_point: Point<f32>,
+        position: Point<Pixels>,
+        bounded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lane) = self.pointer_guides.lanes[index].get() else {
+            return;
+        };
+        let (width, height) = self.preview_canvas_size(index);
         let next_size = size(px(width as f32 * zoom), px(height as f32 * zoom));
         let scroll = self.image_scroll().clone();
-        let viewport = scroll.bounds().size;
-        let padding = view.padding.filter(|_| view.mode == ZoomMode::Manual);
-        let horizontal_space = (viewport.width - bounds.size.width).max(px(0.));
-        let vertical_space = (viewport.height - bounds.size.height).max(px(0.));
-        let padding = point(
-            view.horizontal_position
-                .map(|position| horizontal_space * position)
-                .or_else(|| padding.map(|padding| padding.left))
-                .unwrap_or(horizontal_space / 2.),
-            view.vertical_position
-                .map(|position| vertical_space * position)
-                .or_else(|| padding.map(|padding| padding.top))
-                .unwrap_or(px(0.)),
+        let viewport = lane.size;
+        let mut anchored = position - lane.origin - image_point.map(|v| px(v * zoom));
+        let space = size(
+            viewport.width - next_size.width,
+            viewport.height - next_size.height,
         );
-        let origin = bounds.origin - scroll.offset() - padding;
-        let anchored = event.position
-            - origin
-            - point(
-                (event.position.x - bounds.origin.x) * (next_size.width / bounds.size.width),
-                (event.position.y - bounds.origin.y) * (next_size.height / bounds.size.height),
-            );
+        if bounded {
+            anchored.x = anchored
+                .x
+                .clamp(space.width.min(px(0.)), space.width.max(px(0.)));
+            anchored.y = anchored
+                .y
+                .clamp(space.height.min(px(0.)), space.height.max(px(0.)));
+        }
         self.preview_views[self.image_mode] = PreviewView {
             mode: ZoomMode::Manual,
             zoom,
-            horizontal_position: None,
-            vertical_position: None,
-            padding: Some(gpui_kit::Edges {
+            horizontal_position: (bounded && space.width > px(0.))
+                .then(|| anchored.x / space.width),
+            vertical_position: (bounded && space.height > px(0.))
+                .then(|| anchored.y / space.height),
+            padding: (!bounded).then_some(gpui_kit::Edges {
                 left: anchored.x.max(px(0.)),
                 top: anchored.y.max(px(0.)),
                 right: (viewport.width - anchored.x - next_size.width).max(px(0.)),
@@ -1797,6 +2149,9 @@ impl ResultsPanel {
                     .as_ref()
                     .and_then(|alignment| {
                         let diff = self.previews.get(2)?.result.as_ref().ok()?;
+                        if diff.content == PreviewContent::Replacement {
+                            return None;
+                        }
                         match index {
                             0 => alignment.reference_for_image(image.height, diff.height),
                             1 => alignment.test_for_image(image.height, diff.height),
@@ -1806,22 +2161,32 @@ impl ResultsPanel {
                     .unwrap_or_default();
                 let gap = gaps.first().copied();
                 *self.pointer_guides.geometry[index].borrow_mut() =
-                    image.path.is_some().then_some(PointerGeometry {
+                    (image.content != PreviewContent::Replacement).then_some(PointerGeometry {
                         canvas: (canvas_width, canvas_height),
                         gap,
                         gaps,
                     });
                 let scroll = self.image_scroll();
                 let blend = self.blend.read(cx).value().end() / 100.;
-                let mut layers = div().absolute().top_0().left_0().size_full().child(
-                    img(self.preview_textures[index].source(image.image.clone()))
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(relative(image.width as f32 / canvas_width as f32))
-                        .h(relative(image.height as f32 / canvas_height as f32))
-                        .object_fit(ObjectFit::Contain),
-                );
+                let zoom = if view.mode == ZoomMode::Manual {
+                    view.zoom
+                } else {
+                    1.
+                };
+                let render_image = |index, image| {
+                    PreviewTexture::render(
+                        &self.preview_textures[index],
+                        image,
+                        (canvas_width, canvas_height),
+                        zoom,
+                    )
+                };
+                let mut layers = div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(render_image(index, image));
                 if self.image_mode >= 4
                     && let Some(current) = self
                         .previews
@@ -1849,18 +2214,7 @@ impl ResultsPanel {
                                         .right_0()
                                         .h_full()
                                         .w(relative(1. / visible))
-                                        .child(
-                                            img(self.preview_textures[1]
-                                                .source(current.image.clone()))
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .w(relative(current.width as f32 / canvas_width as f32))
-                                            .h(relative(
-                                                current.height as f32 / canvas_height as f32,
-                                            ))
-                                            .object_fit(ObjectFit::Contain),
-                                        ),
+                                        .child(render_image(1, current)),
                                 ),
                         );
                     }
@@ -1965,14 +2319,14 @@ impl ResultsPanel {
                             cx.stop_propagation();
                         }
                     })
-                    .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                         // Mixed-button releases must not turn a context-menu gesture into pane activation.
                         if matches!(event, gpui_kit::ClickEvent::Mouse(click)
                             if click.down.button != MouseButton::Left || click.up.button != MouseButton::Left) {
                             return;
                         }
                         if this.image_mode == 3 {
-                            this.select_image_mode(index, cx);
+                            this.select_image_mode(index, window, cx);
                         } else if matches!(event, gpui_kit::ClickEvent::Mouse(click) if click.up.click_count == 2) {
                             let view = this.preview_views[this.image_mode];
                             if view.mode == ZoomMode::Manual && view.zoom == 1. {
@@ -1987,7 +2341,7 @@ impl ResultsPanel {
                                 && let Some(bounds) = this.pointer_guides.bounds[index].get()
                                 && bounds.size.width > px(0.)
                             {
-                                let value = (((event.position.x - bounds.left()) / bounds.size.width) * 100.).round().clamp(0., 100.);
+                                let value = (((event.position.x - bounds.left()) / bounds.size.width) * 100.).clamp(0., 100.);
                                 if this.blend.read(cx).value().end() != value {
                                     this.blend.update(cx, |state, cx| state.set_value(value, window, cx));
                                 }
@@ -2061,6 +2415,7 @@ impl ResultsPanel {
                         div()
                             .relative()
                             .w(width + padding.left + padding.right)
+                            .min_w_full()
                             .h(height + padding.top + padding.bottom)
                             .child(display.absolute().left(padding.left).top(padding.top))
                     } else {
@@ -2082,6 +2437,15 @@ impl ResultsPanel {
                     {
                         div()
                             .w_full()
+                            .when(view.mode == ZoomMode::Manual, |column| {
+                                let padding = view
+                                    .padding
+                                    .filter(|_| view.horizontal_position.is_none())
+                                    .map_or(px(0.), |padding| padding.left + padding.right);
+                                // The tracked child must expose horizontal overflow, including
+                                // pointer-anchored padding, while vertical spacers place a short image.
+                                column.min_w(px(canvas_width as f32 * view.zoom) + padding)
+                            })
                             .flex()
                             .flex_col()
                             .child(div().flex_basis(px(0.)).flex_grow(position))
@@ -2093,7 +2457,7 @@ impl ResultsPanel {
                 })
                 .id(("image-surface", index))
                 .min_h_full()
-                .on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+                .on_scroll(cx.listener(move |this, event, _, cx| {
                     this.zoom_at_pointer(index, event, cx);
                 }));
                 let viewport = div()
@@ -2253,7 +2617,7 @@ impl ResultsPanel {
                     .icon(gpui_kit::assets::IconName::Info)
                     .accessibility_label("Scenario information"),
             )
-            .content(move |_, window, cx| {
+            .content(move |_, window, _| {
                 let difference = pair.diff.as_ref();
                 let dimensions = difference.and_then(|diff| diff.dimension_difference.as_ref());
                 let percentage = difference
@@ -2318,7 +2682,6 @@ impl ResultsPanel {
                             .map(|url| url.as_str().to_string())
                             .unwrap_or_else(|| "Unavailable".into())
                     };
-                    let link_url = url.clone();
                     let copy_url = url.clone();
                     let panel = panel.clone();
                     let label = div()
@@ -2339,44 +2702,44 @@ impl ResultsPanel {
                         .gap_1()
                         .min_w_0()
                         .child(
-                            Button::new(("capture-info-url", index))
-                                .ghost()
-                                .flex_shrink_1()
-                                .min_w_0()
-                                .justify_start()
-                                .text_left()
-                                .cursor(if url.is_some() {
-                                    CursorStyle::PointingHand
-                                } else {
-                                    CursorStyle::Arrow
-                                })
-                                .accessibility_label(format!("Open {kind} URL"))
-                                .tooltip(
-                                    url.as_ref()
-                                        .map(|url| url.as_str())
-                                        .unwrap_or("URL unavailable")
-                                        .to_string(),
-                                )
-                                .disabled(url.is_none())
-                                .child(
-                                    div()
-                                        .id(("capture-info-url-value", index))
-                                        .role(Role::Status)
-                                        .aria_label(value.clone())
-                                        .test_support()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(cx.theme().primary)
-                                        .underline()
-                                        .child(value),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    if let Some(url) = &link_url {
-                                        let _ = panel.update(cx, |this, cx| {
-                                            this.open_browser(url.clone(), window, cx)
-                                        });
-                                    }
-                                }),
+                            design::ExternalLink::new(
+                                ("capture-info-url", index),
+                                url.as_ref().map(|url| url.as_str().to_string()),
+                            )
+                            // Keep the Medium control frame (height and inset) so the
+                            // URL lines up with its label and the Copy button.
+                            .h_8()
+                            .px_2p5()
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .justify_start()
+                            .text_left()
+                            .accessibility_label(format!("Open {kind} URL"))
+                            .tooltip(
+                                url.as_ref()
+                                    .map(|url| url.as_str())
+                                    .unwrap_or("URL unavailable")
+                                    .to_string(),
+                            )
+                            // The link supplies color, underline, and cursor; an
+                            // unavailable URL renders as disabled text.
+                            .child(
+                                div()
+                                    .id(("capture-info-url-value", index))
+                                    .role(Role::Status)
+                                    .aria_label(value.clone())
+                                    .test_support()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(value),
+                            )
+                            .on_open(move |url, window, cx| {
+                                // The link only renders a URL that already parsed.
+                                if let Ok(url) = reqwest::Url::parse(url) {
+                                    let _ = panel
+                                        .update(cx, |this, cx| this.open_browser(url, window, cx));
+                                }
+                            }),
                         )
                         .child(
                             Button::new(("capture-info-copy-url", index))
@@ -2542,6 +2905,15 @@ impl ResultsPanel {
         div()
             .id("comparison-view")
             .test_support()
+            // Only a hit-tested lane can start a pinch. Once claimed, keep its
+            // updates and release even when the midpoint moves outside that lane.
+            .capture_pinch(cx.listener(|this, event: &gpui_kit::PinchEvent, _, cx| {
+                if event.phase == gpui_kit::TouchPhase::Started {
+                    this.pinch = None;
+                } else if let Some(pinch) = this.pinch {
+                    this.pinch_preview(pinch.index, event, cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, event, window, cx| this.image_key(event, window, cx)))
             .flex()
             .flex_col()
@@ -2594,6 +2966,7 @@ impl ResultsPanel {
                             .child(Button::new("results-show-capture-log").ghost().icon(gpui_kit::assets::IconName::List)
                                 .tooltip("Capture Log").accessibility_label("Capture Log")
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pinch = None;
                                     this.capture_log.active = true;
                                     this.capture_log.query.offset = 0;
                                     this.load_capture_log(window, cx);
@@ -2731,8 +3104,8 @@ impl ResultsPanel {
                             .underline()
                             .flex_shrink_0()
                             .selected_index(self.image_mode)
-                            .on_click(cx.listener(|this, index, _, cx| {
-                                this.select_image_mode(*index, cx);
+                            .on_click(cx.listener(|this, index, window, cx| {
+                                this.select_image_mode(*index, window, cx);
                             }))
                             .child(Tab::new().label("Reference"))
                             .child(Tab::new().label("Test"))
@@ -2788,7 +3161,7 @@ impl ResultsPanel {
                             .icon(gpui_kit::assets::IconName::ZoomIn)
                             .tooltip("Zoom in")
                             .accessibility_label("Zoom in")
-                            .disabled(self.capture.is_none())
+                            .disabled(self.capture.is_none() || (view.mode == ZoomMode::Manual && view.zoom >= MAX_ZOOM))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.step_zoom(true, cx);
                             })),
@@ -2808,6 +3181,7 @@ impl ResultsPanel {
             )
             .when(self.image_mode >= 4 && self.can_blend(), |content| {
                 let label = if self.image_mode == 4 { "Wipe position" } else { "Test image opacity" };
+                let readout = format!("{}%", self.blend_control_percent(cx));
                 content.child(div().id("comparison-blend-controls").role(Role::Group)
                     .aria_label(label).test_support().flex().items_center().gap_3().px_3().py_1()
                     .flex_shrink_0().child(div().text_sm().child(if self.image_mode == 4 { "Wipe" } else { "Opacity" }))
@@ -2823,7 +3197,7 @@ impl ResultsPanel {
                             if !this.blend_focus.is_focused(window)
                                 || event.keystroke.modifiers != Modifiers::default()
                                 || gpui_kit::base::GlobalState::is_in_deferred_context(cx) { return; }
-                            let value = this.blend.read(cx).value().end();
+                            let value = this.blend_control_percent(cx);
                             let next = match event.keystroke.key.as_str() {
                                 "left" | "down" => value - 1.,
                                 "right" | "up" => value + 1.,
@@ -2837,8 +3211,8 @@ impl ResultsPanel {
                         }))
                         .child(Slider::new(&self.blend)))
                     .child(div().id("comparison-blend-value").role(Role::Status)
-                        .aria_label(format!("{:.0}%", self.blend.read(cx).value().end())).test_support()
-                        .w(px(40.)).text_sm().child(format!("{:.0}%", self.blend.read(cx).value().end()))))
+                        .aria_label(readout.clone()).test_support()
+                        .w(px(40.)).text_sm().child(readout)))
             })
             .children(
                 test.and_then(|test| test.pair.engine_error_msg.as_ref())
@@ -3026,13 +3400,29 @@ mod pointer_tests {
         .unwrap();
         let catalog = super::Catalog::load(&root).unwrap();
         let artifacts = catalog.reports[0].artifacts();
-        let diff =
-            super::LoadedImage::load(&artifacts, &root, "Diff", Some("diff-error.png")).unwrap();
+        let mut loader = super::PreviewLoader::default();
+        let diff = loader
+            .load(&artifacts, &root, "Diff", Some("diff-error.png"))
+            .unwrap();
         let shared = super::LoadedImage::error_placeholder().unwrap();
+        // The same artwork also occurs as a file-backed Diff or in older unmarked captures.
+        for label in ["Reference", "Test", "Diff"] {
+            let icon = loader
+                .load(&artifacts, &root, label, Some("diff-error.png"))
+                .unwrap();
+            assert!(
+                icon.path.is_some(),
+                "Artwork alone is not a capture failure"
+            );
+            assert!(
+                !icon.magnify_pixels(25.),
+                "{label} artwork should stay smooth"
+            );
+        }
         for label in ["Reference", "Test"] {
-            let preview =
-                super::LoadedImage::load(&artifacts, &root, label, Some("legacy-error.png"))
-                    .unwrap();
+            let preview = loader
+                .load(&artifacts, &root, label, Some("legacy-error.png"))
+                .unwrap();
             assert_eq!((preview.width, preview.height), (diff.width, diff.height));
             assert_eq!(
                 (preview.width, preview.height),
@@ -3040,16 +3430,34 @@ mod pointer_tests {
             );
             assert!(preview.path.is_none());
         }
+        let aliased_diff = loader
+            .load(&artifacts, &root, "Diff", Some("legacy-error.png"))
+            .unwrap();
+        assert_eq!(aliased_diff.path, Some(legacy_path.canonicalize().unwrap()));
+        assert!(!aliased_diff.magnify_pixels(25.));
+        assert_eq!(aliased_diff.image.bytes(), shared.image.bytes());
+        std::fs::write(html.join("distinct.png"), &legacy).unwrap();
+        let distinct = loader
+            .load(&artifacts, &root, "Diff", Some("distinct.png"))
+            .unwrap();
+        assert!(distinct.magnify_pixels(25.));
+        assert_eq!(distinct.image.bytes(), legacy);
         assert!(std::fs::read(&legacy_path).unwrap() == legacy);
         std::fs::write(
             crate::test::capture::error_marker_path(&legacy_path),
             r#"{"error":false,"message":""}"#,
         )
         .unwrap();
-        let valid =
-            super::LoadedImage::load(&artifacts, &root, "Test", Some("legacy-error.png")).unwrap();
+        let valid = loader
+            .load(&artifacts, &root, "Test", Some("legacy-error.png"))
+            .unwrap();
         assert_eq!((valid.width, valid.height), (1, 1));
         assert!(valid.path.is_some());
+        assert!(valid.magnify_pixels(25.));
+        let unmarked_alias = loader
+            .load(&artifacts, &root, "Diff", Some("legacy-error.png"))
+            .unwrap();
+        assert!(unmarked_alias.magnify_pixels(25.));
     }
 
     #[test]
@@ -3069,21 +3477,23 @@ mod pointer_tests {
         let catalog = super::Catalog::load(&root).unwrap();
         let artifacts = catalog.reports[0].artifacts();
         let placeholder = lodepng::decode32(crate::test::capture::error_icon_png()).unwrap();
+        let mut loader = super::PreviewLoader::default();
 
         for path in [None, Some("../bitmaps_reference/missing.png")] {
-            let image = super::LoadedImage::load(&artifacts, &root, "Reference", path).unwrap();
+            let image = loader.load(&artifacts, &root, "Reference", path).unwrap();
             assert_eq!(
                 (image.width, image.height),
                 (placeholder.width, placeholder.height)
             );
             assert!(image.path.is_none());
             for label in ["Test", "Diff"] {
-                assert!(super::LoadedImage::load(&artifacts, &root, label, path).is_err());
+                assert!(loader.load(&artifacts, &root, label, path).is_err());
             }
         }
         for label in ["Reference", "Test", "Diff"] {
-            let image =
-                super::LoadedImage::load(&artifacts, &root, label, Some("valid.png")).unwrap();
+            let image = loader
+                .load(&artifacts, &root, label, Some("valid.png"))
+                .unwrap();
             assert_eq!((image.width, image.height), (1, 1));
             assert_eq!(
                 image.path,
@@ -3095,7 +3505,7 @@ mod pointer_tests {
             ("/absolute.png", "relative file path"),
             ("../../../outside.png", "escapes the output directory"),
         ] {
-            let error = match super::LoadedImage::load(&artifacts, &root, "Reference", Some(path)) {
+            let error = match loader.load(&artifacts, &root, "Reference", Some(path)) {
                 Ok(_) => panic!("Invalid reference must not become a placeholder: {path}"),
                 Err(error) => error,
             };
@@ -3160,7 +3570,10 @@ mod pointer_tests {
         assert_eq!(next_zoom(0.25, false), 0.25);
         assert_eq!(next_zoom(5., true), 6.);
         assert_eq!(next_zoom(6., true), 8.);
-        assert_eq!(next_zoom(8., true), 8.);
+        assert_eq!(next_zoom(8., true), 10.);
+        assert_eq!(next_zoom(20., true), 25.);
+        assert_eq!(next_zoom(25., true), 32.);
+        assert_eq!(next_zoom(100., true), 100.);
         assert_eq!(next_zoom(0.1, true), 0.25);
         assert_eq!(next_zoom(0.1, false), 0.1);
         assert_eq!(next_zoom(1.0005, true), 1.1);
@@ -3211,6 +3624,279 @@ mod pointer_tests {
         })
         .await;
         cx.update_window(handle.into(), |_, window, cx| {
+            window.click("actual-size", cx);
+            let image = |window: &gpui_kit::Window, lane: usize| {
+                window.find(("image-content", lane)).bounds()
+            };
+            let lane = window.find(("image-scroll", 1_usize)).bounds();
+            let before = image(window, 1);
+            window.click("zoom-in", cx);
+            window.render_frame(cx);
+            let centered = image(window, 1);
+            let center = lane.center();
+            let projected = centered.origin + (center - before.origin) * 1.1;
+            assert!((projected.x - center.x).abs() <= px(1.));
+            assert!((projected.y - center.y).abs() <= px(1.));
+
+            let start = center - point(px(20.), px(10.));
+            let end = center + point(px(8.), px(4.));
+            for (phase, delta, position) in [
+                (gpui_kit::TouchPhase::Started, 0., start),
+                (gpui_kit::TouchPhase::Moved, 0.3, end),
+                (gpui_kit::TouchPhase::Ended, 0., point(px(1.), px(1.))),
+                (gpui_kit::TouchPhase::Moved, 0.5, end),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            assert_eq!(window.find("zoom-value").label(), Some("143.0%"));
+            let after = image(window, 1);
+            let projected = after.origin + (start - centered.origin) * 1.3;
+            assert!((projected.x - end.x).abs() <= px(1.));
+            assert!((projected.y - end.y).abs() <= px(1.));
+
+            // Interleaved precise trackpad scroll during an active pinch (e.g. macOS Magnify +
+            // ScrollWheel) must shift the pinch anchor rather than snapping back on the next step.
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Started, 0.),
+                (gpui_kit::TouchPhase::Moved, 0.1),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: end,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position: end,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(-40.), px(-30.))),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            let panned = image(window, 1);
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Moved, 0.1),
+                (gpui_kit::TouchPhase::Ended, 0.),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: end,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            let combined = image(window, 1);
+            let panned_anchor = combined.origin + (end - panned.origin) * 1.1;
+            assert!(
+                (panned_anchor.x - end.x).abs() <= px(1.)
+                    && (panned_anchor.y - end.y).abs() <= px(1.),
+                "Interleaved scroll during pinch snapped back: panned={panned:?}, combined={combined:?}, end={end:?}, panned_anchor={panned_anchor:?}"
+            );
+
+            // Windows Direct Manipulation can drain Scroll -> Pinch(Started) -> Pinch(Moved)
+            // in one callback batch before prepaint updates rendered bounds.
+            let pre_batch = combined;
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position: end,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(-35.), px(-25.))),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Started, 0.),
+                (gpui_kit::TouchPhase::Moved, 0.1),
+                (gpui_kit::TouchPhase::Ended, 0.),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: end,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            let after_batch = image(window, 1);
+            let expected_panned_origin = pre_batch.origin + point(px(-35.), px(-25.));
+            let batch_anchor = after_batch.origin + (end - expected_panned_origin) * 1.1;
+            assert!(
+                (batch_anchor.x - end.x).abs() <= px(1.)
+                    && (batch_anchor.y - end.y).abs() <= px(1.),
+                "Same-frame Scroll -> Pinch snapped back: pre_batch={pre_batch:?}, after_batch={after_batch:?}, batch_anchor={batch_anchor:?}"
+            );
+
+            // Edge-clamped inward pinch at (0, 0) must keep pinch.image_point synchronized with
+            // the clamped origin so both pinch reversal and interleaved scroll stay anchored.
+            window.click("actual-size", cx);
+            results.update(cx, |panel, cx| {
+                panel.image_scroll().set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Started, 0.),
+                (gpui_kit::TouchPhase::Moved, -0.2),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: center,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            let clamped_80 = image(window, 1);
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position: center,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(-60.), px(-80.))),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            let scrolled_after_clamp = image(window, 1);
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Moved, 0.05),
+                (gpui_kit::TouchPhase::Ended, 0.),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: center,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            let reversed = image(window, 1);
+            let clamp_anchor = reversed.origin + (center - scrolled_after_clamp.origin) * 1.05;
+            assert!(
+                (clamp_anchor.x - center.x).abs() <= px(1.)
+                    && (clamp_anchor.y - center.y).abs() <= px(1.),
+                "Edge-clamped pinch snapped back on subsequent scroll/reversal: clamped_80={clamped_80:?}, scrolled={scrolled_after_clamp:?}, reversed={reversed:?}, clamp_anchor={clamp_anchor:?}"
+            );
+
+            // Touchpad pinch must still start after keyboard input freezes hover modality.
+            let preview_focus = results.read(cx).preview_focus.clone();
+            window.focus(&preview_focus, cx);
+            window.press("1", cx);
+            assert_eq!(window.find("zoom-value").label(), Some("100.0%"));
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Started, 0.),
+                (gpui_kit::TouchPhase::Moved, 0.25),
+                (gpui_kit::TouchPhase::Ended, 0.),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: center,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            assert_eq!(window.find("zoom-value").label(), Some("125.0%"));
+
+            // Pinching inward when Fit area is already <= 25% must leave Fit area active.
+            let initial_viewport = window.viewport_size();
+            window.resize(size(px(1000.), px(500.)));
+            window.bounds_changed(cx);
+            window.click("fit-image", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("fit-image").checked(), Some(true));
+            let fit_center = window.find(("image-scroll", 1_usize)).bounds().center();
+            for (phase, delta) in [
+                (gpui_kit::TouchPhase::Started, 0.),
+                (gpui_kit::TouchPhase::Moved, -0.3),
+                (gpui_kit::TouchPhase::Ended, 0.),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PinchEvent {
+                        position: fit_center,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            assert_eq!(window.find("fit-image").checked(), Some(true));
+            window.resize(initial_viewport);
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            window.click("fit-width", cx);
+            let initial_lane = window.find(("image-scroll", 1_usize)).bounds();
+            let start = point(initial_lane.right() - px(70.), initial_lane.center().y);
+            let pinch = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, phase, delta, position| {
+                window.dispatch_event(gpui_kit::PinchEvent {
+                    position, delta, phase, modifiers: Default::default(),
+                }.to_platform_input(), cx);
+            };
+            pinch(window, cx, gpui_kit::TouchPhase::Started, 0., start);
+            window.resize(size(initial_viewport.width + px(360.), initial_viewport.height));
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let resized = image(window, 1);
+            assert!(resized.size.width > initial_lane.size.width + px(10.));
+            let end = start - point(px(5.), px(5.));
+            pinch(window, cx, gpui_kit::TouchPhase::Moved, 0.2, end);
+            window.render_frame(cx);
+            let zoomed = image(window, 1);
+            assert!((zoomed.size.width - resized.size.width * 1.2).abs() <= px(1.));
+            let projected = zoomed.origin + (start - resized.origin) * 1.2;
+            assert!((projected.x - end.x).abs() <= px(1.) && (projected.y - end.y).abs() <= px(1.), "initial={initial_lane:?}, resized={resized:?}, new lane={:?}, zoomed={zoomed:?}, projected={projected:?}, end={end:?}",window.find(("image-scroll", 1_usize)).bounds());
+            pinch(window, cx, gpui_kit::TouchPhase::Ended, 0., end);
+            window.resize(initial_viewport);
+            window.bounds_changed(cx);
+            window.render_frame(cx);
             for mode in [4_usize, 5] {
                 window.within("image-modes").click(mode, cx);
                 window.click("comparison-blend-slider", cx);
@@ -3244,6 +3930,82 @@ mod pointer_tests {
                     assert_eq!(window.find("comparison-blend-value").label(), Some("25%"));
                     let divider = window.find("comparison-wipe-divider").bounds();
                     assert!((divider.left() - pointer.x).abs() <= px(1.));
+                    window.click("actual-size", cx);
+                    let pane = window.find(("image-scroll", 0_usize)).bounds();
+                    for (button, steps, label) in
+                        [("zoom-in", 22, "10000.0%"), ("zoom-out", 6, "2500.0%")]
+                    {
+                        for _ in 0..steps {
+                            window.click(button, cx);
+                        }
+                        assert_eq!(window.find("zoom-value").label(), Some(label));
+                        results.update(cx, |panel, cx| {
+                            panel.image_scroll().set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        });
+                        window.render_frame(cx);
+                        for dx in [123., 125., 150.] {
+                            let pointer = pane.origin + point(px(dx), px(20.));
+                            window.dispatch_event(
+                                gpui_kit::MouseMoveEvent {
+                                    position: pointer,
+                                    ..Default::default()
+                                }
+                                .to_platform_input(),
+                                cx,
+                            );
+                            window.render_frame(cx);
+                            let split = window.find("comparison-wipe-divider").bounds().left();
+                            assert!(
+                                (split - pointer.x).abs() <= px(1.),
+                                "split={split}, x={}",
+                                pointer.x
+                            );
+                        }
+                    }
+                    // At 25x, 150 pixels on this canvas is exactly half a percent.
+                    assert_eq!(results.read(cx).blend.read(cx).value().end(), 0.5);
+                    assert_eq!(window.find("comparison-blend-value").label(), Some("1%"));
+                    window.within("image-modes").click(5_usize, cx);
+                    assert_eq!(window.find("comparison-blend-value").label(), Some("1%"));
+                    {
+                        use gpui_kit::{
+                            Element as _, IntoElement as _, RenderOnce as _, Role, accesskit::Node,
+                        };
+                        let state = &results.read(cx).blend;
+                        assert_eq!(
+                            window.find(("slider", state.entity_id())).role(),
+                            Some(Role::Slider)
+                        );
+                        // Kit's observation exposes text values, not numeric ranges. Read the
+                        // AccessKit projection of the base slider bound to the mounted control.
+                        let mut node = Node::new(Role::Slider);
+                        gpui_kit::base::Slider::new(state)
+                            .render(window, cx)
+                            .into_element()
+                            .write_a11y_info(&mut node);
+                        assert_eq!(node.numeric_value(), Some(1.));
+                    }
+                    window.within("image-modes").click(4_usize, cx);
+                    let split = window.find("comparison-wipe-divider").bounds().left();
+                    assert!((split - pane.left() - px(150.)).abs() <= px(1.));
+                    let slider_focus = results.read(cx).blend_focus.clone();
+                    window.focus(&slider_focus, cx);
+                    window.press("right", cx);
+                    assert_eq!(window.find("comparison-blend-value").label(), Some("2%"));
+                    window.within("image-modes").click(5_usize, cx);
+                    window.click("comparison-blend-slider", cx);
+                    let edited_opacity = results.read(cx).blend.read(cx).value().end();
+                    assert!(
+                        edited_opacity > 2.,
+                        "Clicking the track must move the thumb"
+                    );
+                    window.within("image-modes").click(4_usize, cx);
+                    assert_eq!(
+                        results.read(cx).blend.read(cx).value().end(),
+                        edited_opacity
+                    );
+                    window.click("fit-image", cx);
                 }
                 window.click(("image-content", 0_usize), cx);
                 window.press("1", cx);
@@ -3472,6 +4234,285 @@ mod pointer_tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         check_comparison_completion(cx, false, crate::desktop::runner::RunOutcome::Completed).await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn full_test_capture_completion_selects_latest_full_suite_report(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        check_capture_completion(cx, CaptureCompletion::test(Some("compared"))).await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn partial_reference_capture_completion_keeps_latest_full_suite_report(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        check_capture_completion(
+            cx,
+            CaptureCompletion {
+                command: crate::desktop::runner::RunCommand::Reference,
+                full_suite: false,
+                ..CaptureCompletion::test(Some("previous"))
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn failed_capture_completion_keeps_reviewed_report(cx: &mut gpui_kit::TestAppContext) {
+        check_capture_completion(
+            cx,
+            CaptureCompletion {
+                outcome: crate::desktop::runner::RunOutcome::Failed("Capture failed".into()),
+                ..CaptureCompletion::test(Some("previous"))
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn cancelled_capture_completion_keeps_reviewed_report(cx: &mut gpui_kit::TestAppContext) {
+        check_capture_completion(
+            cx,
+            CaptureCompletion {
+                outcome: crate::desktop::runner::RunOutcome::Cancelled,
+                ..CaptureCompletion::test(Some("previous"))
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn hidden_capture_completion_leaves_missing_comparison_ungenerated(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        check_capture_completion(
+            cx,
+            CaptureCompletion {
+                saved_report: false,
+                ..CaptureCompletion::test(None)
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn visible_capture_completion_generates_missing_comparison(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        check_capture_completion(
+            cx,
+            CaptureCompletion {
+                results_visible: true,
+                saved_report: false,
+                ..CaptureCompletion::test(Some("compared"))
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "gui-tests")]
+    struct CaptureCompletion {
+        command: crate::desktop::runner::RunCommand,
+        full_suite: bool,
+        outcome: crate::desktop::runner::RunOutcome,
+        results_visible: bool,
+        // False leaves the finished run as a skipped-comparison capture.
+        saved_report: bool,
+        expected_run: Option<&'static str>,
+    }
+
+    #[cfg(feature = "gui-tests")]
+    impl CaptureCompletion {
+        fn test(expected_run: Option<&'static str>) -> Self {
+            Self {
+                command: crate::desktop::runner::RunCommand::Test,
+                full_suite: true,
+                outcome: crate::desktop::runner::RunOutcome::Completed,
+                results_visible: false,
+                saved_report: true,
+                expected_run,
+            }
+        }
+    }
+
+    #[cfg(feature = "gui-tests")]
+    async fn check_capture_completion(
+        cx: &mut gpui_kit::TestAppContext,
+        completion: CaptureCompletion,
+    ) {
+        use crate::desktop::runner::{RunOptions, RunOutcome, RunRequest};
+        use crate::progress::LiveProgress;
+        use crate::run_history::{RunLease, RunState};
+        use gpui_kit::AppContext;
+        use gpui_kit::test::TestAppContextExt;
+        use std::time::Duration;
+
+        let CaptureCompletion {
+            command,
+            full_suite,
+            outcome,
+            results_visible,
+            saved_report,
+            expected_run,
+        } = completion;
+        let use_requested_output = matches!(outcome, RunOutcome::Completed);
+        let directory = tempfile::tempdir().unwrap();
+        let (handle, view) = crate::desktop::ui::tests::editor(cx, directory.path());
+        let (results, runs, suites) = cx.update(|cx| {
+            let editor = view.read(cx);
+            (
+                editor.results.clone(),
+                editor.runs.clone(),
+                editor.session.suites.clone(),
+            )
+        });
+        let scenario_id = suites[0].scenarios[0].id.clone();
+        let root = directory.path().canonicalize().unwrap();
+        let requested_output = root.join("requested-output");
+        let old_output = root.join(".regressify");
+
+        let write_run = |output: &std::path::Path,
+                         run_id: &str,
+                         full: bool,
+                         failed: bool,
+                         with_report: bool| {
+            let suite_dir = output.join("ui-test");
+            let mut lease = RunLease::begin(&suite_dir, run_id, full).unwrap();
+            let run = lease.suite_dir().join("bitmaps_test").join(run_id);
+            if with_report {
+                std::fs::write(
+                    run.join("report.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "id": "ui-test",
+                        "testSuite": "ui-test",
+                        "captureInventoryComplete": true,
+                        "tests": [{
+                            "status": if failed { "fail" } else { "pass" },
+                            "pair": {
+                                "scenarioId": scenario_id,
+                                "scenarioLabel": "Checkout",
+                                "fileName": format!("{scenario_id}_desktop__FINAL.png"),
+                            },
+                        }],
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                image::GrayImage::from_pixel(2, 2, image::Luma([80]))
+                    .save(run.join("home.png"))
+                    .unwrap();
+            }
+            lease.finish(RunState::Completed, with_report).unwrap();
+        };
+        write_run(&old_output, "previous", true, false, true);
+        write_run(&requested_output, "previous", true, false, true);
+        write_run(
+            &requested_output,
+            "compared",
+            full_suite,
+            true,
+            saved_report,
+        );
+        let compared_report = requested_output.join("ui-test/bitmaps_test/compared/report.json");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            results.update(cx, |panel, cx| {
+                panel.set_suites(suites);
+                panel.show_run(old_output.clone(), "previous".into(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            let panel = results.read(cx);
+            !panel.loading && panel.selected_report().is_some()
+        })
+        .await;
+        let generation = cx.update(|cx| {
+            let panel = results.read(cx);
+            assert_eq!(panel.selected_report().unwrap().run_id, "previous");
+            panel.generation
+        });
+
+        cx.update(|cx| {
+            if results_visible {
+                view.update(cx, |this, cx| {
+                    this.main_tab = 2;
+                    cx.notify();
+                });
+            }
+            runs.update(cx, |panel, cx| {
+                panel.manager.request = Some(RunRequest {
+                    root,
+                    command,
+                    options: RunOptions {
+                        suites: vec!["ui-test".into()],
+                        run_id: "compared".into(),
+                        regressify_dir: "requested-output".into(),
+                        ..Default::default()
+                    },
+                });
+                panel.manager.outcome = Some(outcome);
+                panel.manager.progress = LiveProgress::default();
+                cx.emit(crate::desktop::ui::runs::RunEvent::Finished);
+            });
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            let panel = results.read(cx);
+            panel.generation > generation && !panel.loading
+        })
+        .await;
+
+        cx.update(|cx| {
+            let panel = results.read(cx);
+            assert_eq!(
+                panel.selected_report().map(|report| report.run_id.as_str()),
+                expected_run
+            );
+            assert_eq!(
+                panel.root.as_ref(),
+                Some(if use_requested_output {
+                    &requested_output
+                } else {
+                    &old_output
+                })
+            );
+        });
+        assert_eq!(
+            compared_report.is_file(),
+            saved_report || expected_run == Some("compared")
+        );
+
+        if expected_run.is_none() {
+            // Opening Results is explicit viewing, which generates the pending
+            // comparison for the latest default run left unpinned by completion.
+            let generation = cx.update(|cx| results.read(cx).generation);
+            cx.update_window(handle.into(), |_, window, cx| {
+                results.update(cx, |panel, cx| {
+                    panel.refresh(requested_output.clone(), window, cx)
+                });
+            })
+            .unwrap();
+            cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+                let panel = results.read(cx);
+                panel.generation > generation && !panel.loading
+            })
+            .await;
+            cx.update(|cx| {
+                assert_eq!(
+                    results.read(cx).selected_report().unwrap().run_id,
+                    "compared"
+                );
+            });
+            assert!(compared_report.is_file());
+        }
     }
 
     #[cfg(feature = "gui-tests")]
@@ -4589,7 +5630,7 @@ mod pointer_tests {
                 let viewport = window.find(("image-scroll", 0_usize)).bounds();
                 let pointer = point(before.center().x, viewport.top() + px(30.));
                 window.dispatch_event(
-                    gpui_kit::ScrollWheelEvent {
+                    gpui_kit::ScrollEvent {
                         position: pointer,
                         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
                         modifiers: gpui_kit::Modifiers {
@@ -4611,9 +5652,73 @@ mod pointer_tests {
                 assert!((anchor.x - pointer.x).abs() <= px(1.));
                 assert!((anchor.y - pointer.y).abs() <= px(1.));
                 assert_eq!(window.find("zoom-value").label(), Some("100.0%"));
+                // Widening lanes after Ctrl+wheel must keep the newly exposed right strip inside
+                // image-surface so Ctrl+wheel zooms and touchpad scroll pans instead of leaking.
+                view.update(cx, |editor, cx| {
+                    editor.preferences.navigator_hidden = true;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let widened = window.find(("image-scroll", 0_usize)).bounds();
+                let exposed_strip = point(widened.right() - px(6.), widened.top() + px(30.));
+                window.dispatch_event(
+                    gpui_kit::ScrollEvent {
+                        position: exposed_strip,
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(40.))),
+                        modifiers: gpui_kit::Modifiers {
+                            control: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("110.0%"));
+                window.dispatch_event(
+                    gpui_kit::ScrollEvent {
+                        position: exposed_strip,
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                        modifiers: gpui_kit::Modifiers {
+                            control: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("100.0%"));
+                let pre_strip_pan = window.find(("image-content", 0_usize)).bounds().left();
+                window.dispatch_event(
+                    gpui_kit::ScrollEvent {
+                        position: exposed_strip,
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(-18.), px(0.))),
+                        touch_phase: gpui_kit::TouchPhase::Moved,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    (window.find(("image-content", 0_usize)).bounds().left()
+                        - (pre_strip_pan - px(18.)))
+                    .abs()
+                        <= px(1.5)
+                );
+                view.update(cx, |editor, cx| {
+                    editor.preferences.navigator_hidden = false;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let after = window.find(("image-content", 0_usize)).bounds();
+                let drag_start = point(after.center().x, viewport.top() + px(30.));
                 window.drag(
-                    pointer,
-                    pointer - point(viewport.size.width, px(0.)),
+                    drag_start,
+                    drag_start - point(viewport.size.width, px(0.)),
                     cx,
                 );
                 window.render_frame(cx);
@@ -4650,7 +5755,7 @@ mod pointer_tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::{PreviewView, ZoomMode};
-        use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+        use gpui_kit::test::{TestAppContextExt, TestEventExt, TestWindowExt};
         use gpui_kit::{AppContext, InputEvent as _};
         use std::time::Duration;
 
@@ -4749,7 +5854,7 @@ mod pointer_tests {
                 let before = window.find(("image-content", 0_usize)).bounds();
                 let viewport = window.find(("image-scroll", 0_usize)).bounds();
                 let pointer = point(viewport.left() + px(30.), before.center().y);
-                window.dispatch_event(gpui_kit::ScrollWheelEvent {
+                window.dispatch_event(gpui_kit::ScrollEvent {
                     position: pointer,
                     delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
                     modifiers: gpui_kit::Modifiers { control: true, ..Default::default() },
@@ -4795,6 +5900,111 @@ mod pointer_tests {
                     }
                     assert_eq!(results.read(cx).comparison_scroll.max_offset(), point(px(0.), px(0.)));
                 }
+                window.change_modifiers(Default::default(), cx);
+                window.scroll(("image-scroll", 1_usize), gpui_kit::ScrollDelta::Pixels(point(px(17.), px(23.))), cx);
+                window.render_frame(cx);
+                for index in 0..count {
+                    let content = window.find(("image-content", index)).bounds();
+                    let viewport = window.find(("image-scroll", index)).bounds();
+                    let placed = content.origin - viewport.origin;
+                    assert!((placed.x - px(17.)).abs() <= px(1.) && (placed.y - px(23.)).abs() <= px(1.), "{placed:?}");
+                }
+                assert_eq!(window.find("zoom-value").label(), Some("10.0%"));
+
+                // Off-center Ctrl+wheel horizontal padding must remain scrollable after a vertical pan.
+                results.update(cx, |panel, cx| {
+                    panel.preview_views[3] = PreviewView { mode: ZoomMode::Manual, zoom: 0.25, ..Default::default() };
+                    panel.comparison_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let quarter = window.find(("image-content", 0_usize)).bounds();
+                let anchor_pointer = point(quarter.left() + px(5.), quarter.center().y);
+                for _ in 0..7 {
+                    window.dispatch_event(gpui_kit::ScrollEvent {
+                        position: anchor_pointer,
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(40.))),
+                        modifiers: gpui_kit::Modifiers { control: true, ..Default::default() },
+                        ..Default::default()
+                    }.to_platform_input(), cx);
+                    window.render_frame(cx);
+                }
+                assert_eq!(window.find("zoom-value").label(), Some("100.0%"));
+                window.change_modifiers(Default::default(), cx);
+                window.scroll(("image-scroll", 0_usize), gpui_kit::ScrollDelta::Pixels(point(px(0.), px(25.))), cx);
+                window.render_frame(cx);
+                let max = results.read(cx).comparison_scroll.max_offset();
+                results.update(cx, |panel, cx| {
+                    panel.comparison_scroll.set_offset(point(-max.x, px(0.)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let content = window.find(("image-content", 0_usize)).bounds();
+                let viewport = window.find(("image-scroll", 0_usize)).bounds();
+                assert!(
+                    (content.right() - viewport.right()).abs() <= px(1.),
+                    "Right edge unreachable after vertical pan with Ctrl+wheel padding: content={content:?}, viewport={viewport:?}, max={max:?}"
+                );
+
+                // Same-frame Pinch -> Scroll from FitWidth into an underfilled scale must apply the pan delta.
+                window.click("fit-width", cx);
+                window.render_frame(cx);
+                let lane_center = window.find(("image-scroll", 0_usize)).bounds().center();
+                for (phase, delta) in [
+                    (gpui_kit::TouchPhase::Started, 0.),
+                    (gpui_kit::TouchPhase::Moved, -0.5),
+                    (gpui_kit::TouchPhase::Ended, 0.),
+                ] {
+                    window.dispatch_event(gpui_kit::PinchEvent {
+                        position: lane_center,
+                        delta,
+                        phase,
+                        modifiers: Default::default(),
+                    }.to_platform_input(), cx);
+                }
+                window.dispatch_event(gpui_kit::ScrollEvent {
+                    position: lane_center,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(24.), px(18.))),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }.to_platform_input(), cx);
+                window.render_frame(cx);
+                let batch_panned = window.find(("image-content", 0_usize)).bounds();
+                let batch_viewport = window.find(("image-scroll", 0_usize)).bounds();
+                let expected_left = batch_viewport.left() + (batch_viewport.size.width - batch_panned.size.width) * 0.5 + px(24.);
+                assert!(
+                    (batch_panned.left() - expected_left).abs() <= px(1.5),
+                    "Same-frame Pinch -> Scroll dropped underfilled pan: batch_panned={batch_panned:?}, expected_left={expected_left:?}"
+                );
+
+                // Off-center Ctrl+wheel overflow at an underfilled zoom must scroll smoothly on touchpad pan.
+                window.click("actual-size", cx);
+                window.render_frame(cx);
+                let near_right = point(batch_viewport.right() - px(12.), batch_viewport.top() + px(20.));
+                for _ in 0..7 {
+                    window.dispatch_event(gpui_kit::ScrollEvent {
+                        position: near_right,
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                        modifiers: gpui_kit::Modifiers { control: true, ..Default::default() },
+                        ..Default::default()
+                    }.to_platform_input(), cx);
+                    window.render_frame(cx);
+                }
+                assert_eq!(window.find("zoom-value").label(), Some("25.0%"));
+                window.change_modifiers(Default::default(), cx);
+                let before_pad_scroll = window.find(("image-content", 0_usize)).bounds();
+                window.dispatch_event(gpui_kit::ScrollEvent {
+                    position: near_right,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(-15.), px(0.))),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    ..Default::default()
+                }.to_platform_input(), cx);
+                window.render_frame(cx);
+                let after_pad_scroll = window.find(("image-content", 0_usize)).bounds();
+                assert!(
+                    (after_pad_scroll.left() - (before_pad_scroll.left() - px(15.))).abs() <= px(1.5),
+                    "Touchpad scroll teleported padded underfilled lane: before={before_pad_scroll:?}, after={after_pad_scroll:?}"
+                );
             }).unwrap();
             cx.run_until_parked();
         }
@@ -4963,6 +6173,72 @@ mod pointer_tests {
             .unwrap();
             cx.run_until_parked();
         }
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn crosshairs_ignore_substituted_diff_even_when_it_has_a_file_target(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext;
+        use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let run = directory
+            .path()
+            .join(".regressify/ui-test/bitmaps_test/run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        // The genuine Reference happens to contain the icon bytes; its own coordinates are valid.
+        std::fs::write(
+            run.join("reference.png"),
+            crate::test::capture::error_icon_png(),
+        )
+        .unwrap();
+        std::fs::write(
+            run.join("test.png"),
+            lodepng::encode32(&[210_u8, 40, 40, 255], 1, 1).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            run.join("test.png.error.json"),
+            r#"{"error":true,"message":"failed"}"#,
+        )
+        .unwrap();
+        std::fs::write(run.join("report.json"), serde_json::to_vec(&serde_json::json!({
+            "id": "ui-test", "tests": [{"status":"fail","pair":{"label":"Aliased Diff",
+                "reference":"../bitmaps_test/run-1/reference.png","test":"../bitmaps_test/run-1/test.png",
+                "diffImage":"../bitmaps_test/run-1/test.png"}}]
+        })).unwrap()).unwrap();
+        let (handle, view) = crate::desktop::ui::tests::editor(cx, directory.path());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.within("workbench-tabs").click(2_usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.try_find(("image-details", 2_usize)).is_some()
+        })
+        .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            let results = view.read(cx).results.clone();
+            let guides = results.read(cx).pointer_guides.clone();
+            assert_eq!(
+                results.read(cx).previews[2].result.as_ref().unwrap().path,
+                Some(run.join("test.png").canonicalize().unwrap())
+            );
+            for source in [0_usize, 1, 2] {
+                window.hover(("image-scroll", source), cx);
+                window.render_frame(cx);
+                for target in 0..3 {
+                    assert_eq!(
+                        guides.position(target, window.mouse_position()).is_some(),
+                        source == 0 && target == 0,
+                        "source={source}, target={target}"
+                    );
+                }
+            }
+        })
+        .unwrap();
     }
 
     #[cfg(feature = "gui-tests")]
@@ -5209,8 +6485,8 @@ mod pointer_tests {
                         .clone(),
                 );
                 let decoded = results.read(cx).preview_textures[1]
-                    .0
                     .borrow()
+                    .decoded
                     .as_ref()
                     .map(std::sync::Arc::downgrade)
                     .expect("Displayed image should be decoded");
@@ -5228,7 +6504,7 @@ mod pointer_tests {
                         .read(cx)
                         .preview_textures
                         .iter()
-                        .all(|texture| texture.0.borrow().is_none())
+                        .all(|texture| texture.borrow().decoded.is_none())
                 );
                 window.render_frame(cx);
                 decoded
@@ -5243,37 +6519,293 @@ mod pointer_tests {
 
     #[cfg(feature = "gui-tests")]
     #[gpui_kit::test]
-    fn released_results_evict_preview_assets(cx: &mut gpui_kit::TestAppContext) {
+    async fn magnified_previews_clamp_at_100x_retain_tiles_across_pan_and_evict_atlas_entries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         use gpui_kit::AppContext;
+        use gpui_kit::test::{TestAppContextExt, TestWindowExt};
         use std::sync::Arc;
+        use std::time::Duration;
 
         let directory = tempfile::tempdir().unwrap();
-        let (handle, _) = crate::desktop::ui::tests::editor(cx, directory.path());
+        let run = directory
+            .path()
+            .join(".regressify/ui-test/bitmaps_test/run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        // 1845x164 at 110% (scale 1.0) centers with a 2.5pxContain offset inside 2030x180 bounds,
+        // so scrolling the left edge across window x = 0 flips round(right) - round(left) without the fix.
+        lodepng::encode32_file(
+            run.join("capture.png"),
+            &[40_u8, 160, 200, 255].repeat(1845 * 164),
+            1845,
+            164,
+        )
+        .unwrap();
+        std::fs::write(
+            run.join("report.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "ui-test", "tests": [{"status": "pass", "pair": {
+                    "label": "Magnify fixture",
+                    "reference": "../bitmaps_test/run-1/capture.png",
+                    "test": "../bitmaps_test/run-1/capture.png"
+                }}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (handle, view) = crate::desktop::ui::tests::editor(cx, directory.path());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.within("workbench-tabs").click(2_usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.try_find(("image-details", 1_usize)).is_some()
+        })
+        .await;
+        let results = cx.update(|cx| view.read(cx).results.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.within("image-modes").click(1_usize, cx);
+            window.click("actual-size", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            window.render_frame(cx);
+            results.read(cx).preview_textures[1]
+                .borrow()
+                .decoded
+                .is_some()
+        })
+        .await;
+
+        cx.simulate_window_scale_factor_change(handle.into(), 1.0);
+        let released_tile = cx
+            .update_window(handle.into(), |_, window, cx| {
+                // Step to 110% (2030x180 bounds, 2025x180 contained image at +2.5px X offset).
+                window.click("zoom-in", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("110.0%"));
+
+                let content_left = window.find(("image-content", 1_usize)).bounds().left();
+                results.update(cx, |panel, cx| {
+                    panel.preview_scrolls[1].set_offset(point(-content_left - px(2.0), px(0.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let initial = results.read(cx).preview_textures[1]
+                    .borrow()
+                    .pixelated
+                    .tile((1, 0))
+                    .expect("Visible magnified tile should be cached");
+                assert!(window.has_image_atlas_entry(&initial));
+
+                // Panning the image origin across window x = 0 must keep cached tiles intact.
+                for step in [3.0_f32, 4.0] {
+                    results.update(cx, |panel, cx| {
+                        panel.preview_scrolls[1]
+                            .set_offset(point(-content_left - px(step), px(0.0)));
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    let after = results.read(cx).preview_textures[1]
+                        .borrow()
+                        .pixelated
+                        .tile((1, 0))
+                        .expect("Visible tile must remain cached while panning");
+                    assert!(
+                        Arc::ptr_eq(&initial, &after),
+                        "Panning across zero at step {step} unexpectedly invalidated cached tiles"
+                    );
+                    assert!(window.has_image_atlas_entry(&initial));
+                }
+
+                // Scrolling tile (1, 0) completely out of the viewport evicts its atlas entry.
+                results.update(cx, |panel, cx| {
+                    panel.preview_scrolls[1].set_offset(point(px(-600.0), px(0.0)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert!(
+                    results.read(cx).preview_textures[1]
+                        .borrow()
+                        .pixelated
+                        .tile((1, 0))
+                        .is_none()
+                );
+                assert!(!window.has_image_atlas_entry(&initial));
+                let visible = results.read(cx).preview_textures[1]
+                    .borrow()
+                    .pixelated
+                    .tile((3, 0))
+                    .expect("Scrolled-into-view tile should remain cached");
+                assert!(window.has_image_atlas_entry(&visible));
+
+                // Returning to 100% drops all magnified tiles from memory and the atlas.
+                results.update(cx, |panel, cx| {
+                    panel.preview_scrolls[1].set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                });
+                window.click("actual-size", cx);
+                window.render_frame(cx);
+                assert!(
+                    results.read(cx).preview_textures[1]
+                        .borrow()
+                        .pixelated
+                        .is_empty()
+                );
+                assert!(!window.has_image_atlas_entry(&visible));
+
+                // The old maximum is still a stop, not the end of the scale.
+                for _ in 0..16 {
+                    window.click("zoom-in", cx);
+                }
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("2500.0%"));
+                for label in [
+                    "3200.0%", "4000.0%", "5000.0%", "6400.0%", "8000.0%", "10000.0%",
+                ] {
+                    window.click("zoom-in", cx);
+                    window.render_frame(cx);
+                    assert_eq!(window.find("zoom-value").label(), Some(label));
+                }
+                assert_eq!(window.find("zoom-in").disabled(), Some(true));
+                window.click("zoom-in", cx);
+                results.update(cx, |panel, cx| panel.step_zoom(true, cx));
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("10000.0%"));
+
+                let extent = window.find(("image-content", 1_usize)).bounds().size;
+                assert_eq!(extent, size(px(184_500.), px(16_400.)));
+                results.update(cx, |panel, cx| {
+                    panel.preview_scrolls[1].set_offset(point(-extent.width, -extent.height));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                {
+                    let texture = results.read(cx).preview_textures[1].borrow();
+                    assert!(texture.pixelated.tile((0, 0)).is_none());
+                    // At 1× DPI the last source pixel lies in this 256px atlas tile.
+                    assert!(
+                        texture
+                            .pixelated
+                            .tile((184_499 / 256, 16_399 / 256))
+                            .is_some()
+                    );
+                }
+                results.update(cx, |panel, cx| {
+                    panel.preview_scrolls[1].set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                });
+                window.click("zoom-out", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("8000.0%"));
+                window.click("zoom-in", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("10000.0%"));
+                window.click("zoom-out", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("zoom-value").label(), Some("8000.0%"));
+
+                let tile = results.read(cx).preview_textures[1]
+                    .borrow()
+                    .pixelated
+                    .tile((0, 0))
+                    .expect("8000% tile should be cached");
+                assert!(window.has_image_atlas_entry(&tile));
+                let weak = Arc::downgrade(&tile);
+                results.update(cx, |panel, cx| panel.clear(window, cx));
+                assert!(
+                    results.read(cx).preview_textures[1]
+                        .borrow()
+                        .pixelated
+                        .is_empty()
+                );
+                assert!(!window.has_image_atlas_entry(&tile));
+                window.render_frame(cx);
+                weak
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            released_tile.upgrade().is_none(),
+            "Clearing previews must drop magnified tile frames"
+        );
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    fn released_results_evict_preview_assets(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{AppContext, IntoElement, ParentElement, Render, Styled};
+        use std::sync::Arc;
+
+        struct Host(Option<gpui_kit::Entity<super::ResultsPanel>>);
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                gpui_kit::div().size_full().children(self.0.clone())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let _ = crate::desktop::ui::tests::editor(cx, directory.path());
         let encoded = Arc::new(gpui_kit::Image::from_bytes(
             gpui_kit::ImageFormat::Png,
             lodepng::encode32(&[30_u8, 150, 180, 255], 1, 1).unwrap(),
         ));
-        let panel = cx
-            .update_window(handle.into(), |_, window, cx| {
-                let panel = cx.new(|cx| super::ResultsPanel::new(window, cx));
-                panel.update(cx, |panel, _| {
-                    panel.previews.push(super::Preview {
-                        label: "Current",
-                        result: Ok(super::LoadedImage {
-                            image: encoded.clone(),
-                            width: 1,
-                            height: 1,
-                            path: Some(directory.path().join("fixture.png")),
-                        }),
-                    })
+        let host = cx.add_window(|window, cx| {
+            let panel = cx.new(|cx| super::ResultsPanel::new(window, cx));
+            panel.update(cx, |panel, _| {
+                panel.image_mode = 0;
+                panel.preview_views[0].mode = super::ZoomMode::Manual;
+                panel.preview_views[0].zoom = 25.0;
+                panel.previews.push(super::Preview {
+                    label: "Reference",
+                    result: Ok(super::LoadedImage {
+                        image: encoded.clone(),
+                        width: 1,
+                        height: 1,
+                        path: Some(directory.path().join("fixture.png")),
+                        content: super::PreviewContent::Capture,
+                    }),
                 });
-                encoded.clone().get_render_image(window, cx);
-                assert!(encoded.is_asset_cached(cx));
-                panel
+            });
+            encoded.clone().get_render_image(window, cx);
+            assert!(encoded.is_asset_cached(cx));
+            Host(Some(panel))
+        });
+        cx.run_until_parked();
+        cx.update_window(host.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let tile = host
+            .update(cx, |root, window, cx| {
+                let panel = root.0.take().unwrap();
+                let tile = panel.read(cx).preview_textures[0]
+                    .borrow()
+                    .pixelated
+                    .tile((0, 0))
+                    .expect("Magnified tile should be populated before release");
+                assert!(window.has_image_atlas_entry(&tile));
+                drop(panel);
+                tile
             })
             .unwrap();
-        drop(panel);
         cx.run_until_parked();
+        // The atlas is keyed by image ID; dropping the CPU frame alone doesn't prove eviction.
+        cx.update_window(host.into(), |_, window, _| {
+            assert!(!window.has_image_atlas_entry(&tile));
+        })
+        .unwrap();
+        let released = Arc::downgrade(&tile);
+        drop(tile);
+        assert!(
+            released.upgrade().is_none(),
+            "Releasing Results must free magnified preview tiles"
+        );
         cx.update(|cx| {
             assert!(
                 !encoded.is_asset_cached(cx),

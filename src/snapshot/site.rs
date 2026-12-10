@@ -77,9 +77,9 @@ pub(super) struct Manifest {
     pub suites: Vec<SuiteSummary>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SuiteSummary {
+pub(crate) struct SuiteSummary {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -119,6 +119,8 @@ pub(super) struct Capture {
     pub test: Option<String>,
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_images: Option<PlaceholderImages>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alignment: Option<crate::compare::image_compare::DiffAlignment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_sizes: Option<ImageSizes>,
@@ -153,6 +155,13 @@ pub(super) struct ExecutionLog {
 pub(super) struct ImageSize {
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PlaceholderImages {
+    pub reference: bool,
+    pub test: bool,
+    pub diff: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -211,7 +220,7 @@ pub(super) struct Dimensions {
     pub height: i64,
 }
 
-pub(super) fn valid_segment(value: &str) -> bool {
+pub(crate) fn valid_segment(value: &str) -> bool {
     !value.is_empty()
         && value != "."
         && value != ".."
@@ -221,7 +230,7 @@ pub(super) fn valid_segment(value: &str) -> bool {
         && !crate::helpers::is_windows_reserved_path_component(value)
 }
 
-pub(super) fn valid_suite_id(value: &str) -> bool {
+pub(crate) fn valid_suite_id(value: &str) -> bool {
     valid_segment(value)
         && !value.starts_with('.')
         && !crate::test::is_reserved_suite_identifier(value)
@@ -244,6 +253,15 @@ pub(super) fn checked_file(
     relative: &Path,
     optional: bool,
 ) -> Result<Option<PathBuf>> {
+    // Publication needs the requested spelling for output case normalization.
+    Ok(checked_file_paths(root, relative, optional)?.map(|(requested, _)| requested))
+}
+
+pub(super) fn checked_file_paths(
+    root: &Path,
+    relative: &Path,
+    optional: bool,
+) -> Result<Option<(PathBuf, PathBuf)>> {
     normal_relative(relative)?;
     let mut path = root.to_path_buf();
     for part in relative.components() {
@@ -264,19 +282,15 @@ pub(super) fn checked_file(
             }
         }
     }
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve snapshot artifact '{}'", path.display()))?;
     ensure!(
-        path.is_file()
-            && path
-                .canonicalize()
-                .with_context(|| format!(
-                    "Failed to resolve snapshot artifact '{}'",
-                    path.display()
-                ))?
-                .starts_with(root),
+        path.is_file() && resolved.starts_with(root),
         "Snapshot artifact must be a regular file inside its output directory: {}",
         path.display()
     );
-    Ok(Some(path))
+    Ok(Some((path, resolved)))
 }
 
 pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -315,6 +329,158 @@ enum RollbackStep {
     },
 }
 
+// Compare spellings only after resolution has established the file's identity.
+// A DOS alternate name is not a case change. Keep ordinary Unicode case changes too.
+pub(super) fn differs_only_in_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (a.chars().count() == b.chars().count()
+            && a.chars().zip(b.chars()).all(|(a, b)| {
+                a == b
+                    || a.to_lowercase().eq(b.to_lowercase())
+                    || a.to_uppercase().eq(b.to_uppercase())
+            }))
+}
+
+fn check_output_spelling(path: &Path, resolved: &Path) -> Result<()> {
+    ensure!(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .zip(resolved.file_name().and_then(|n| n.to_str()))
+            .is_some_and(|(requested, actual)| differs_only_in_case(requested, actual)),
+        "Snapshot output '{}' is an alias of '{}'; refusing to replace it",
+        path.display(),
+        resolved.display()
+    );
+    Ok(())
+}
+
+fn existing_output_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    let Some((requested, resolved)) = checked_file_paths(root, relative, true)? else {
+        return Ok(None);
+    };
+    check_output_spelling(&requested, &resolved)?;
+    Ok(Some(requested))
+}
+
+/// NTFS can assign a long file a tilde alias that a sibling needs as its literal
+/// name. Materialize those literals first; this is ordering, not path validation.
+#[cfg(windows)]
+pub(super) fn prioritize_literal_short_names<T>(
+    siblings: &mut [T],
+    source_root: &Path,
+    path: impl Fn(&T) -> &Path,
+) -> Result<usize> {
+    let mut count = 0;
+    for index in 0..siblings.len() {
+        if is_literal_short_name(source_root, path(&siblings[index]))? {
+            siblings.swap(count, index);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn is_literal_short_name(source_root: &Path, source: &Path) -> Result<bool> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+    }
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid snapshot output filename")?;
+    if !name.contains('~') || name.encode_utf16().count() > 12 {
+        return Ok(false);
+    }
+    // A name that looks 8.3-compatible can itself generate another alias
+    // (e.g. an accented name). Query the actual input, not an ASCII/OEM heuristic.
+    let wide: Vec<_> = source_root
+        .join(source)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let error = || format!("Failed to resolve short spelling for snapshot file '{name}'");
+    // The input is terminated; the size probe includes space for the output terminator.
+    let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return Err(std::io::Error::last_os_error()).with_context(error);
+    }
+    let mut buffer = vec![0; size as usize];
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) };
+    if len == 0 {
+        return Err(std::io::Error::last_os_error()).with_context(error);
+    }
+    ensure!(
+        len < size,
+        "Short spelling changed while resolving snapshot file '{name}'"
+    );
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+    Ok(short
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| differs_only_in_case(n, name)))
+}
+
+/// Copy a literal short directory's subtree before a long sibling can acquire
+/// its name; apply the same rule at each deeper component, including the leaf.
+/// Equal priorities keep the caller's order. This does not authorize any writes.
+#[cfg(windows)]
+pub(crate) fn materialization_order<T>(
+    source_root: &Path,
+    entries: Vec<T>,
+    path: impl Fn(&T) -> &Path,
+) -> Result<Vec<T>> {
+    materialization_order_from(entries, path, |_| source_root)
+}
+
+#[cfg(windows)]
+pub(crate) fn materialization_order_from<'a, T>(
+    entries: Vec<T>,
+    path: impl Fn(&T) -> &Path,
+    source_root: impl Fn(&T) -> &'a Path,
+) -> Result<Vec<T>> {
+    let has_tilde = |p: &Path| p.as_os_str().as_encoded_bytes().contains(&b'~');
+    if !entries.iter().any(|entry| has_tilde(path(entry))) {
+        return Ok(entries);
+    }
+    let mut known = BTreeMap::<PathBuf, bool>::new();
+    let mut ranked = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let relative = path(&entry);
+        let mut priority = Vec::new();
+        if has_tilde(relative) {
+            normal_relative(relative)?;
+            let mut prefix = PathBuf::new();
+            for (depth, part) in relative.iter().enumerate() {
+                prefix.push(part);
+                if !has_tilde(Path::new(part)) {
+                    continue;
+                }
+                let root = source_root(&entry);
+                let key = root.join(&prefix);
+                let literal = match known.get(&key) {
+                    Some(&literal) => literal,
+                    None => {
+                        let literal = is_literal_short_name(root, &prefix)?;
+                        known.insert(key, literal);
+                        literal
+                    }
+                };
+                if literal {
+                    priority.resize(depth + 1, false);
+                    priority[depth] = true;
+                }
+            }
+        }
+        ranked.push((priority, entry));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(ranked.into_iter().map(|(_, entry)| entry).collect())
+}
+
 fn ensure_exact_case(path: &Path, rollback: Option<&mut Vec<RollbackStep>>) -> Result<()> {
     let Some(expected) = path.file_name() else {
         return Ok(());
@@ -323,8 +489,13 @@ fn ensure_exact_case(path: &Path, rollback: Option<&mut Vec<RollbackStep>>) -> R
         .canonicalize()
         .with_context(|| format!("Failed to resolve snapshot artifact '{}'", path.display()))?;
     if canonical.file_name() != Some(expected) {
+        check_output_spelling(path, &canonical)?;
         let parent = path.parent().context("Snapshot path has no parent")?;
-        let original_name = canonical.file_name().map(std::ffi::OsStr::to_os_string);
+        let original = parent.join(
+            canonical
+                .file_name()
+                .context("Snapshot path has no filename")?,
+        );
         let temporary = parent.join(format!(".case-{}", uuid::Uuid::new_v4()));
         fs::rename(path, &temporary).with_context(|| {
             format!(
@@ -333,8 +504,20 @@ fn ensure_exact_case(path: &Path, rollback: Option<&mut Vec<RollbackStep>>) -> R
             )
         })?;
         if let Err(error) = fs::rename(&temporary, path) {
-            if let Some(original_name) = &original_name {
-                let _ = fs::rename(&temporary, parent.join(original_name));
+            if let Some(rollback) = rollback {
+                rollback.push(RollbackStep::Case {
+                    current: temporary,
+                    original,
+                });
+            } else if let Err(restore) = fs::rename(&temporary, &original) {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to normalize '{}'; cannot restore '{}' from '{}': {restore}",
+                        path.display(),
+                        original.display(),
+                        temporary.display()
+                    )
+                });
             }
             return Err(error).with_context(|| {
                 format!(
@@ -343,10 +526,10 @@ fn ensure_exact_case(path: &Path, rollback: Option<&mut Vec<RollbackStep>>) -> R
                 )
             });
         }
-        if let (Some(rollback), Some(original_name)) = (rollback, original_name) {
+        if let Some(rollback) = rollback {
             rollback.push(RollbackStep::Case {
                 current: path.to_path_buf(),
-                original: parent.join(original_name),
+                original,
             });
         }
     }
@@ -436,7 +619,7 @@ fn output_file(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
     let relative = Path::new(relative);
     normal_relative(relative)?;
     ensure_output_parent(root, relative, None, None)?;
-    if let Some(existing) = checked_file(root, relative, true)?
+    if let Some(existing) = existing_output_file(root, relative)?
         && fs::read(&existing).with_context(|| {
             format!(
                 "Failed to read existing snapshot artifact '{}'",
@@ -458,11 +641,14 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
     let status_rel = Path::new(STATUS_PATH);
     let index_rel = Path::new("index.html");
     let gitignore_rel = Path::new(".gitignore");
-    let mut ordered: Vec<&Path> = dependencies
+    let ordered: Vec<&Path> = dependencies
         .iter()
         .map(PathBuf::as_path)
         .filter(|path| *path != manifest_rel && *path != status_rel && *path != index_rel)
         .collect();
+    #[cfg(windows)]
+    let ordered = materialization_order(staged_root, ordered, |p| p)?;
+    let mut ordered = ordered;
     for tail in [manifest_rel, status_rel] {
         if dependencies.iter().any(|path| path.as_path() == tail) {
             ordered.push(tail);
@@ -470,6 +656,27 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
     }
     ordered.push(gitignore_rel);
     ordered.push(index_rel);
+    publish_ordered_files(staged_root, root, ordered)
+}
+
+/// Publish an explicitly ordered list as one rollback group. The caller chooses the
+/// entry page last; recovery must not install a `.gitignore`.
+pub(crate) fn publish_ordered_files(
+    staged_root: &Path,
+    root: &Path,
+    ordered: Vec<&Path>,
+) -> Result<()> {
+    // Outside temporary staging: failed rollback must outlive both the snapshot generator
+    // and the deployment worker's managed staging cleanup.
+    let backup = tempfile::Builder::new()
+        .prefix(".snapshot-rollback-")
+        .tempdir_in(root)
+        .with_context(|| {
+            format!(
+                "Cannot create snapshot rollback directory in '{}'",
+                root.display()
+            )
+        })?;
     let total_files = ordered.len();
     snapshot_phase(&format!(
         "Publishing {total_files} snapshot {} to report output",
@@ -483,11 +690,12 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
     let result = (|| -> Result<()> {
         for (index, relative) in ordered.into_iter().enumerate() {
             normal_relative(relative)?;
-            let limit = if relative == gitignore_rel || relative == index_rel {
-                MAX_REPORT_BYTES
-            } else {
-                MAX_IMAGE_BYTES
-            };
+            let limit =
+                if relative == Path::new(".gitignore") || relative == Path::new("index.html") {
+                    MAX_REPORT_BYTES
+                } else {
+                    MAX_IMAGE_BYTES
+                };
             let bytes = read_bounded(&staged_root.join(relative), limit)?;
             ensure_output_parent(
                 root,
@@ -495,7 +703,7 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
                 Some(&mut applied),
                 Some(&mut verified_parents),
             )?;
-            let prior = if let Some(existing) = checked_file(root, relative, true)? {
+            let prior = if let Some(existing) = existing_output_file(root, relative)? {
                 let existing_bytes = fs::read(&existing).with_context(|| {
                     format!(
                         "Failed to read existing snapshot artifact '{}'",
@@ -516,7 +724,7 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
                     }
                     continue;
                 }
-                let backup = staged_root.join(format!(".prior-{backup_index}"));
+                let backup = backup.path().join(format!(".prior-{backup_index}"));
                 backup_index += 1;
                 fs::write(&backup, &existing_bytes).with_context(|| {
                     format!(
@@ -524,6 +732,9 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
                         existing.display()
                     )
                 })?;
+                // Record the old spelling before replacement can erase it. Rollback
+                // then restores the bytes first and the directory-entry name last.
+                ensure_exact_case(&existing, Some(&mut applied))?;
                 Some(backup)
             } else {
                 None
@@ -550,34 +761,70 @@ fn publish_staged_files(staged_root: &Path, root: &Path, dependencies: &[PathBuf
         }
         Ok(())
     })();
-    if result.is_err() {
-        for step in applied.into_iter().rev() {
-            match step {
-                RollbackStep::File { path, prior } => match prior {
-                    Some(backup) => {
-                        if let Ok(bytes) = fs::read(&backup) {
-                            let _ = write_file_atomically(&path, &bytes);
-                        }
-                    }
-                    None => {
-                        let _ = fs::remove_file(&path);
-                    }
-                },
-                RollbackStep::Directory { path } => {
-                    let _ = fs::remove_dir(&path);
-                }
-                RollbackStep::Case { current, original } => {
-                    if let Some(parent) = current.parent() {
-                        let temporary = parent.join(format!(".case-{}", uuid::Uuid::new_v4()));
-                        if fs::rename(&current, &temporary).is_ok() {
-                            let _ = fs::rename(&temporary, &original);
-                        }
-                    }
-                }
+    result.map_err(|error| rollback_publication(error, applied, backup))
+}
+
+fn rollback_publication(
+    error: anyhow::Error,
+    applied: Vec<RollbackStep>,
+    backup: tempfile::TempDir,
+) -> anyhow::Error {
+    let mut failures = Vec::new();
+    for step in applied.into_iter().rev() {
+        let result = match step {
+            RollbackStep::File {
+                path,
+                prior: Some(prior),
+            } => fs::read(&prior)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| write_file_atomically(&path, &bytes))
+                .with_context(|| {
+                    format!(
+                        "Cannot restore '{}' from '{}'",
+                        path.display(),
+                        prior.display()
+                    )
+                }),
+            RollbackStep::File { path, prior: None } => fs::remove_file(&path).with_context(|| {
+                format!("Cannot remove newly published file '{}'", path.display())
+            }),
+            RollbackStep::Directory { path } => fs::remove_dir(&path).with_context(|| {
+                format!("Cannot remove newly created directory '{}'", path.display())
+            }),
+            RollbackStep::Case { current, original } => {
+                let temporary = current.with_file_name(format!(".case-{}", uuid::Uuid::new_v4()));
+                fs::rename(&current, &temporary)
+                    .with_context(|| {
+                        format!(
+                            "Cannot move '{}' to '{}'",
+                            current.display(),
+                            temporary.display()
+                        )
+                    })
+                    .and_then(|()| {
+                        fs::rename(&temporary, &original).with_context(|| {
+                            format!(
+                                "Cannot restore '{}' from '{}'",
+                                original.display(),
+                                temporary.display()
+                            )
+                        })
+                    })
             }
+        };
+        if let Err(failure) = result {
+            failures.push(format!("{failure:#}"));
         }
     }
-    result
+    if failures.is_empty() {
+        error
+    } else {
+        error.context(format!(
+            "Rollback incomplete; backups retained at '{}': {}",
+            backup.keep().display(),
+            failures.join("; ")
+        ))
+    }
 }
 
 fn encoded_path(relative: &str) -> Result<String> {
@@ -760,6 +1007,43 @@ fn create_output_gitignore(
     }
 }
 
+/// The Regressify build that generated a snapshot; its frontend and report format.
+pub(crate) const GENERATOR: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("BINARY_GIT_HASH"),
+    ")"
+);
+
+/// Report title, heading, and subheading: explicit arguments, then workspace settings, then
+/// built-in defaults. Explicit empty strings are preserved.
+fn report_text(args: &SnapshotArgs, workspace: &WorkspaceConfig) -> [String; 3] {
+    [
+        (
+            &args.title,
+            &workspace.snapshot_title,
+            "Visual Tests Summary | Regressify",
+        ),
+        (
+            &args.heading,
+            &workspace.snapshot_heading,
+            "Visual Tests Summary",
+        ),
+        (
+            &args.subheading,
+            &workspace.snapshot_subheading,
+            "Snapshot regression test results",
+        ),
+    ]
+    .map(|(explicit, configured, default)| {
+        explicit
+            .as_deref()
+            .or(configured.as_deref())
+            .unwrap_or(default)
+            .to_owned()
+    })
+}
+
 pub(crate) fn generate_site(
     root: &Path,
     suites: &[String],
@@ -791,6 +1075,7 @@ pub(crate) fn generate_site(
     let mut summaries = Vec::new();
     let mut images = BTreeMap::new();
     let mut logs = super::logs::LogCache::new();
+    let preview_cache = super::preview_cache::PreviewCache::load(&root);
     if !suites.is_empty() {
         snapshot_phase(&format!(
             "Preparing report snapshot for {} {}",
@@ -798,15 +1083,38 @@ pub(crate) fn generate_site(
             if suites.len() == 1 { "suite" } else { "suites" }
         ));
     }
-    for (index, id) in suites.iter().enumerate() {
+    let suite_order = suites.iter();
+    #[cfg(windows)]
+    let suite_order = {
+        // A missing suite has no output subtree and no short spelling to query.
+        let mut present = Vec::new();
+        for id in suite_order {
+            ensure!(valid_suite_id(id), "Invalid snapshot suite ID");
+            if root
+                .join(id)
+                .try_exists()
+                .with_context(|| format!("Cannot inspect snapshot suite '{id}'"))?
+            {
+                present.push(id);
+            }
+        }
+        materialization_order(&root, present, |id| Path::new(id))?.into_iter()
+    };
+    for (index, id) in suite_order.enumerate() {
         snapshot_phase(&format!(
             "Loading snapshot suite {}/{}: {id}",
             index + 1,
             suites.len()
         ));
-        if let Some(report) =
-            super::capture_report::load_suite(&root, &staged_root, id, &mut images, &mut logs)
-                .with_context(|| format!("Failed to process snapshot suite '{id}'"))?
+        if let Some(report) = super::capture_report::load_suite(
+            &root,
+            &staged_root,
+            id,
+            &mut images,
+            &mut logs,
+            &preview_cache,
+        )
+        .with_context(|| format!("Failed to process snapshot suite '{id}'"))?
         {
             let passed = report
                 .tests
@@ -833,36 +1141,14 @@ pub(crate) fn generate_site(
         }
     }
     summaries.sort_by(|first, second| first.id.cmp(&second.id));
+    let [title, heading, subheading] = report_text(args, workspace);
     let manifest = Manifest {
         version: 2,
-        title: args
-            .title
-            .as_deref()
-            .or(workspace.snapshot_title.as_deref())
-            .unwrap_or("Visual Tests Summary | Regressify")
-            .into(),
-        heading: args
-            .heading
-            .as_deref()
-            .or(workspace.snapshot_heading.as_deref())
-            .unwrap_or("Visual Tests Summary")
-            .into(),
-        subheading: args
-            .subheading
-            .as_deref()
-            .or(workspace.snapshot_subheading.as_deref())
-            .unwrap_or("Snapshot regression test results")
-            .into(),
+        title,
+        heading,
+        subheading,
         generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        regressify_version: Some(
-            concat!(
-                env!("CARGO_PKG_VERSION"),
-                " (",
-                env!("BINARY_GIT_HASH"),
-                ")"
-            )
-            .into(),
-        ),
+        regressify_version: Some(GENERATOR.into()),
         suites: summaries,
     };
     for (name, bytes) in FRONTEND_FILES {
@@ -896,6 +1182,15 @@ pub(crate) fn generate_site(
     publish_staged_files(&staged_root, &root, &dependencies)?;
     prune_generated_files(&root, &dependencies)?;
     artifact_paths(&root, &selected)?;
+    // Saved only after publication so the index never describes files that were not written.
+    // A failed save loses reuse for the next generation, not this valid snapshot.
+    let mut entries = preview_cache.others(&root, &selected);
+    entries.extend(super::capture_report::preview_cache_entries(&images));
+    if let Err(error) = super::preview_cache::PreviewCache::save(&root, entries) {
+        super::preview_cache::warn(&format!(
+            "Warning: Snapshot previews will be regenerated next time: {error:#}"
+        ));
+    }
     for suite in &manifest.suites {
         remove_legacy(&root, &format!("{}/html_report/index.html", suite.id))?;
         for name in [
@@ -1074,7 +1369,7 @@ fn prune_generated_files(root: &Path, active: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn versioned_path(path: &str, kind: &str) -> Result<PathBuf> {
+pub(crate) fn versioned_path(path: &str, kind: &str) -> Result<PathBuf> {
     let extension = if kind == "data" { ".json" } else { ".png" };
     let (relative, version) = path
         .split_once("?v=")
@@ -1163,15 +1458,61 @@ fn read_manifest(root: &Path) -> Result<(String, Manifest)> {
 /// Inventory only the active manifest, never stale assets, captures, or workspace state.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<PathBuf>> {
+    let inventory = artifact_inventory(output, selected, &[])?;
+    let mut paths = inventory.shared;
+    for files in inventory.suites.into_values() {
+        paths.extend(files);
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Verified files of a snapshot site, split into site-wide files and each suite's own files.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct SiteInventory {
+    /// Entry page, manifest, status summary, and bundled frontend and hosting files.
+    pub shared: BTreeSet<PathBuf>,
+    /// Each present suite's JSON, images, and log chunks. Log chunks are keyed by operation, so
+    /// two suites can list the same chunk.
+    pub suites: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// Capture run of each present suite.
+    pub runs: BTreeMap<String, String>,
+}
+
+/// Verifies a snapshot site whose manifest lists exactly the `present` and `absent` suites.
+///
+/// Present suites are fully verified: every suite JSON, image, and log chunk must exist and
+/// match its cache version. Absent suites are only checked at the summary level, because a
+/// site that keeps them already serves their files; a merged staging site can therefore be
+/// verified without them.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn artifact_inventory(
+    output: &Path,
+    present: &[String],
+    absent: &[String],
+) -> Result<SiteInventory> {
+    artifact_inventory_with_suite_root(output, output, present, absent)
+}
+
+/// Verify the candidate index, status and shared files in `output` against the actual
+/// suite JSON, images and logs under `suite_output` before installing that index there.
+pub(crate) fn artifact_inventory_with_suite_root(
+    output: &Path,
+    suite_output: &Path,
+    present: &[String],
+    absent: &[String],
+) -> Result<SiteInventory> {
     let root = output.canonicalize()?;
+    let suite_root = suite_output.canonicalize()?;
     let (manifest_path, manifest) = read_manifest(&root)?;
     let mut expected = BTreeSet::new();
-    for id in selected {
+    for id in present.iter().chain(absent) {
         ensure!(
             valid_suite_id(id) && expected.insert(id.as_str()),
             "Invalid or duplicate snapshot suite selection"
         );
     }
+    let absent = absent.iter().map(String::as_str).collect::<BTreeSet<_>>();
     ensure!(
         manifest.suites.len() == expected.len()
             && manifest
@@ -1181,25 +1522,30 @@ pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<P
         "Regenerate the snapshot for the selected suites before deploying"
     );
     let mut seen = BTreeSet::new();
-    let mut paths = BTreeSet::from([
-        PathBuf::from("index.html"),
-        versioned_path(&manifest_path, "data")?,
-    ]);
+    let mut inventory = SiteInventory {
+        shared: BTreeSet::from([
+            PathBuf::from("index.html"),
+            versioned_path(&manifest_path, "data")?,
+        ]),
+        ..SiteInventory::default()
+    };
     if let Some(path) = checked_file(&root, Path::new(STATUS_PATH), true)? {
         let status: SiteStatus = serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)?;
         ensure!(
             status == SiteStatus::from_manifest(&manifest)?,
             "Snapshot status does not match the published report; regenerate the snapshot"
         );
-        paths.insert(PathBuf::from(STATUS_PATH));
+        inventory.shared.insert(PathBuf::from(STATUS_PATH));
     }
     let mut image_versions = BTreeMap::<PathBuf, String>::new();
     let mut validated_logs = BTreeSet::new();
+    // Each versioned file is read once, even when several suites list it.
+    let mut verified = BTreeSet::new();
     for (name, _) in FRONTEND_FILES {
         if *name != "gitignore" {
             let relative = PathBuf::from(name);
             checked_file(&root, &relative, false)?;
-            paths.insert(relative);
+            inventory.shared.insert(relative);
         }
     }
     for summary in manifest.suites {
@@ -1215,8 +1561,11 @@ pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<P
             report_path == Path::new(&format!("_snapshot/data/suites/{}.json", summary.id)),
             "Snapshot suite report path does not match its summary"
         );
+        if absent.contains(summary.id.as_str()) {
+            continue;
+        }
         let report: SuiteReport =
-            serde_json::from_slice(&read_versioned(&root, &summary.report, "data")?)?;
+            serde_json::from_slice(&read_versioned(&suite_root, &summary.report, "data")?)?;
         let passed = report
             .tests
             .iter()
@@ -1235,7 +1584,11 @@ pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<P
                 && errors == summary.errors,
             "Snapshot suite data does not match its summary"
         );
-        paths.insert(report_path);
+        inventory
+            .runs
+            .insert(summary.id.clone(), report.run_id.clone());
+        let files = inventory.suites.entry(summary.id.clone()).or_default();
+        files.insert(report_path);
         let mut captures = BTreeSet::new();
         for capture in report.tests {
             ensure!(
@@ -1253,8 +1606,9 @@ pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<P
                         "Conflicting cache versions for a snapshot image"
                     );
                 }
-                if paths.insert(relative) {
-                    read_versioned(&root, image, "images")?;
+                files.insert(relative.clone());
+                if verified.insert(relative) {
+                    read_versioned(&suite_root, image, "images")?;
                 }
             }
             if let Some(logs) = &capture.logs {
@@ -1303,17 +1657,255 @@ pub(crate) fn artifact_paths(output: &Path, selected: &[String]) -> Result<Vec<P
                             {
                                 ensure!(previous == *chunk, "Conflicting snapshot log versions");
                             }
-                            let bytes = read_versioned(&root, chunk, "data")?;
+                            let bytes = read_versioned(&suite_root, chunk, "data")?;
                             super::logs::validate_chunk(&bytes, log, &mut records)?;
-                            paths.insert(relative);
+                            verified.insert(relative.clone());
+                            files.insert(relative);
                         }
                         ensure!(records == log.records, "Snapshot log record count mismatch");
+                    } else {
+                        // Verified for another capture or suite already; still list the chunks
+                        // so that every suite's file set is complete.
+                        for chunk in &log.chunks {
+                            files.insert(versioned_path(chunk, "data")?);
+                        }
                     }
                 }
             }
         }
     }
-    Ok(paths.into_iter().collect())
+    Ok(inventory)
+}
+
+/// Suite summaries of a generated snapshot, for merging into a site that keeps other suites.
+#[cfg(feature = "desktop")]
+pub(crate) fn suite_summaries(output: &Path) -> Result<Vec<SuiteSummary>> {
+    Ok(read_manifest(&output.canonicalize()?)?.1.suites)
+}
+
+/// Publishes the entry page, manifest, and status summary of a merged site into `destination`.
+///
+/// Report text and generator come from the snapshot generated in `generated`. `kept` summaries
+/// describe suites the site already serves and are copied verbatim, including their versioned
+/// report URLs, so that their published files stay valid.
+#[cfg(feature = "desktop")]
+pub(crate) fn publish_merged_index(
+    destination: &Path,
+    generated: &Path,
+    kept: Vec<SuiteSummary>,
+) -> Result<()> {
+    let (_, mut manifest) = read_manifest(&generated.canonicalize()?)?;
+    let mut ids = manifest
+        .suites
+        .iter()
+        .map(|suite| suite.id.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for summary in &kept {
+        ensure!(
+            valid_suite_id(&summary.id)
+                && ids.insert(summary.id.to_ascii_lowercase())
+                && summary.passed.checked_add(summary.failed) == Some(summary.total)
+                && summary.errors <= summary.failed
+                && versioned_path(&summary.report, "data")?
+                    == Path::new(&format!("_snapshot/data/suites/{}.json", summary.id)),
+            "Invalid or duplicate kept suite summary"
+        );
+    }
+    manifest.suites.extend(kept);
+    manifest
+        .suites
+        .sort_by(|first, second| first.id.cmp(&second.id));
+    publish_index(&destination.canonicalize()?, &manifest)
+}
+
+/// Content identity of a snapshot site for `selected` that `artifact_paths` already verified.
+///
+/// Verification proves every suite JSON matches the `?v=` version the manifest records, and
+/// every image and log chunk matches the version its suite JSON records. The manifest, with
+/// `generatedAt` cleared, therefore pins all versioned content without hashing it again. Only
+/// unversioned files are read: the entry page (minus the manifest URL, whose version covers
+/// the timestamp), the status summary (minus its timestamp), and the bundled frontend and
+/// hosting files. Two verified snapshots share a fingerprint exactly when publishing either
+/// would serve the same reports.
+#[cfg(feature = "desktop")]
+pub(crate) fn site_fingerprint(verified: &Path, selected: &[String]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let root = verified.canonicalize()?;
+    let (manifest_url, mut manifest) = read_manifest(&root)?;
+    let mut expected = selected.iter().collect::<Vec<_>>();
+    expected.sort();
+    ensure!(
+        manifest
+            .suites
+            .iter()
+            .map(|suite| &suite.id)
+            .eq(expected.iter().copied()),
+        "Regenerate the snapshot for the selected suites before deploying"
+    );
+    manifest.generated_at.clear();
+    let read = |relative: &str| -> Result<Vec<u8>> {
+        let source = checked_file(&root, Path::new(relative), false)?
+            .with_context(|| format!("Snapshot artifact missing: {relative}"))?;
+        read_bounded(&source, MAX_REPORT_BYTES)
+    };
+    let mut hasher = Sha256::new();
+    let mut add = |name: &str, bytes: &[u8]| {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(Sha256::digest(bytes));
+    };
+    add("regressify-site-fingerprint-v2", &[]);
+    add(
+        "_snapshot/data/manifest.json",
+        &serde_json::to_vec(&manifest)?,
+    );
+    add(
+        "index.html",
+        String::from_utf8(read("index.html")?)
+            .context("Snapshot entry page is not UTF-8")?
+            .replace(&manifest_url, "")
+            .as_bytes(),
+    );
+    if checked_file(&root, Path::new(STATUS_PATH), true)?.is_some() {
+        let mut status: SiteStatus = serde_json::from_slice(&read(STATUS_PATH)?)?;
+        status.generated_at.clear();
+        add(STATUS_PATH, &serde_json::to_vec(&status)?);
+    }
+    for (name, _) in FRONTEND_FILES {
+        if *name != "gitignore" {
+            add(name, &read(name)?);
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Identity of everything a snapshot of `suites` is generated from, computed from file
+/// metadata without reading or generating report content.
+///
+/// It covers the generator build, the resolved report text, the sorted suite selection, and
+/// the relative path, size, and modification time of every file under each selected suite's
+/// output directory. Runs, approvals, metadata edits, and retention cleanup all write files
+/// there, so any of them changes the identity. Lock files, which are touched by every read, and
+/// dot-prefixed temporary directories and `.tmp` files of in-progress writers are excluded.
+/// Capture logs are read from `_diagnostics` journals that are final once their run completes,
+/// so they are not tracked. Equal identities mean the same snapshot, so the caller may reuse
+/// what that snapshot produced; any doubt only costs a full generation.
+#[cfg(feature = "desktop")]
+pub(crate) fn input_fingerprint(
+    output: &Path,
+    suites: &[String],
+    args: &SnapshotArgs,
+    workspace: &WorkspaceConfig,
+) -> Result<String> {
+    let root = output.canonicalize()?;
+    let mut suites = suites.iter().collect::<Vec<_>>();
+    suites.sort();
+    let mut hasher = InputHasher::new(b"regressify-snapshot-inputs-v1");
+    for text in report_text(args, workspace) {
+        hasher.add(text.as_bytes());
+    }
+    for suite in suites {
+        add_suite_inputs(&root, suite, &mut hasher)?;
+    }
+    Ok(hasher.finish())
+}
+
+/// Identity of what one suite's snapshot pages are generated from: the generator build and
+/// the suite's output files, as in `input_fingerprint`. Report text is left out because it
+/// only shapes site-wide files, so the desktop app can compare a suite with what a target
+/// received without knowing the deployment's report text.
+#[cfg(feature = "desktop")]
+pub(crate) fn suite_input_fingerprint(output: &Path, suite: &str) -> Result<String> {
+    let root = output.canonicalize()?;
+    let mut hasher = InputHasher::new(b"regressify-suite-inputs-v1");
+    add_suite_inputs(&root, suite, &mut hasher)?;
+    Ok(hasher.finish())
+}
+
+/// Length-prefixed SHA-256 of input fingerprint parts, starting with the fingerprint kind,
+/// the generator build, and the preview format, which every input fingerprint covers.
+#[cfg(feature = "desktop")]
+struct InputHasher(sha2::Sha256);
+
+#[cfg(feature = "desktop")]
+impl InputHasher {
+    fn new(kind: &[u8]) -> Self {
+        let mut hasher = Self(sha2::Digest::new());
+        hasher.add(kind);
+        hasher.add(GENERATOR.as_bytes());
+        hasher.add(super::preview_cache::FORMAT.to_string().as_bytes());
+        hasher
+    }
+
+    fn add(&mut self, part: &[u8]) {
+        use sha2::Digest;
+        self.0.update((part.len() as u64).to_le_bytes());
+        self.0.update(part);
+    }
+
+    fn finish(self) -> String {
+        use sha2::Digest;
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+/// Feeds the suite ID and the path, size, and modification time of each of its output files.
+#[cfg(feature = "desktop")]
+fn add_suite_inputs(root: &Path, suite: &str, hasher: &mut InputHasher) -> Result<()> {
+    ensure!(valid_suite_id(suite), "Invalid snapshot suite ID");
+    hasher.add(suite.as_bytes());
+    let directory = root.join(suite);
+    ensure!(
+        fs::symlink_metadata(&directory)
+            .with_context(|| format!("Snapshot suite output is unavailable: {suite}"))?
+            .is_dir(),
+        "Snapshot suite output must be a directory: {suite}"
+    );
+    let entries = walkdir::WalkDir::new(&directory)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.depth() > 0 && entry.file_type().is_dir() && name.starts_with('.'))
+        });
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "Failed to list snapshot suite files in '{}'",
+                directory.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_dir() || name.ends_with(".lock") || name.ends_with(".tmp") {
+            continue;
+        }
+        let metadata = entry.metadata().with_context(|| {
+            format!(
+                "Failed to inspect snapshot input '{}'",
+                entry.path().display()
+            )
+        })?;
+        // Without a modification time an edit could go unnoticed, so refuse instead.
+        let modified = metadata
+            .modified()
+            .context("Snapshot input has no modification time")?
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("Snapshot input modification time predates 1970")?
+            .as_nanos();
+        let relative = entry
+            .path()
+            .strip_prefix(&directory)?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        hasher.add(relative.as_bytes());
+        hasher.add(&[u8::from(entry.file_type().is_symlink())]);
+        hasher.add(&metadata.len().to_le_bytes());
+        hasher.add(&modified.to_le_bytes());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
@@ -1444,8 +2036,13 @@ pub(crate) enum ImageRole {
     Protected,
 }
 
+/// Roles of the images of every suite in `output`'s manifest except `kept` ones, which an
+/// incremental deployment keeps on the site without local files.
 #[cfg(feature = "desktop")]
-pub(crate) fn image_roles(output: &Path) -> Result<Option<BTreeMap<PathBuf, ImageRole>>> {
+pub(crate) fn image_roles(
+    output: &Path,
+    kept: &BTreeSet<String>,
+) -> Result<Option<BTreeMap<PathBuf, ImageRole>>> {
     let root = output.canonicalize()?;
     let source = checked_file(&root, Path::new("index.html"), false)?
         .context("Snapshot entry page missing")?;
@@ -1456,16 +2053,23 @@ pub(crate) fn image_roles(output: &Path) -> Result<Option<BTreeMap<PathBuf, Imag
     let (_, manifest) = parse_manifest(&root, &html)?;
     let mut roles = BTreeMap::<PathBuf, ImageRole>::new();
     for summary in manifest.suites {
+        if kept.contains(&summary.id) {
+            continue;
+        }
         let report: SuiteReport =
             serde_json::from_slice(&read_versioned(&root, &summary.report, "data")?)?;
         for capture in report.tests {
-            for (image, diff) in [
-                (&capture.reference, false),
-                (&capture.test, false),
+            let artwork = capture.placeholder_images.as_ref();
+            for (image, protected) in [
+                (
+                    &capture.reference,
+                    artwork.is_some_and(|flags| flags.reference),
+                ),
+                (&capture.test, artwork.is_some_and(|flags| flags.test)),
                 (&capture.diff, true),
             ] {
                 if let Some(image) = image {
-                    let role = if diff || capture.error.is_some() {
+                    let role = if protected || capture.error.is_some() {
                         ImageRole::Protected
                     } else if capture.status == "pass" {
                         ImageRole::Passed
@@ -1487,12 +2091,16 @@ pub(crate) fn image_roles(output: &Path) -> Result<Option<BTreeMap<PathBuf, Imag
 }
 
 /// Deployment compression changes bytes, so refresh every affected URL's cache version.
+/// `kept` suites, served by the site without local files, keep their summaries verbatim.
 #[cfg(feature = "desktop")]
-pub(crate) fn refresh_site_versions(output: &Path) -> Result<()> {
+pub(crate) fn refresh_site_versions(output: &Path, kept: &BTreeSet<String>) -> Result<()> {
     let root = output.canonicalize()?;
     let (_, mut manifest) = read_manifest(&root)?;
     let mut replacements = BTreeMap::<PathBuf, String>::new();
     for summary in &mut manifest.suites {
+        if kept.contains(&summary.id) {
+            continue;
+        }
         let mut report: SuiteReport =
             serde_json::from_slice(&read_versioned(&root, &summary.report, "data")?)?;
         for capture in &mut report.tests {
@@ -1529,6 +2137,7 @@ pub(crate) fn refresh_site_versions(output: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
     #[test]
     fn manifest_round_trips_optional_execution_log_fields() {
         use crate::diagnostics::journal::ArchiveState;
@@ -1814,6 +2423,27 @@ mod tests {
             "*"
         );
         assert_eq!(config["routes"][0]["headers"]["Cache-Control"], "no-cache");
+        // Deployments read the site state back before every update, so it is never cached.
+        let state_headers = headers
+            .split("/_snapshot/deployment.json")
+            .nth(1)
+            .unwrap()
+            .trim_start();
+        assert!(
+            state_headers
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.trim() == "Cache-Control: no-cache")
+        );
+        assert_eq!(
+            azure_cache_control(&config, "/_snapshot/deployment.json"),
+            Some("no-cache")
+        );
+        assert!(
+            config["routes"].as_array().unwrap().iter().any(|route| {
+                route["route"] == "/suites/*" && route["rewrite"] == "/index.html"
+            })
+        );
         assert!(
             fs::read_to_string(temp.path().join("_redirects"))
                 .unwrap()
@@ -1831,6 +2461,170 @@ mod tests {
                 "Missing {required} in generated .gitignore"
             );
         }
+    }
+
+    /// Values of `name` that Netlify and Cloudflare send for `path`. Both hosts merge every
+    /// `_headers` rule matching the requested path, also for `/suites/*` 200 rewrites, and
+    /// join repeated names instead of letting a narrower rule win.
+    fn edge_headers(rules: &str, path: &str, name: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        let mut matched = false;
+        for line in rules.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with(char::is_whitespace) {
+                // Placeholders and repeated splats differ between the hosts; one splat, which
+                // Cloudflare matches greedily across segments, behaves the same on both.
+                assert!(
+                    trimmed.starts_with('/')
+                        && !trimmed.contains(':')
+                        && trimmed.matches('*').count() <= 1,
+                    "Unsupported _headers pattern {trimmed}"
+                );
+                matched = match trimmed.split_once('*') {
+                    Some((prefix, suffix)) => {
+                        path.len() >= prefix.len() + suffix.len()
+                            && path.starts_with(prefix)
+                            && path.ends_with(suffix)
+                    }
+                    None => trimmed == path,
+                };
+            } else if matched {
+                let (header, value) = trimmed.split_once(':').unwrap();
+                if header.eq_ignore_ascii_case(name) {
+                    values.push(value.trim().to_owned());
+                }
+            }
+        }
+        values
+    }
+
+    /// Cache-Control of the first Azure route matching `path`, the only route Azure applies.
+    /// An exact `.../index.html` route also matches its folder, so `/index.html` matches `/`.
+    fn azure_cache_control<'a>(config: &'a serde_json::Value, path: &str) -> Option<&'a str> {
+        config["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| {
+                let pattern = route["route"].as_str().unwrap();
+                match pattern.strip_suffix("/*") {
+                    Some(directory) => path.starts_with(&format!("{directory}/")),
+                    None => {
+                        pattern == path
+                            || pattern.strip_suffix("index.html").is_some_and(|folder| {
+                                path == folder || Some(path) == folder.strip_suffix('/')
+                            })
+                    }
+                }
+            })
+            .and_then(|route| route["headers"]["Cache-Control"].as_str())
+    }
+
+    #[test]
+    fn host_cache_policies_follow_published_directories_not_route_extensions() {
+        let temp = tempfile::tempdir().unwrap();
+        generate_site(temp.path(), &[], &args(), &WorkspaceConfig::default()).unwrap();
+        let headers = fs::read_to_string(temp.path().join("_headers")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("staticwebapp.config.json")).unwrap(),
+        )
+        .unwrap();
+        for route in config["routes"].as_array().unwrap() {
+            let pattern = route["route"].as_str().unwrap();
+            // Azure also accepts extension filters such as `/*.{png,json}`, but those match
+            // report routes too; policies must name exact files or whole directories.
+            assert!(
+                !pattern.trim_end_matches("/*").contains(['*', '{']),
+                "Azure routes must be exact files or directory prefixes: {pattern}"
+            );
+        }
+        let immutable = |policy: &str| policy.split(',').any(|value| value.trim() == "immutable");
+        // The /suites/* rewrite serves the entry HTML for report routes. Capture routes end with
+        // the image filename and suite IDs may contain dots, so extensions say nothing here.
+        for route in [
+            "/",
+            "/index.html",
+            "/suites/shop",
+            "/suites/home.png",
+            "/suites/api.json",
+            "/suites/app.js",
+            "/suites/theme.css",
+            "/suites/shop/images/home.png",
+            "/suites/a.b/images/professionals_desktop__FINAL.png",
+        ] {
+            assert_eq!(
+                edge_headers(&headers, route, "Cache-Control"),
+                ["no-cache"],
+                "{route}"
+            );
+            let content_types = edge_headers(&headers, route, "Content-Type");
+            assert!(
+                content_types
+                    .iter()
+                    .all(|value| value.starts_with("text/html")),
+                "{route}: {content_types:?}"
+            );
+            // Azure applies the first route matching the requested path even to fallback
+            // responses; report routes matching no route would get its 30-second default.
+            assert_eq!(
+                azure_cache_control(&config, route),
+                Some("no-cache"),
+                "{route}"
+            );
+        }
+        let mut published = artifact_paths(temp.path(), &[])
+            .unwrap()
+            .into_iter()
+            .map(|path| format!("/{}", path.to_string_lossy().replace('\\', "/")))
+            .collect::<BTreeSet<_>>();
+        // Files an empty report cannot contain, in their writers' layouts.
+        published.extend(
+            [
+                "/_snapshot/deployment.json",
+                "/_snapshot/data/suites/a.b.json",
+                "/_snapshot/data/logs/operation/chunk-000000.json",
+                "/_snapshot/images/a.b/test/home.png",
+                "/_snapshot/images/a.b/diff/home.png",
+                "/_snapshot/images/a.b/test-preview/home.png",
+                "/_snapshot/images/a.b/reference-error-icon-thumbnail/home.png",
+            ]
+            .map(String::from),
+        );
+        for path in &published {
+            let edge = edge_headers(&headers, path, "Cache-Control");
+            let azure = azure_cache_control(&config, path);
+            match path.as_str() {
+                "/_headers" | "/_redirects" | "/staticwebapp.config.json" => continue,
+                "/index.html" | "/_snapshot/status.json" | "/_snapshot/deployment.json" => {
+                    assert_eq!(edge, ["no-cache"], "{path}");
+                    assert_eq!(azure, Some("no-cache"), "{path}");
+                }
+                _ => {
+                    // Every other published file is requested with a content version (?v=).
+                    assert!(
+                        [
+                            "/_snapshot/assets/",
+                            "/_snapshot/data/",
+                            "/_snapshot/images/"
+                        ]
+                        .iter()
+                        .any(|directory| path.starts_with(directory)),
+                        "Unclassified published path {path}"
+                    );
+                    assert!(edge.len() == 1 && immutable(&edge[0]), "{path}: {edge:?}");
+                    assert!(azure.is_some_and(immutable), "{path}: {azure:?}");
+                }
+            }
+            assert!(
+                edge_headers(&headers, path, "Content-Type").len() <= 1,
+                "{path}"
+            );
+        }
+        assert!(published.contains("/_snapshot/status.json"));
+        assert!(published.contains("/_snapshot/assets/app.js"));
     }
 
     #[test]
@@ -2058,6 +2852,88 @@ mod tests {
         );
         assert!(!message.contains("private blocking contents"), "{message}");
         assert_eq!(fs::read(&root)?, b"private blocking contents");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_rollback_restores_exact_filename_and_bytes() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("published");
+        let stage = temp.path().join("staged");
+        let relative = Path::new("images/ALPHA.png");
+        fs::create_dir_all(root.join("images"))?;
+        fs::create_dir_all(stage.join("images"))?;
+        let root = root.canonicalize()?;
+        fs::write(root.join("images/Alpha.png"), b"original pixels")?;
+        fs::write(root.join("index.html"), b"old index")?;
+        fs::write(stage.join("index.html"), b"new index")?;
+        fs::write(stage.join(".gitignore"), b"rules")?;
+        for pixels in [b"original pixels".as_slice(), b"changed pixels"] {
+            fs::write(stage.join(relative), pixels)?;
+            // Fail *after* the image is replaced, regardless of dependency ordering.
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(root.join("index.html"))?;
+            let error = publish_staged_files(&stage, &root, &[relative.to_owned()]).unwrap_err();
+            drop(locked);
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(32)
+            );
+            let entries = fs::read_dir(root.join("images"))?
+                .map(|e| Ok(e?.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(entries, [std::ffi::OsStr::new("Alpha.png")]);
+            assert_eq!(fs::read(root.join("images/Alpha.png"))?, b"original pixels");
+            assert_eq!(fs::read(root.join("index.html"))?, b"old index");
+            assert!(!root.join(".gitignore").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_reports_restore_failure_and_keeps_original_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let backup = tempfile::tempdir_in(temp.path())?;
+        let prior = backup.path().join(".prior-0");
+        fs::write(&prior, b"old manifest")?;
+        let manifest = temp.path().join("manifest.json");
+        fs::create_dir(&manifest)?; // The OS cannot replace this destination with a file.
+        let created = temp.path().join("new-asset");
+        fs::write(&created, b"new")?;
+        let steps = vec![
+            RollbackStep::File {
+                path: created.clone(),
+                prior: None,
+            },
+            RollbackStep::File {
+                path: manifest.clone(),
+                prior: Some(prior.clone()),
+            },
+        ];
+        let error = rollback_publication(
+            anyhow::anyhow!("Cannot publish the entry page"),
+            steps,
+            backup,
+        );
+        let msg = format!("{error:#}");
+        assert!(
+            msg.contains("Cannot publish the entry page")
+                && msg.contains(&manifest.display().to_string())
+                && msg.contains(&prior.display().to_string()),
+            "{msg}"
+        );
+        assert_eq!(fs::read(prior)?, b"old manifest");
+        assert!(
+            !created.exists(),
+            "one failed restore must not stop independent repairs"
+        );
         Ok(())
     }
 
@@ -2313,7 +3189,7 @@ mod tests {
         fs::write(root.join(&first_path), b"second image").unwrap();
         fs::write(root.join(&second_path), b"third image").unwrap();
         fs::write(root.join(&preview_path), b"updated preview").unwrap();
-        refresh_site_versions(&root).unwrap();
+        refresh_site_versions(&root, &BTreeSet::new()).unwrap();
         artifact_paths(&root, &["one".into()]).unwrap();
         assert_ne!(fs::read(root.join("index.html")).unwrap(), old_index);
         let (_, updated) = read_manifest(&root).unwrap();
@@ -2348,7 +3224,7 @@ mod tests {
             preview_path
         );
         let index = fs::read(root.join("index.html")).unwrap();
-        refresh_site_versions(&root).unwrap();
+        refresh_site_versions(&root, &BTreeSet::new()).unwrap();
         assert_eq!(fs::read(root.join("index.html")).unwrap(), index);
         update_suite(&root, "one", Some("One"), None).unwrap();
         let case_renamed = artifact_paths(&root, &["One".into()]).unwrap();
@@ -2462,7 +3338,7 @@ mod tests {
             }],
         };
         publish_index(&root, &manifest).unwrap();
-        let roles = image_roles(&root).unwrap().unwrap();
+        let roles = image_roles(&root, &BTreeSet::new()).unwrap().unwrap();
         assert_eq!(
             roles[&versioned_path(&shared, "images").unwrap()],
             ImageRole::Protected
@@ -2479,5 +3355,38 @@ mod tests {
             roles[&versioned_path(&preview, "images").unwrap()],
             ImageRole::Protected
         );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn suite_input_fingerprints_follow_only_their_own_suite_files() {
+        let output = tempfile::tempdir().unwrap();
+        for id in ["one", "two"] {
+            fs::create_dir_all(output.path().join(id)).unwrap();
+            fs::write(output.path().join(id).join("report.json"), id).unwrap();
+        }
+        let one = super::suite_input_fingerprint(output.path(), "one").unwrap();
+        let two = super::suite_input_fingerprint(output.path(), "two").unwrap();
+        assert_ne!(one, two);
+        // Locks and temporary files of in-progress writers are not inputs.
+        fs::write(output.path().join("one/.runs.lock"), "").unwrap();
+        fs::write(output.path().join("one/runs.json.tmp"), "").unwrap();
+        assert_eq!(
+            super::suite_input_fingerprint(output.path(), "one").unwrap(),
+            one
+        );
+        // Another suite's change leaves this one alone; its own change does not.
+        fs::write(output.path().join("two/report.json"), "changed").unwrap();
+        assert_eq!(
+            super::suite_input_fingerprint(output.path(), "one").unwrap(),
+            one
+        );
+        fs::write(output.path().join("one/report.json"), "changed!").unwrap();
+        assert_ne!(
+            super::suite_input_fingerprint(output.path(), "one").unwrap(),
+            one
+        );
+        assert!(super::suite_input_fingerprint(output.path(), "missing").is_err());
+        assert!(super::suite_input_fingerprint(output.path(), "../one").is_err());
     }
 }

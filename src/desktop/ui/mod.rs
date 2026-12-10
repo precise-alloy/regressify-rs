@@ -51,6 +51,9 @@ mod sequence;
 mod source;
 mod tokens;
 mod updates;
+mod usage_data;
+
+use design::ContentHeight;
 
 #[cfg(all(test, feature = "gui-tests"))]
 mod tests;
@@ -178,7 +181,7 @@ pub struct Workbench {
     workspace_list: Entity<navigation::WorkspaceListState>,
     sequence_list: Entity<sequence::SequenceListState>,
     workspace_files_open: bool,
-    selected_only: bool,
+    suite_filter: navigation::SuiteFilter,
     field_search: Entity<InputState>,
     overrides_only: bool,
     collapsed_fields: BTreeSet<usize>,
@@ -310,11 +313,17 @@ impl Workbench {
                 runs::RunEvent::Requested(intent) => this.guard_run(intent.clone(), window, cx),
                 runs::RunEvent::Finished => {
                     this.status = "Command finished".into();
+                    if this.runs.read(cx).last_command()
+                        == Some(crate::desktop::runner::RunCommand::Deploy)
+                    {
+                        this.runs
+                            .update(cx, |panel, cx| panel.reload_site_after_deployment(cx));
+                    }
                     if let Err(error) = this.session.refresh() {
                         this.status = format!("{error:#}");
                     }
                     this.sync_suites(cx);
-                    let (approval, comparison) = {
+                    let (approval, comparison, capture) = {
                         let manager = &this.runs.read(cx).manager;
                         let approval = manager
                             .request
@@ -346,7 +355,18 @@ impl Workbench {
                                     targets,
                                 )
                             });
-                        (approval, comparison)
+                        let capture = manager
+                            .request
+                            .as_ref()
+                            .filter(|request| {
+                                request.command.captures()
+                                    && matches!(
+                                        manager.outcome,
+                                        Some(crate::desktop::runner::RunOutcome::Completed)
+                                    )
+                            })
+                            .map(|request| request.options.output_directory(&request.root));
+                        (approval, comparison, capture)
                     };
                     if let Some(outcome) = approval {
                         let suites = this.session.suites.clone();
@@ -364,6 +384,10 @@ impl Workbench {
                                 panel.show_run(root, run_id, window, cx);
                             }
                         });
+                    } else if let Some(root) = capture {
+                        // A finished capture supersedes any run the user pinned in Results.
+                        this.results.update(cx, |panel, _| panel.follow_latest());
+                        this.refresh_results_at(root, window, cx);
                     } else {
                         this.refresh_results(window, cx);
                     }
@@ -539,7 +563,7 @@ impl Workbench {
             workspace_list,
             sequence_list,
             workspace_files_open: false,
-            selected_only: false,
+            suite_filter: navigation::SuiteFilter::All,
             field_search,
             overrides_only: false,
             collapsed_fields: BTreeSet::new(),
@@ -739,7 +763,7 @@ impl Workbench {
                 this.scenario_search
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 this.workspace_files_open = false;
-                this.selected_only = false;
+                this.suite_filter = navigation::SuiteFilter::All;
                 this.search
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 this.results.update(cx, |panel, cx| panel.clear(window, cx));
@@ -884,6 +908,16 @@ impl Workbench {
     }
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.runs.read(cx).output_root() {
+            Ok(root) => self.refresh_results_at(root, window, cx),
+            Err(error) => {
+                self.status = format!("{error:#}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn refresh_results_at(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let suites = self.session.suites.clone();
         let active = self
             .session
@@ -892,25 +926,21 @@ impl Workbench {
             .filter(|open| open.entry.kind == DocumentKind::Suite)
             .map(|open| open.entry.clone())
             .or_else(|| suites.first().map(|suite| suite.entry.clone()));
-        match self.runs.read(cx).output_root() {
-            Ok(root) => self.results.update(cx, |panel, cx| {
-                panel.set_suites(suites);
-                if panel.active_suite().is_none()
-                    && let Some(entry) = active
-                {
-                    panel.select_suite(&entry, window, cx);
-                }
-                if self.main_tab == 2 {
-                    panel.refresh(root, window, cx);
-                } else {
-                    panel.refresh_existing(root, window, cx);
-                }
-            }),
-            Err(error) => {
-                self.status = format!("{error:#}");
-                cx.notify();
+        self.results.update(cx, |panel, cx| {
+            panel.set_suites(suites);
+            if panel.active_suite().is_none()
+                && let Some(entry) = active
+            {
+                panel.select_suite(&entry, window, cx);
             }
-        }
+            // Hidden refreshes only read saved reports; missing comparisons are
+            // generated once the user opens Results.
+            if self.main_tab == 2 {
+                panel.refresh(root, window, cx);
+            } else {
+                panel.refresh_existing(root, window, cx);
+            }
+        });
     }
 
     fn sync_suites(&mut self, cx: &mut Context<Self>) {
@@ -1964,7 +1994,7 @@ impl Workbench {
             );
         let toolbar = gpui_kit::component::toolbar::Toolbar::new("editor-command-toolbar")
             .with_size(gpui_kit::component::Size::Medium)
-            .h_auto()
+            .content_height()
             .flex_wrap()
             .child(history)
             .child(selection)
@@ -3420,82 +3450,71 @@ pub fn launch(instance: Option<DesktopInstance>) {
 }
 
 fn bind_keys(cx: &mut App) {
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
-    lists::bind_keys(modifier, cx);
-    source::bind_keys(modifier, cx);
-    cx.bind_keys([
-        KeyBinding::new(
-            &format!("{modifier}-shift-p"),
-            OpenCommands,
-            Some("Regressify"),
-        ),
+    const CONTEXT: &str = "Regressify";
+    lists::bind_keys(cx);
+    source::bind_keys(cx);
+    let bindings = [
+        load_binding("secondary-shift-p", OpenCommands, CONTEXT, cx),
         KeyBinding::new("ctrl-space", CompleteSource, Some("RegressifySource")),
-        KeyBinding::new(&format!("{modifier}-shift-g"), OpenGit, Some("Regressify")),
-        KeyBinding::new(&format!("{modifier}-p"), FocusNavigator, Some("Regressify")),
-        KeyBinding::new(
-            &format!("{modifier}-b"),
-            ToggleNavigator,
-            Some("Regressify"),
-        ),
-        KeyBinding::new(
-            &format!("{modifier}-shift-f"),
-            FocusSettings,
-            Some("Regressify"),
-        ),
-        KeyBinding::new(
-            &format!("{modifier}-1"),
-            SelectView { index: 0 },
-            Some("Regressify"),
-        ),
-        KeyBinding::new(
-            &format!("{modifier}-2"),
-            SelectView { index: 1 },
-            Some("Regressify"),
-        ),
-        KeyBinding::new(
-            &format!("{modifier}-3"),
-            SelectView { index: 2 },
-            Some("Regressify"),
-        ),
-        KeyBinding::new(&format!("{modifier}-s"), SaveDocument, Some("Regressify")),
-        KeyBinding::new(&format!("{modifier}-o"), OpenWorkspace, Some("Regressify")),
-        KeyBinding::new(&format!("{modifier}-z"), UndoDocument, Some("Regressify")),
-        KeyBinding::new(
-            &format!("{modifier}-shift-z"),
-            RedoDocument,
-            Some("Regressify"),
-        ),
-        KeyBinding::new(
-            &format!("{modifier}-n"),
+        load_binding("secondary-shift-g", OpenGit, CONTEXT, cx),
+        load_binding("secondary-p", FocusNavigator, CONTEXT, cx),
+        load_binding("secondary-b", ToggleNavigator, CONTEXT, cx),
+        load_binding("secondary-shift-f", FocusSettings, CONTEXT, cx),
+        load_binding("secondary-1", SelectView { index: 0 }, CONTEXT, cx),
+        load_binding("secondary-2", SelectView { index: 1 }, CONTEXT, cx),
+        load_binding("secondary-3", SelectView { index: 2 }, CONTEXT, cx),
+        load_binding("secondary-s", SaveDocument, CONTEXT, cx),
+        load_binding("secondary-o", OpenWorkspace, CONTEXT, cx),
+        load_binding("secondary-z", UndoDocument, CONTEXT, cx),
+        load_binding("secondary-shift-z", RedoDocument, CONTEXT, cx),
+        load_binding(
+            "secondary-n",
             files::FileCommand {
                 operation: files::Operation::New,
             },
-            Some("Regressify"),
+            CONTEXT,
+            cx,
         ),
-        KeyBinding::new(
-            &format!("{modifier}-shift-s"),
+        load_binding(
+            "secondary-shift-s",
             files::FileCommand {
                 operation: files::Operation::SaveAs,
             },
-            Some("Regressify"),
+            CONTEXT,
+            cx,
         ),
-        KeyBinding::new(
-            &format!("{modifier}-r"),
+        load_binding(
+            "secondary-r",
             files::FileCommand {
                 operation: files::Operation::Reload,
             },
-            Some("Regressify"),
+            CONTEXT,
+            cx,
         ),
         KeyBinding::new(
             "f5",
             files::FileCommand {
                 operation: files::Operation::Refresh,
             },
-            Some("Regressify"),
+            Some(CONTEXT),
         ),
-    ]);
+    ];
+    cx.bind_keys(bindings);
+}
+
+/// Loads a binding from a dynamic keystroke, which may use `secondary-` (Cmd on macOS, Ctrl elsewhere).
+///
+/// Kit 0.10 `KeyBinding::new` accepts only static keystrokes with explicit modifiers, so dynamic
+/// strings and `secondary-` go through `KeyBinding::load`, which resolves the host OS.
+fn load_binding<A: Action>(keystrokes: &str, action: A, context: &str, cx: &App) -> KeyBinding {
+    let context = KeyBindingContextPredicate::parse(context).expect("valid key context");
+    KeyBinding::load(
+        keystrokes,
+        Box::new(action),
+        Some(context.into()),
+        false,
+        None,
+        cx,
+    )
+    .expect("valid keystroke")
 }

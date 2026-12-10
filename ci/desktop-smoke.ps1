@@ -5,10 +5,13 @@ Build and exercise Regressify Desktop in a synthetic Windows workspace.
 Requires an interactive Windows desktop. Captures only the application window.
 Icon checks also capture the application's taskbar button.
 Artifacts and the fixture workspace remain under target/desktop-smoke.
+.PARAMETER OverwriteClipboard
+Discard the existing clipboard without backing it up. Clear test data on exit.
 #>
 param(
     [switch]$SkipBuild,
     [switch]$KeepOpen,
+    [switch]$OverwriteClipboard,
     [switch]$Capture,
     [switch]$ScenarioFlows,
     [switch]$ArtifactFlows,
@@ -65,8 +68,11 @@ if (-not $SkipBuild) {
 . (Join-Path $PSScriptRoot 'desktop-smoke/flows/updates.ps1')
 
 $cleanupSnapshot = $null
+$previousAnalyticsFixture = $env:REGRESSIFY_TEST_NO_ANALYTICS
 try {
-    Initialize-FixtureClipboard
+    # All fixture launches inherit this, including duplicate windows and workers.
+    $env:REGRESSIFY_TEST_NO_ANALYTICS = '1'
+    Initialize-FixtureClipboard -OverwriteClipboard:$OverwriteClipboard
     Write-JsonFixture $settingsPath @{ theme = 'light'; sourceFontSize = 14; sourceWrap = $true; sourceLineNumbers = $true; navigatorHidden = $false; recentWorkspaces = @() }
     if ($PublishingFlows) {
         foreach ($backup in $script:publishingBackups) {
@@ -137,6 +143,9 @@ try {
 } finally {
     try {
         . (Join-Path $PSScriptRoot 'desktop-smoke/cleanup.ps1')
-    } finally { Restore-FixtureClipboard }
+    } finally {
+        $env:REGRESSIFY_TEST_NO_ANALYTICS = $previousAnalyticsFixture
+        Restore-FixtureClipboard
+    }
 }
 Write-Output "Native smoke test passed. Fixture: $workspace"

@@ -121,10 +121,10 @@ public static class RegressifySmokeZoomKeys {
             $script:comparisonSignature = $signature -join ','
         } finally { $bitmap.Dispose() }
     }
-    function Send-ComparisonWheel([string]$Pane, [bool]$Horizontal) {
+    function Send-ComparisonWheel([string]$Pane, [bool]$Horizontal, [int]$Notches = 1) {
         Move-ComparisonPointer $Pane | Out-Null
         $flags = if ($Horizontal) { 0x1000 } else { 0x0800 }
-        $amount = if ($Horizontal) { 120 } else { -120 }
+        $amount = if ($Horizontal) { 120 * $Notches } else { -120 * $Notches }
         $data = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$amount), 0)
         [RegressifySmokeNative]::mouse_event($flags, 0, 0, $data, [UIntPtr]::Zero)
         Wait-Control "$Pane image preview" | Out-Null
@@ -248,11 +248,15 @@ public static class RegressifySmokeZoomKeys {
         $testColor = [System.Drawing.Color]::FromArgb(40, 160, 200)
         foreach ($image in @(@('blend-reference.png', $referenceColor), @('blend-test.png', $testColor))) {
             $bitmap = [System.Drawing.Bitmap]::new(960, 720)
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
             try {
-                $graphics.Clear($image[1])
+                $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                try { $graphics.Clear($image[1]) } finally { $graphics.Dispose() }
+                if ($image[0] -eq 'blend-test.png') {
+                    # One contrasting source pixel wide, visible near the left edge at maximum zoom.
+                    for ($row = 0; $row -lt 8; $row++) { $bitmap.SetPixel(1, $row, $referenceColor) }
+                }
                 $bitmap.Save((Join-Path $output ('bitmaps_test/smoke-run/' + $image[0])), [System.Drawing.Imaging.ImageFormat]::Png)
-            } finally { $graphics.Dispose(); $bitmap.Dispose() }
+            } finally { $bitmap.Dispose() }
         }
         Write-JsonFixture $reportPath @{
             id = 'smoke'
@@ -304,6 +308,49 @@ public static class RegressifySmokeZoomKeys {
                 }
             }
         }
+        Invoke-Control 'Test'
+        Invoke-Control 'Actual size (100%)'
+        foreach ($zoom in @(110, 125, 150, 175, 200, 250, 300, 400, 500, 600, 800, 1000, 1250, 1500, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000)) {
+            Invoke-Control 'Zoom in'
+            Wait-Control "$zoom.0%" | Out-Null
+        }
+        Invoke-Control 'Zoom in' -Pointer
+        Wait-Control '10000.0%' | Out-Null
+        # Center zoom no longer leaves the fixture's top-left pixel probe visible.
+        $preview = (Wait-Control 'Test image preview').Current.BoundingRectangle
+        for ($i = 0; $i -lt 32; $i++) {
+            $canvas = (Wait-Control 'Test image canvas').Current.BoundingRectangle
+            if ($canvas.Left -ge $preview.Left - 1 -and $canvas.Top -ge $preview.Top - 1) { break }
+            if ($canvas.Left -lt $preview.Left - 1) { Send-ComparisonWheel Test $true -200 }
+            if ($canvas.Top -lt $preview.Top - 1) { Send-ComparisonWheel Test $false -200 }
+        }
+        $canvas = (Wait-Control 'Test image canvas').Current.BoundingRectangle
+        if ($canvas.Left -lt $preview.Left - 1 -or $canvas.Top -lt $preview.Top - 1) { throw 'Cannot reveal the magnified pixel probe.' }
+        $native = [RegressifySmokeNative+Rect]::new()
+        if (-not [RegressifySmokeNative]::GetWindowRect($script:window, [ref]$native)) { throw 'Cannot read magnified window bounds.' }
+        $pixelWidth = $canvas.Width / 960
+        Capture-Window 'comparison-pixelated-10000'
+        $bitmap = [System.Drawing.Bitmap]::FromFile((Join-Path $artifacts 'comparison-pixelated-10000.png'))
+        try {
+            $y = [int]($canvas.Top - $native.Top + $pixelWidth / 2)
+            $left = $canvas.Left - $native.Left
+            $verticalLine = $false
+            for ($x = [int]($left + $pixelWidth / 2); $x -lt $left + 2.5 * $pixelWidth; $x++) {
+                # Allow one device pixel for the conversion from layout to UIA coordinates.
+                $actual = $bitmap.GetPixel($x, $y)
+                if ([Math]::Abs($x - $left - $pixelWidth) -le 1 -or [Math]::Abs($x - $left - 2 * $pixelWidth) -le 1) {
+                    if ($actual.G -gt $referenceColor.G + 10 -and $actual.G -lt $testColor.G - 10) { $verticalLine = $true }
+                    continue
+                }
+                $expected = if ($x -gt $left + $pixelWidth -and $x -lt $left + 2 * $pixelWidth) { $referenceColor } else { $testColor }
+                if ([Math]::Abs($actual.R - $expected.R) -gt 3 -or [Math]::Abs($actual.G - $expected.G) -gt 3 -or [Math]::Abs($actual.B - $expected.B) -gt 3) {
+                    throw 'The 10000% comparison blended or misplaced a source pixel.'
+                }
+            }
+            if (-not $verticalLine) { throw 'The pixel grid did not render on a magnified source-pixel boundary.' }
+        } finally { $bitmap.Dispose() }
+        Invoke-Control 'Zoom out'
+        Wait-Control '8000.0%' | Out-Null
     }
     Write-ComparisonImage (Join-Path $output 'bitmaps_reference/checkout.png') 1600 2200
     Write-ComparisonImage (Join-Path $output 'bitmaps_test/smoke-run/checkout.png') 1280 1800

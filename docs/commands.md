@@ -313,7 +313,9 @@ Both entry points also maintain a dedicated `## Regressify CMP` section in the
 workspace root's `AGENTS.md`. They create the file when missing, append the section
 when absent, or replace outdated section content. The instructions direct agents to
 use `regressify-mcp`, starting with `get_authoring_guide` and consulting
-`get_schema` and `get_example` before authoring tests or configuration.
+`get_schema` and `get_example` before authoring tests or configuration. Both the
+managed guidance and MCP prefer stable standard CSS selectors verified against
+the reference and test environments; see [action selector guidance](create-action.md#actions).
 
 The generated instructions and MCP overview also require agents to read relevant
 notes in the consumer project's `.ai/memory/` before authoring or troubleshooting,
@@ -450,8 +452,10 @@ byte-identical previews from identical input. Full-resolution captures remain
 unchanged for comparison and download. Regenerate and redeploy existing reports
 to get these previews; no new capture run is required.
 The image viewer supports reference, test, diff, side-by-side, wipe, overlay,
-stepped zoom through 800%, fit-width, fit-to-window, actual size, downloads, and
-safe links to captured pages. The name, navigation buttons, and viewer controls
+stepped zoom through 10000% (100×), fit-width, fit-to-window, actual size, downloads,
+and safe links to captured pages. Above 100%, comparison images render with
+crisp pixels, with a grid above 1000%; fit views keep smooth scaling.
+The name, navigation buttons, and viewer controls
 stay outside image overflow. Each image has a bounded viewport with native
 scrollbars when needed. Unmodified wheel/trackpad and touch scroll the hovered
 lane; left-drag and arrow keys pan the active lane. In side-by-side mode, scrolling
@@ -462,6 +466,10 @@ all use a 3000x1000 canvas at 100%. Images retain their own dimensions and share
 the canvas's top-left origin. Native scrollbars, wheel/touch, drag, and arrow-key
 movement all stay linked, including through blank space beyond smaller images.
 Ctrl/Cmd+wheel zooms around the pointer.
+In a web report, drag one finger inside an image lane to pan. Use two fingers
+in the same lane to pan together or pinch smoothly around their midpoint.
+Zoom buttons and `+`/`-` zoom around each lane's visible center, stopping at
+an edge when necessary to keep the image reachable.
 The pixel under the pointer stays fixed even when the image fits inside the
 viewport. Modifier-wheel gestures over empty viewer space or at the zoom limit
 remain image gestures and do not zoom the browser page.
@@ -491,8 +499,8 @@ content above and below it. Within the band, the shorter image has no matching
 pixel and shows no crosshair. Alignment comes from the saved comparison, not an
 estimate based on image height or colors. Rerun Compare on an existing run, then
 regenerate and redeploy its snapshot to add alignment to older reports; no new
-capture is needed. Wipe follows mouse
-movement while no button is held; its slider and the overlay-opacity slider also
+capture is needed. Wipe follows the mouse precisely at every zoom when no button
+is held; its slider and the overlay-opacity slider use whole percentages and
 support keyboard and touch input. Hover, focus, or pin
 the Info icon for selectable/copyable diff statistics, capture details, URLs, and
 comparison or engine errors. Previous/next failure arrows on suite pages scroll to visible failed
@@ -506,6 +514,22 @@ timeouts. Pixel and dimension mismatches remain Failed comparisons, including
 dimension changes with zero pixel mismatch. Missing references and comparison
 processing failures also remain Failed, with their diagnostics labeled
 Comparison failed. A capture-error placeholder is not a successful screenshot.
+Snapshots identify placeholder artwork by image role so even an unmarked copy
+of the built-in error icon stays smooth and grid-free, without changing the result.
+If a legacy report uses its failed Test image as the Diff, both show the same
+artwork. Case-only aliases keep the Test's declared spelling. Windows DOS short
+aliases use the resolved long filename for both the public URL and capture-error
+marker lookup. A fresh snapshot keeps literal short names and their distinct
+long-named siblings, including suite directories, regardless of input order.
+Publication refuses to overwrite
+a different existing file through its DOS alias. If publication fails, rollback
+attempts to restore both the previous bytes and the filename spelling; a sharing
+or permission error can also block rollback. If rollback itself fails, the error
+identifies the affected paths and the `.snapshot-rollback-*` directory retained
+in the output for recovery. Distinct files on a
+case-sensitive filesystem are not merged just because their names differ by case.
+A diagnostic such as `Navigation timed out` still counts as a capture error, but
+does not by itself hide the pixels or replace the thumbnail of a valid screenshot.
 Regenerate existing snapshots with `regressify snapshot` and redeploy hosted copies
 to update the UI and overview totals; no new capture run is required.
 
@@ -518,6 +542,18 @@ is validated in staging before publication; HTML is replaced last. Obsolete
 generated files are removed, and desktop deployment stages only the active
 manifest's dependencies. Legacy entry pages are removed. Comparison data remains
 compatible with the desktop app.
+
+Decoding captures and encoding their previews is the slowest part of a snapshot.
+After each successful generation, `<output>/.preview-cache.json` records which
+source bytes and grid thumbnail modes produced each published preview. The next
+snapshot copies those previews instead of decoding an image again when its source
+bytes, thumbnail modes, and Regressify build all match and the published preview
+files still match their recorded versions; anything else, including an approved
+baseline in the same run, regenerates that image. Output is identical either way.
+The file is local build state: it is never deployed, the managed output
+`.gitignore` ignores it, and deleting it only makes the next snapshot slower.
+Suites excluded from a snapshot lose their published previews and are regenerated
+in full when selected again.
 
 Snapshot needs write and cleanup access to the selected report output directory,
 not just read access to its captures. Temporary `.snapshot-*` directories are
@@ -547,6 +583,9 @@ and suite rewrites as Workers asset metadata, using `/` as the canonical rewrite
 destination rather than `/index.html`.
 Other static hosts must serve `/index.html` for `/suites/*`, return real 404s for
 missing `/_snapshot/*`, revalidate HTML, and cache versioned assets immutably.
+Select immutable files by directory (`/_snapshot/assets/`, `/_snapshot/data/`,
+`/_snapshot/images/`), not by extension: report routes such as
+`/suites/<suite>/images/<capture>.png` serve the HTML entry page.
 CDN cache keys must include `v`; do not cache HTML indefinitely. Publish the whole
 site atomically and reload an old report after deployment because origin files
 contain the latest version, not historical copies.

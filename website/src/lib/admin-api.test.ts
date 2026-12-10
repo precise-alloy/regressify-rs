@@ -1,29 +1,58 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { HEADER_LINKS } from '../config/site';
-import { parseSites, serveSites, type AdminFetch } from './admin-api';
+import { parseSites, serveSites, type AdminFetch, type SiteDetailValue } from './admin-api';
 import { routeWebsite } from './website-handler';
 
 const columns = ['url', 'datetime', 'file_count', 'total_bytes', 'duration_ms'];
-const row = ['https://demo.example.com/report/', '2026-10-23T10:00:00Z', 1200, 1048576, 12500];
+const row = ['https://demo.example.com/report/', '2026-10-23T10:00:00Z', 1200, 1048576, 12500] as const;
 const env = { POSTHOG_API_ENDPOINT: 'https://analytics.example.com/secret-endpoint', POSTHOG_API_TOKEN: 'private-token' };
 const request = () => new Request('https://regressify.eshn.dev/admin/api/sites');
 const result = (data: unknown): AdminFetch => async () => Response.json(data);
 
 describe('admin site feed', () => {
-  test('maps reordered columns and strips extra query data', async () => {
+  test('maps reordered columns, preserves deployment details and strips query metadata', async () => {
     const response = await serveSites(request(), env, result({
-      columns: ['private', ...columns.toReversed()], results: [['hidden', ...row.toReversed()]],
+      columns: ['original_bytes', 'os', 'os_version', 'provider', ...columns.toReversed()],
+      results: [[2097152, 'windows', '11', 'cloudflare', ...row.toReversed()]],
       query: env.POSTHOG_API_TOKEN, metadata: env.POSTHOG_API_ENDPOINT, hasMore: true,
     }));
     expect(response.status).toBe(200);
     const body = await response.json();
-    expect(body.sites).toEqual([{ url: row[0], datetime: row[1], file_count: 1200, total_bytes: 1048576, duration_ms: 12500 }]);
+    expect(body.sites).toEqual([{
+      url: row[0], datetime: row[1], file_count: 1200, total_bytes: 1048576, duration_ms: 12500,
+      details: { original_bytes: 2097152, os: 'windows', os_version: '11', provider: 'cloudflare' },
+    }]);
     expect(body.hasMore).toBe(true);
     expect(Number.isFinite(Date.parse(body.fetchedAt))).toBe(true);
     expect(JSON.stringify(body)).not.toContain('private');
     expect(JSON.stringify(body)).not.toContain('secret-endpoint');
     expect(response.headers.get('Cache-Control')).toBe('private, no-store');
     expect(response.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+
+  test('preserves future JSON fields, nulls and prototype-like names without changing core fields', () => {
+    const extras = [' Future_Field ', 'enabled', 'attempt', 'metadata', '__proto__', 'constructor', 'details'];
+    const values: SiteDetailValue[] = [null, false, 0, { tags: ['preview', 1], compression: { saved: true } }, { safe: true }, 'value', 'upstream'];
+    const parsed = parseSites({ columns: [...columns, ...extras], results: [[...row, ...values]] });
+    expect(parsed.sites[0]).toEqual({
+      url: row[0], datetime: row[1], file_count: 1200, total_bytes: 1048576, duration_ms: 12500,
+      details: Object.fromEntries(extras.map((key, index) => [key.trim().toLowerCase(), values[index]!])),
+    });
+    expect(Object.getPrototypeOf(parsed.sites[0])).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).safe).toBeUndefined();
+  });
+
+  test.each([undefined, Infinity, NaN, () => {}, new Date(), { nested: Infinity }])('rejects non-JSON detail values %#', value => {
+    expect(() => parseSites({ columns: [...columns, 'future'], results: [[...row, value]] })).toThrow();
+  });
+
+  test('bounds nested detail values and rejects blank or duplicate additional columns', () => {
+    let nested: unknown = 'value';
+    for (let depth = 0; depth < 17; depth++) nested = [nested];
+    expect(() => parseSites({ columns: [...columns, 'future'], results: [[...row, nested]] })).toThrow();
+    for (const extra of [[' '], ['os', ' OS ']]) {
+      expect(() => parseSites({ columns: [...columns, ...extra], results: [] })).toThrow();
+    }
   });
 
   test('uses a fixed server endpoint and POST body without forwarding client inputs', async () => {
@@ -86,6 +115,45 @@ describe('admin site feed', () => {
     }
     const failed: AdminFetch = async () => { throw new Error(env.POSTHOG_API_ENDPOINT); };
     expect(await (await serveSites(request(), env, failed)).text()).not.toContain(env.POSTHOG_API_ENDPOINT);
+  });
+
+  test('rejects expanded output from a small upstream body without leaking its contents', async () => {
+    const data = {
+      columns: [...columns, 'x'.repeat(2048)],
+      results: Array.from({ length: 1024 }, () => [...row, null]),
+    };
+    expect(new TextEncoder().encode(JSON.stringify(data)).byteLength).toBeLessThan(2 * 1024 * 1024);
+    const response = await serveSites(request(), env, result(data));
+    expect(response.status).toBe(502);
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(await response.json()).toEqual({ error: 'Unable to load statistics. Please try again later.' });
+  });
+
+  test('bounds expanded UTF-8 output including JSON escaping and the response envelope', async () => {
+    const limit = 2 * 1024 * 1024;
+    const key = `measurement_${'\u00e9'.repeat(1024)}`;
+    const seed = '\u0000"\\\u{1f600}';
+    const fixture = (padding: number) => ({
+      columns: [...columns, key],
+      results: [[...row, seed + 'x'.repeat(padding)], [...row, seed]],
+      hasMore: true,
+    });
+    const baseline = await serveSites(request(), env, result(fixture(0)));
+    expect(baseline.status).toBe(200);
+    const padding = limit - (await baseline.arrayBuffer()).byteLength;
+    const exact = fixture(padding);
+    expect(new TextEncoder().encode(JSON.stringify(exact)).byteLength).toBeLessThan(limit);
+    const accepted = await serveSites(request(), env, result(exact));
+    expect(accepted.status).toBe(200);
+    const bytes = await accepted.arrayBuffer();
+    expect(bytes.byteLength).toBe(limit);
+    const body = JSON.parse(new TextDecoder().decode(bytes));
+    expect(body.sites[0].details[key]).toBe(seed + 'x'.repeat(padding));
+    expect(body.sites[1].details[key]).toBe(seed);
+    expect(body.hasMore).toBe(true);
+    const oversized = fixture(padding + 1);
+    expect(new TextEncoder().encode(JSON.stringify(oversized)).byteLength).toBeLessThan(limit);
+    expect((await serveSites(request(), env, result(oversized))).status).toBe(502);
   });
 
   test('routes the protected feed, uncached admin assets, public assets and MCP independently', async () => {

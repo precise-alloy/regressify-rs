@@ -1,0 +1,35 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: bun
+    directory: /frontend
+    schedule:
+      interval: weekly
+    groups:
+      react-runtime:
+        patterns:
+          - "react"
+          - "react-dom"
+  - package-ecosystem: bun
+    directory: /website
+    schedule:
+      interval: weekly
+    ignore:
+      # astro check does not support TypeScript 7.
+      - dependency-name: typescript
+        versions: [">=7.0.0 <8.0.0"]
+  - package-ecosystem: npm
+    directory: /website/mcp
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

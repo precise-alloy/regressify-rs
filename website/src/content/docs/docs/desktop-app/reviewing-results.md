@@ -3,7 +3,7 @@ title: Review results
 description: Compare captures with references, inspect capture details, approve changes, and clean up old test runs.
 sidebar:
   label: Review results
-  order: 5
+  order: 6
 lastUpdated: 2026-10-27
 ---
 
@@ -27,15 +27,24 @@ together. `Ctrl+B` widens the preview.
 
 ![Results on the Wipe tab at 4.90% mismatch, with the Wipe tab and the Wipe slider numbered.](../../../../assets/docs/desktop/results-wipe.png)
 
-| Zoom             | Button                                  | Key      |
-| ---------------- | --------------------------------------- | -------- |
-| Fit to window    | **Fit to window (0)**                   | `0`      |
-| Fit width        | **Fit width (W)**                       | `W`      |
-| Actual size      | **Actual size (100%)**                  | `1`      |
-| Zoom 25% to 800% | **Zoom in**, **Zoom out**, `Ctrl`+wheel | `+`, `-` |
-| Pan              | Drag                                    | Arrows   |
+| Zoom               | Button                                  | Key      |
+| ------------------ | --------------------------------------- | -------- |
+| Fit to window      | **Fit to window (0)**                   | `0`      |
+| Fit width          | **Fit width (W)**                       | `W`      |
+| Actual size        | **Actual size (100%)**                  | `1`      |
+| Zoom 25% to 10000% | **Zoom in**, **Zoom out**, `Ctrl`+wheel | `+`, `-` |
+| Pan                | Drag                                    | Arrows   |
 
-Double-click an image to toggle actual size.
+Zoom buttons and `+`/`-` keep the middle of each lane in view, clamping at
+image edges. On a supported touchpad, slide two fingers to pan or pinch to
+zoom smoothly around the gesture position. On Windows, first place the pointer
+over the part of the lane you want to zoom, then pinch on a precision touchpad.
+Pinching over the toolbar does not zoom an image. Direct touchscreen pinch is
+available in web reports.
+
+Double-click an image to toggle actual size. Above 100%, magnified comparison
+images show crisp pixels. Above 1000%, a faint grid marks each pixel. Fit views
+keep smooth scaling.
 
 ## Capture details
 

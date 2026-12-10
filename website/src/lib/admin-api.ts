@@ -5,27 +5,61 @@ export interface AdminEnv {
 
 export type AdminFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
+export type SiteDetailValue = string | number | boolean | null | SiteDetailValue[] | { [key: string]: SiteDetailValue };
+
 export interface SiteRecord {
   url: string;
   datetime: string | null;
   file_count: number | null;
   total_bytes: number | null;
   duration_ms: number | null;
+  details?: Record<string, SiteDetailValue>;
 }
 
 const fields = ['url', 'datetime', 'file_count', 'total_bytes', 'duration_ms'] as const;
 const maxBytes = 2 * 1024 * 1024;
 
+function isDetailValue(value: unknown, depth = 0): value is SiteDetailValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (depth >= 16 || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.every(item => isDetailValue(item, depth + 1));
+  return (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+    Object.values(value).every(item => isDetailValue(item, depth + 1));
+}
+
 function reply(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
-  return Response.json(body, {
+  return jsonReply(JSON.stringify(body), status, extra);
+}
+
+function jsonReply(body: string, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(body, {
     status,
     headers: {
+      'Content-Type': 'application/json',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
       'X-Robots-Tag': 'noindex, nofollow',
       ...extra,
     },
   });
+}
+
+function replySites(data: ReturnType<typeof parseSites>): Response {
+  const encoder = new TextEncoder();
+  const parts = ['{"sites":['];
+  const suffix = `],"hasMore":${JSON.stringify(data.hasMore)},"fetchedAt":${JSON.stringify(new Date().toISOString())}}`;
+  let length = encoder.encode(parts[0]! + suffix).byteLength;
+  // Column names occur once upstream but repeat per row in the output.
+  for (const [index, site] of data.sites.entries()) {
+    const serialized = JSON.stringify(site);
+    length += encoder.encode(serialized).byteLength + (index ? 1 : 0);
+    if (length > maxBytes) throw new Error('Response too large');
+    if (index) parts.push(',');
+    parts.push(serialized);
+  }
+  parts.push(suffix);
+  return jsonReply(parts.join(''));
 }
 
 export function parseSites(data: unknown): { sites: SiteRecord[]; hasMore: boolean } {
@@ -35,11 +69,13 @@ export function parseSites(data: unknown): { sites: SiteRecord[]; hasMore: boole
     !Array.isArray(results) || results.length > 10_000 ||
     (hasMore !== undefined && typeof hasMore !== 'boolean')) throw new Error('Invalid result');
   const normalized = columns.map(column => column.trim().toLowerCase());
+  if (normalized.some(column => !column) || new Set(normalized).size !== normalized.length) throw new Error('Invalid columns');
   const indexes = fields.map(field => {
     const index = normalized.indexOf(field);
     if (index === -1 || normalized.lastIndexOf(field) !== index) throw new Error('Invalid columns');
     return index;
   });
+  const additional = normalized.map((key, index) => ({ key, index })).filter(({ key }) => !fields.some(field => field === key));
   const sites = results.map((row: unknown): SiteRecord => {
     if (!Array.isArray(row) || row.length !== columns.length) throw new Error('Invalid row');
     const [url, datetime, fileCount, totalBytes, durationMs] = indexes.map(index => row[index]);
@@ -52,7 +88,15 @@ export function parseSites(data: unknown): { sites: SiteRecord[]; hasMore: boole
         throw new Error('Invalid measurement');
       }
     }
-    return { url, datetime, file_count: fileCount, total_bytes: totalBytes, duration_ms: durationMs };
+    const details = Object.fromEntries(additional.map(({ key, index }) => {
+      const value = row[index];
+      if (!isDetailValue(value)) throw new Error('Invalid detail');
+      return [key, value];
+    }));
+    return {
+      url, datetime, file_count: fileCount, total_bytes: totalBytes, duration_ms: durationMs,
+      ...(additional.length ? { details } : {}),
+    };
   });
   return { sites, hasMore: hasMore === true };
 }
@@ -111,7 +155,7 @@ export async function serveSites(request: Request, env: AdminEnv, fetcher: Admin
       throw new Error('Upstream failure');
     }
     stage = 'validation';
-    return reply({ ...parseSites(await readResult(response)), fetchedAt: new Date().toISOString() });
+    return replySites(parseSites(await readResult(response)));
   } catch (error) {
     console.warn('Admin feed unavailable', { stage, kind: error instanceof Error ? error.name : 'unknown' });
     return reply({ error: 'Unable to load statistics. Please try again later.' }, 502);

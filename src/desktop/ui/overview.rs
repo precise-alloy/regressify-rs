@@ -498,7 +498,8 @@ impl Workbench {
         const LICENSE_URL: &str =
             "https://github.com/precise-alloy/regressify-rs/blob/master/LICENSING.md";
         const SOURCE_URL: &str = "https://github.com/precise-alloy/regressify-rs";
-        window.open_dialog(cx, |dialog, _, _| {
+        let usage = cx.new(usage_data::UsageData::new);
+        window.open_dialog(cx, move |dialog, window, cx| {
             dialog
                 .title("About")
                 .child(
@@ -553,11 +554,12 @@ impl Workbench {
                 )
                 .child(
                     div().flex().items_center().gap_1().child("Website:").child(
-                        Button::new("about-website")
-                            .ghost()
-                            .label("https://regressify.eshn.dev/")
-                            .accessibility_label("https://regressify.eshn.dev/")
-                            .on_click(|_, _, cx| cx.open_url("https://regressify.eshn.dev/")),
+                        design::ExternalLink::new(
+                            "about-website",
+                            Some("https://regressify.eshn.dev/"),
+                        )
+                        .label("https://regressify.eshn.dev/")
+                        .accessibility_label("https://regressify.eshn.dev/"),
                     ),
                 )
                 .child(
@@ -578,22 +580,19 @@ impl Workbench {
                 )
                 .child(
                     div().flex().items_center().gap_1().child("License:").child(
-                        Button::new("about-license")
-                            .ghost()
+                        design::ExternalLink::new("about-license", Some(LICENSE_URL))
                             .label(LICENSE)
-                            .accessibility_label(LICENSE)
-                            .on_click(|_, _, cx| cx.open_url(LICENSE_URL)),
+                            .accessibility_label(LICENSE),
                     ),
                 )
                 .child(
                     div().flex().items_center().gap_1().child("Source:").child(
-                        Button::new("about-source")
-                            .ghost()
+                        design::ExternalLink::new("about-source", Some(SOURCE_URL))
                             .label(SOURCE_URL)
-                            .accessibility_label(SOURCE_URL)
-                            .on_click(|_, _, cx| cx.open_url(SOURCE_URL)),
+                            .accessibility_label(SOURCE_URL),
                     ),
                 )
+                .child(usage_data::render(&usage, window, cx))
                 .footer(
                     gpui_kit::component::dialog::DialogFooter::new().child(
                         // DialogClose owns its trigger ID; retain the application's observation scope.
@@ -621,7 +620,7 @@ impl Workbench {
         {
             px(0.)
         } else {
-            // Kit 0.7.3 caption slots match TITLE_BAR_HEIGHT (34px), also verified by the native smoke harness.
+            // Kit caption slots match TITLE_BAR_HEIGHT (34px), also verified by the native smoke harness.
             gpui_kit::component::TITLE_BAR_HEIGHT
                 * (1 + usize::from(controls.minimize) + usize::from(controls.maximize)) as f32
         };

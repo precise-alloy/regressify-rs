@@ -24,6 +24,237 @@ are historical evidence, not open implementation tasks.
   Restart (typed `AlreadyInstalled`) instead of an unrecoverable Failed row; the banner and
   dialog name the planned release; the eight-hour schedule uses wall-clock time.
 
+## Dependency Update Checks (2026-12-02)
+
+- Resolved: after the PostHog SDK upgrade, two loopback tests expected the old
+  batch API and the sender relied on the SDK to reject future timestamps. The
+  [delivery tests](src/analytics/delivery_tests.rs) now use the current capture
+  endpoint and per-event acknowledgements; a clock rollback after queue
+  selection leaves the event pending without sending or spending a retry.
+- The website deploy stopped at `astro check` with TypeScript 7. The
+  [website](website/package.json) stays on TypeScript 6; its frozen install
+  also uses the patched `astro2tsx` binding with matching WASM runtime peers.
+- GitHub launched an npm security update for `react-router` against the Bun-only
+  frontend. Its [scheduled updater](.github/dependabot.yml) already uses Bun.
+  The [frontend lockfile](frontend/bun.lock) and embedded report now use the
+  patched router. No npm lockfile is needed there.
+- Open, separate from those jobs: the Biome 2.6.9 bump leaves eight warnings
+  in the frontend CSS and browser tests. `bun run lint` treats warnings as
+  errors in the [snapshot asset workflow](.github/workflows/snapshot-assets.yml).
+
+## Report Route Cache Policy (2026-11-27)
+
+- Resolved: Netlify and Cloudflare match `_headers` against the requested path,
+  also when `/suites/*` rewrites it to the entry page. The extension rules gave
+  capture routes such as `/suites/<suite>/images/<capture>.png` the immutable
+  one-year policy, so browsers and the CDN kept an old report page, and its old
+  manifest, until a forced reload. Suite IDs containing dots could also receive a
+  JSON Content-Type on the HTML page. Policies are now scoped by published directory.
+  Azure applies the first route matching the requested path, also to
+  `navigationFallback` responses, so its extension route had the same effect;
+  unmatched report routes got Azure's default `public, must-revalidate, max-age=30`.
+  Azure routes now match the same directories, and a `/suites/*` rewrite route gives
+  report routes `no-cache`. The
+  [hosting regression](src/snapshot/site.rs) models each host's rule matching.
+  Live Cloudflare, Netlify and Azure deployments and the SWA emulator reproduced
+  the old policy and verified the new one, including a full fixture report. A browser
+  that already cached a capture route keeps that stale copy until a reload; Firefox
+  honors `immutable` on ordinary reloads and may need a forced reload.
+
+## Linux Lease Handoff (2026-11-26)
+
+- Resolved: run-history, desktop update, Chromium install and analytics sender
+  leases relied on closing their file to release ownership. A descriptor inherited
+  during a concurrent fork could keep the lock held after normal lease teardown.
+  These leases now explicitly unlock;
+  live owners still reject conflicting requests immediately. The
+  [regression](src/helpers/locks.rs) holds a duplicate open during handoff.
+
+## Action and Screenshot Selectors (2026-11-19)
+
+- Resolved: website-only deployment of the `v2.4.4` catalog failed because
+  Worker tests required unreleased CSS guidance. Catalog tests now enforce the
+  wording; the Worker tests verify delivery of the supplied release content.
+- Resolved: `hide`/`remove` could report success for Playwright-only or
+  shadow-only targets without styling any matching element. The actions now
+  wait using native document CSS and add a rule to the document's inspector
+  stylesheet. Inline styles can be blocked by CSP; action rules in a page's
+  adopted stylesheet list disappeared when the page replaced that list.
+  Verified computed styles after a theme switch under strict CSP in the main
+  document and a cross-origin frame.
+  Frame `save.selector` also uses native CSS, as main-document
+  captures already did; `frame` itself still accepts action selectors.
+  The two `css_only_selectors_in_` Chromium regressions reproduce the original
+  failures and check the CSS-only boundary.
+- Resolved: timing out an action after `CSS.enable` could leave stylesheet
+  events on the scenario connection. Mask insertion now owns a separate CDP
+  connection. A Chromium fixture cancels a pending command after both domains
+  are enabled, changes a stylesheet, and checks the scenario event stream.
+
+## Link Styles (2026-11-18)
+
+- Resolved #18: snapshot and landing text links (breadcrumbs, back link, suite
+  names, footer, capture URLs, landing site links, Markdown) share default,
+  hover, and visited colors with an underline and pointer cursor, each at least
+  4.5:1 on its surfaces. The `text links show` browser test and `landing.spec.ts`
+  check colors, underline, and cursor on every converted link; `:visited` is
+  checked through its declared rule (see the test).
+- Resolved #19: desktop external links (About, deployed site URL, capture
+  Reference/Test URLs) use `design::ExternalLink` with the snapshot report's
+  link, hover, and visited colors; a URL turns visited only after it opened
+  successfully this session. The in-app `outdated` filter keeps neutral colors. Visited state is not
+  persisted. `external_links_open_` and the palette contrast test cover it; the
+  native rendering was not inspected in a screenshot.
+
+## Snapshot Frontend Tailwind Migration (2026-11-17)
+
+- Resolved: the snapshot frontend's React components now use Tailwind utilities
+  ([styling notes](frontend/README.md#styling)); `src/styles.css` dropped from
+  2,131 to about 455 lines and keeps only tokens, element defaults, and the
+  classes shared with the [Rust landing renderer](src/desktop/landing.rs) and
+  Markdown subheadings. Computed styles of every element matched the previous
+  dev build across 13 routes, five widths, both themes, and resting, hover,
+  focus, Settings, suite-menu, and Info states (only sub-pixel viewer margins,
+  which also vary between baseline runs, differ).
+- Not covered by the computed-style comparison: the landing status widget and
+  viewer interactions the harness does not open (panning, wipe drag, crosshair).
+  They were converted rule by rule and are covered by the browser tests.
+- Observed: `comparison images are centered without labels and oversized images
+  stay reachable` (desktop and mobile) and `image viewer drags three fitted lanes
+  together within their edges` (mobile) each failed once in a full run and passed
+  on reruns, before and after the migration, so they may be timing-sensitive.
+
+## Website Tailwind Adoption (2026-11-17)
+
+- Resolved: the website's components, layouts, and pages now use Tailwind CSS v4
+  utilities themed by the design tokens, with no `<style>` blocks
+  ([styling notes](website/README.md#styling)). Computed styles of every rendered
+  element matched the previous build on all nine routes, in light and dark, at
+  1280px and 390px, in resting, hover, focus, and open states, for offline and
+  release builds. Remaining differences were only equivalent serializations
+  (background position, repeated transition lists).
+- Open, pre-existing: the About page title renders at body size (16px). Its old
+  rule used `--text-xxl` and `--leading-xxl`, which tokens.css does not define,
+  so the size fell back to the inherited value. The conversion keeps that size
+  (`text-md`); choosing a display size is a design decision.
+- Not covered by the comparison: the blog post layout (no posts exist yet) and
+  the image viewer while open. Both were converted rule by rule.
+
+## Desktop Capture Results Refresh (2026-11-11)
+
+- Resolved: after a successful Test or Reference, Results could retain a pinned
+  report from an older run. Completion now drops the pins and follows the latest
+  default in the completed request's output folder; partial runs remain available
+  for explicit selection but do not replace the completed full-suite default.
+  While Results is hidden the refresh reads saved reports only, so skipped
+  comparisons are still generated only when Results is opened. GUI regressions
+  cover full Test selection, partial Reference fallback, failed/cancelled
+  retention, and hidden versus visible comparison generation.
+
+## Admin Deployment Details Review (2026-11-09)
+
+- Resolved in source: additional field names could amplify a bounded upstream
+  response into an oversized JSON response. The [admin feed](website/src/lib/admin-api.ts)
+  now serializes rows individually and enforces a 2 MiB UTF-8 output budget before
+  joining them. Regression tests cover amplification, Unicode/escaping, the exact
+  byte limit, and rejection one byte over with sanitized errors.
+- Resolved: [detail formatting](website/src/lib/admin-table.ts) preserves fractional
+  measurement suffixes and formats signed durations without changing core numeric
+  validation. Regression cases cover negative, tiny fractional, and large values.
+- Resolved: focus restoration falls back to search when a refreshed URL/timestamp
+  identity is ambiguous, rather than choosing an unrelated first row. Tests cover
+  duplicates, missing rows, reordered replacements, and null timestamps.
+
+## Unchanged Report Deployments (2026-11-06)
+
+- Resolved in source (GitHub issue #8): redeploying unchanged suites repeated all
+  local and upload work. On a synthetic 3-suite, 360-image workspace, preview
+  generation took about 4.4 s versus 0.5 s for copying and 0.45 s for hashing
+  the generated files. [Snapshot](src/snapshot/preview_cache.rs) now reuses previews of
+  byte-identical sources with the same thumbnail modes and build, so it stays
+  correct after an approval within the same run. The worker
+  [skips publication](src/desktop/deployment.rs) when the staged content and site
+  settings match the target's last confirmed deployment, and offers Deploy anyway.
+  The new `preview_cache` tests, plus `deployment_fingerprints_`,
+  `report_fingerprints_`, `unchanged_deployments_`, `skipped_deployments_`, and
+  the GUI test `skipped_deployment_reports_up_to_date_and_offers_deploy_anyway`,
+  cover this. A Cloudflare deploy that changed nothing still spent 56 s locally
+  in a debug build (213 MB, about five full hash passes) before skipping the
+  upload. An early `inputFingerprint` check now skips generation in milliseconds,
+  and the content fingerprint reads only unversioned files (14.5 s down to 16 ms).
+  `input_fingerprints_` and `early_checks_` cover it. No live provider deployment
+  was run after this change.
+- Resolved in source: Update deployments keep every unselected suite on the site.
+  They use the site-published `/_snapshot/deployment.json`, and the Deploy dialog
+  and suite list scale to many suites with counts, review, an Outdated filter, and
+  per-suite removal. The `site_state`, `incremental`, `preview`, `merged_staging`,
+  `kept_*`, and `deploy_dialog_summarizes` tests cover it. A mocked Netlify
+  end-to-end test covers update, keep, and remove. No live provider deployment was
+  run.
+- Open: concurrent deployments to one site are not detected (the last writer
+  wins). Sites without a state file regenerate kept suites from current local
+  results, which can publish newer runs than the site had. Azure updates re-upload
+  kept suites from local copies verified against the site's hashes and regenerate
+  only those whose copies are missing or differ (`whole_site_` tests cover it).
+- Resolved in source: incremental stash, staging, and local recovery could merge
+  distinct Windows 8.3 names and accept the wrong bytes. The `incremental_`
+  regressions cover literal short filenames and directories, shared capture logs,
+  and recovery without overwriting a different file.
+- Open: Cloudflare sets no total content budget, so reports upload without image
+  changes at any size and updates keep other suites by hash
+  (`sites_above_two_gibibytes_deploy_without_a_content_budget`; evidence and the
+  maintainers' agreement are in
+  [shared memory](.ai/memory/deployment-cloudflare.md)). A future Cloudflare size
+  limit has no known refusal contract, so none is detected. The budgeted path stays
+  in source for it, exercised only by tests that set a budget
+  ([deployment targets skill](.github/skills/deployment-targets/SKILL.md)). Known
+  gaps there (code review, 2026-11-13): a shortfall above every kept suite's
+  expected lossless saving brings them all back, skipping the spread at 85
+  (`suites_to_optimize`); the first, early spreading batch records no
+  `BudgetRetry::last_spread`, so the next batch starts from one suite; the cache is
+  pruned only when opened, so one deployment can exceed 4 GiB. A loopback test
+  now drives a refusal through retry, local reuse, and publication, but not
+  regeneration from missing local copies.
+- Resolved in the test-only Cloudflare budget path: a retry could publish
+  optimized files, then fail to restore the local report because it checked the
+  unoptimized files against the published hashes.
+- Resolved in source: recovery after a rejected deployment could replace a
+  regenerated shared log with stashed bytes. A mixed Cloudflare budget retry
+  could also install a local index naming a remote-only suite. The shared-log
+  and budget-retry regressions cover the local report after deployment returns.
+- Resolved in source: stale shared-log URLs could survive staging when the
+  provider hash already matched. All locally staged reports are now checked
+  together, and a reused suite cannot contribute files its report does not
+  reference. Local recovery preflights shared paths and attempts rollback if a
+  later index write fails. Incomplete rollback now reports the affected paths
+  and retains backups outside temporary staging.
+- Open: `live_create_update_and_delete_temporary_worker` fetches the published
+  assets once, right after publication and without the client's retries. A fresh
+  workers.dev hostname intermittently answers "unavailable" or stale bytes there
+  (1 of 4 runs on unmodified code, 2026-11-16), so a failure needs a rerun before it
+  is read as a regression. Cleanup was confirmed after each failure.
+- Resolved in source: Cloudflare uploads that need image optimization publish a
+  site state rewritten for the optimized files instead of none
+  (`optimized_uploads_publish_` covers it). Replace rebuilds every selected suite,
+  so kept-content errors that advise it no longer recur, and the suite list and
+  Deploy dialog compare suites by recorded inputs, so approvals without a new run
+  show as changed (`verification_matches_`, `recorded_inputs_decide_`,
+  `suite_statuses_follow_recorded_inputs`). No live provider deployment was run.
+- Open: generating fewer suites still prunes the others' published previews, so
+  generating them again regenerates them in full. This happens when deselecting a
+  suite, alternating suite sets across targets that share an output, and on every
+  Netlify or Cloudflare update for the suites it keeps. The preview index keeps
+  their entries while their results remain (`generations_of_other_suites_keep_`),
+  which only helps once the files are back, as Azure updates put them.
+- Open: publication records are local to the workspace. A site changed from
+  another workspace or machine can be reported as up to date when its state cannot
+  be read (no URL, unreachable, or never published with one from here); Deploy
+  anyway is the recovery. A readable site that no longer serves the state published
+  there is published again (`SiteContent::Differs`), and a skip its own state
+  confirms updates the local records. Azure still uploads the full package whenever anything changed.
+- Open: deployment settings reject unknown fields, so an older desktop build
+  cannot load settings that already contain `siteFingerprint`.
+
 ## Release Cache Runtime Isolation (2026-11-05)
 
 - Resolved in source: manual Windows builds could seed the tagged static-runtime
@@ -188,10 +419,10 @@ are historical evidence, not open implementation tasks.
   missing from captures unless `bypassCsp: true`. Image simplification is
   unaffected: its filter uses CSSOM and an adopted constructed stylesheet.
 - Both elements reach only the main document of the captured page (after each
-  navigation and `switchTab`), never iframes, although the
-  [scenario docs](docs/create-scenario.md), schema descriptions, and the MCP
-  [recipes](src/mcp/guides/recipes.md) and [actions](src/mcp/guides/actions.md)
-  guides say the selector lists apply to every document.
+  navigation and `switchTab`), never iframes. This limitation affects configured
+  lists, not action-level `hide` and `remove`. The [scenario docs](docs/create-scenario.md),
+  schema descriptions, and [MCP recipes](src/mcp/guides/recipes.md) now
+  distinguish those cases.
 - Verified on 2026-10-26 with a temporary loopback probe: under
   `default-src 'self'; style-src 'self'` both `<style>` elements were present but
   no rule applied (computed visibility, display, and caret color unchanged); with
@@ -413,6 +644,26 @@ are historical evidence, not open implementation tasks.
   bit-exact JSON round trips, extreme positive values, legacy metadata, and native
   and browser display regressions cover the new behavior.
 
+## GPUI Kit 0.10.0 Upgrade (2026-11-20)
+
+- Resolved: Kit 0.10 toolbars switched to `min_h_12`, so padding-free toolbars using
+  `h_auto` grew 16px and clipped the compact [Git](src/desktop/ui/git/view.rs) comparison
+  rows; `ContentHeight` restores content sizing. Both Git layout tests failed before it.
+- Resolved: the [Deploy dialog](src/desktop/ui/deployment.rs) body now really scrolls in
+  0.10, and its always-visible scrollbar covered the Cloudflare options button; a
+  trailing gutter fixes it. `cloudflare_target_fields_save_` failed before the fix.
+- Resolved: GUI fixtures saw 0.10's still-mounted closing dialogs as the next dialog;
+  fixtures now use reduced motion. Static-only `KeyBinding::new` and the `ScrollEvent`
+  rename were adopted, and smart Home uses the new direction-aware selection API.
+- Open (Kit 0.10): a pointer click on a stock [Capture Log](src/desktop/ui/reports/log.rs)
+  source tab selects without focusing it, because Kit's `Tab` stops mouse-down propagation
+  before GPUI's focus-on-click listener runs and keeps its focus handles private. Keyboard
+  entry (Tab, arrows, Enter/Space) works and `results_capture_log_view_` covers it; native
+  smoke focuses the tab through UIA. The updated
+  [default flow](ci/desktop-smoke/flows/default.ps1) is not yet run natively.
+- Open: `ToolbarFocus` stays because Kit 0.10 toolbars move focus on Ctrl/Alt arrows
+  (`toolbar_dropdown_preserves_popup_and_modified_arrow_keys` fails without it).
+
 ## GPUI Kit 0.8.0 Upgrade (2026-10-21)
 
 - Resolved: numeric Fields and Source font-size spinners had unnamed SpinButton
@@ -438,6 +689,20 @@ are historical evidence, not open implementation tasks.
 
 ## Source Editor Review (2026-10-19)
 
+- Resolved (2026-11-19): Ctrl+C/Ctrl+X did nothing without a Source selection
+  (Kit copies only selected text), and Ctrl+V always pasted inline. When no cursor
+  selects text, [Source](src/desktop/ui/source.rs) now copies/cuts the active line
+  with clipboard metadata, and pasting that line inserts it above the caret's line;
+  any selected cursor keeps Kit's native copy. `source_line_clipboard_` native tests
+  failed before the fix, including the additional-cursor selection case.
+- Resolved (2026-11-19, PR #44 review): cutting the last Source line removed the line
+  ending before it, dropping the final newline and making Ctrl+X, Ctrl+V reorder
+  lines. Cut now keeps that ending; `source_line_clipboard_cut_` and the native
+  LF/CRLF/trailing-line cut-paste checks failed before the fix.
+- Known limit: Kit 0.10 exposes only the active cursor. Line copy/cut/paste with
+  several empty cursors acts on the active one, and smart Home keeps only the active
+  cursor (`source_line_navigation_` failed without that). Kit 0.10's direction-aware
+  selection API resolved the earlier reversed Shift+Home multi-cursor limit.
 - Resolved: [Source line commands](src/desktop/ui/source.rs) classified Unicode
   whitespace inconsistently, so uncommenting could slice a UTF-8 character or
   delete a form feed. Commenting and indentation now share ASCII-only indentation
@@ -723,9 +988,26 @@ are historical evidence, not open implementation tasks.
 
 ## Image Viewer Parity (2026-10-13)
 
+- Desktop Results and snapshot reports now center toolbar/keyboard zoom on the
+  visible lanes. Snapshot reports handle direct touchscreen pan and pinch;
+  native Results uses toolkit pinch and pan events (precision touchpads on Windows).
+- Resolved (2026-11-25): Wipe follows the pointer between whole-percent slider
+  stops at 25× in both viewers. Legacy error artwork, including file-backed Diff
+  images, no longer receives pixel sampling or grid lines. Rendering is separate
+  from capture status and approval. Unqualified legacy errors do not mark a
+  valid peer as artwork. Slider endpoints commit even after fractional hover;
+  desktop keyboard steps, Overlay accessibility and rendered opacity agree. A
+  legacy Diff alias inherits the failed Test's artwork within its own capture,
+  including Windows case variants. The native Diff retains file actions when
+  showing marked Test artwork, but it has no crosshair coordinates. Windows DOS
+  aliases resolve to the long name for marker lookup and publication; an output
+  alias collision leaves the prior report readable, with the original spelling
+  and bytes. Fresh snapshots, deployment staging and optimizer copies place
+  literal short filenames and suite directories before long siblings. Deployment protects flagged
+  images even without a capture-level error.
 - Resolved in source: desktop lacked wipe/overlay; the web viewer lacked drag-pan,
   fit-to-window, pointer-anchored zoom, and scoped image keyboard controls. Both
-  now offer six comparison modes, no-upscale fits, actual size, 25-800% zoom steps,
+  now offer six comparison modes, no-upscale fits, actual size, 25–10000% zoom steps,
   pan, modifier-wheel zoom, and double-click. Ordinary scrolling remains native.
 - [Native tests](src/desktop/ui/reports.rs) cover blend controls and unavailable
   sources; [six-mode checks](src/desktop/ui/tests.rs) cover fit, pan, and anchoring.
@@ -894,6 +1176,9 @@ are historical evidence, not open implementation tasks.
 
 ## Native Smoke Clipboard Restoration (2026-10-08)
 
+- Unsupported clipboard formats can still block the default run by design.
+  For a disposable clipboard, `-OverwriteClipboard` skips the original snapshot
+  and clears test data at exit; it does not change the default backup policy.
 - Resolved on 2026-10-17: the runner now materializes an owned clipboard backup
   before any test mutation and restores it in the outer `finally`, including
   initialization and flow failures. Text, mutable arrays, and streams no longer

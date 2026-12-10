@@ -1,6 +1,6 @@
 # Cloudflare Deployment
 
-Verified: 2026-09-30
+Verified: 2026-11-16
 
 - [CloudflareClient](../../src/desktop/deployment/cloudflare.rs) uses Workers Static
   Assets directly: MIME-aware manifest, missing-content raw/Base64 uploads,
@@ -19,11 +19,14 @@ Verified: 2026-09-30
 - Header/redirect files are API metadata, not public assets. The manifest excludes
   Azure configuration and `.gitignore`. Both Cloudflare and Netlify call the shared
   Azure access-policy guard before contacting their APIs.
-- Client limits: 25 MiB per file, 100,000 paths, 2 GiB raw content, 32 MiB manifest,
-  8 MiB responses, a shared 50 MiB raw upload budget, and a 55-minute deadline. The
-  provider enforces Free's 20,000-file allowance. Over-budget reports use the
-  [shared optimizer](../../src/desktop/deployment/optimization.rs) on validated
-  public assets only; excluded files and policies do not consume the budget.
+- Client limits: 25 MiB per file, 100,000 paths, 32 MiB manifest, 8 MiB responses,
+  a shared 50 MiB raw upload budget, and a 55-minute deadline. The provider enforces
+  Free's 20,000-file allowance. Cloudflare documents no total asset size limit and
+  accepted live deployments of 2.3 GB, 3.9 GB, and 10 GB (2026-11-13), so the former
+  2 GiB cap was lifted with the maintainers' agreement: `content_budget()` is `None`
+  outside tests and reports upload without image changes. The budgeted path stays for a future limit: over-budget
+  reports use the [shared optimizer](../../src/desktop/deployment/optimization.rs)
+  on validated public assets only; excluded files and policies do not consume it.
   Per-file limits are still checked before optimization. Rebuilt hashes describe
   optimized bytes, and the temporary copy survives uploads and public verification.
   PNG optimization is lossless first, with guarded palette reduction if needed;
@@ -53,6 +56,26 @@ Verified: 2026-09-30
   changed-content update, cached redeployment, exact public bytes/MIME (including
   WebVTT and unknown-header omission), and confirmed deletion. It never targets
   a configured Worker and cleans up after verification errors.
+- Hardening ported from the sibling `tuyen-cli` Workers deploy (2026-11-16):
+  Base64 hashing in 3072-byte chunks (no second copy of each asset), jittered
+  retry backoff, upload progress by completion count (throttled for per-asset
+  uploads), one `compile_exclusion` for every exclusion glob (`private/` and
+  `/private` used to compile but never match; backslashes, `.`/`..`/empty segments
+  and drive-qualified `C:/...` still can't match, so they are rejected), and
+  `error_chain` causes in API errors (kept as raw text because `serde_json::Value`
+  fails past 128 levels, which discarded the confirmed 403; verified against a
+  100,000-deep chain; top-level messages are listed before causes so a long cause
+  cannot displace them). Live-checked: a missing Worker is HTTP 404/code 10007 on both the legacy
+  `workers/scripts/{name}/subdomain` and the newer `workers/workers/{name}`
+  endpoints, and the `Cloudflare-Workers-Script-Api-Date` header changed nothing
+  observable, so it was not adopted. Not ported: Individual Workers Editor token
+  fallback (403/10000 then `GET workers/workers/{name}`), custom-domain URL
+  discovery, `.assetsignore` variants and wrangler-config exclusions (only
+  generated report trees are staged), and the upload-time file-identity check
+  (hash revalidation covers it).
+- The temporary-Worker live test is intermittently flaky on a fresh workers.dev
+  hostname ("Published test asset is unavailable" or stale bytes), also on code
+  without these changes (1 of 4 runs, 2026-11-16): its own fetches have no retries.
 - Access (verified 2026-10-20): `credentials: "omit"` stripped `CF_Authorization`
   from same-origin report JSON, so Access redirected it to its cross-origin sign-in
   (a browser CORS error) while `crossorigin` HTML/JS still loaded.

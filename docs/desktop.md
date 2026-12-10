@@ -24,7 +24,7 @@ Omit the workspace argument to use the native folder picker. The default
 `cargo build` and `cargo run -- test` remain CLI-only. Feature `desktop` builds
 headless models; `gui` adds native widgets; `gui-tests` adds UI instrumentation.
 
-The native UI pins GPUI Kit 0.8.0 through the single optional `gpui-kit`
+The native UI pins GPUI Kit 0.10.0 through the single optional `gpui-kit`
 dependency. Production windows and native test fixtures use
 `gpui_kit::open_window`; its Base root owns dialog, sheet and notification
 layers. Application close, cancellation and unsaved-document guards remain
@@ -96,6 +96,13 @@ entry. Uninstall removes both executables, the license files, shortcuts,
 context-menu entries, and only the PATH entry owned by setup; pre-existing entries
 and later PATH edits are
 preserved. Workspaces and desktop preferences survive updates and uninstall.
+Setup's **Privacy** task keeps anonymous analytics on; unchecking it creates
+`%LOCALAPPDATA%\regressify\analytics-disabled`, and checking it again removes that
+file. The marker is the only stored choice, so interactive setup starts from it
+(checked when absent) rather than from a remembered task, and silent setup, including
+in-app updates, never removes it. Pass `/MERGETASKS=!analytics` to opt out during a
+silent install. Uninstall removes the marker. See [Deploy reports](#deploy-reports)
+for what is tracked.
 Both release executables link the MSVC runtime statically.
 
 Setup is a bootstrapper, not an embedded copy of the binaries. It downloads the
@@ -262,6 +269,8 @@ The script installs into `~/.local/bin`, stores licenses under
 `~/.local/share/regressify`, and attempts Chromium preparation. Set
 `REGRESSIFY_INSTALL_DIR`, `REGRESSIFY_SHARE_DIR`, `REGRESSIFY_CLI_ONLY=1`, or
 `REGRESSIFY_SKIP_CHROMIUM=1` before invoking it to customize those choices.
+Pass `DO_NOT_TRACK=1` to `sh` (not to `curl`) to record the analytics opt-out;
+later runs without it keep an existing opt-out.
 Both macOS architectures and Linux x64 glibc have CLI and desktop binaries.
 Musl distributions and Linux ARM64 are not supported by prebuilt releases; the
 installer rejects them before downloading or changing files. Linux desktop still requires compatible
@@ -650,19 +659,47 @@ and unsafe URLs do not create this event.
 
 Tracking is anonymous, with person profiles and GeoIP enrichment disabled.
 Deployment tokens, workspace paths, target names, and report contents are not
-event properties. Delivery is silent and best effort, with one attempt and a
-two-second deadline; tracking failures do not change the deployment result or
-appear in the UI. Set `DO_NOT_TRACK=1` in the application's environment before
-launch to disable tracking. The [shared analytics API](../src/analytics.rs) also
-serves future CLI and desktop events, automatically naming them
-`regressify_[object]_[verb]`.
+event properties. Deployment waits only for a local queue write, not the network.
+The CLI and Desktop share a per-user queue in `regressify/analytics` under the
+OS local data directory, outside workspaces and reports. It keeps the newest 100
+events; records 30 days old expire the next time the queue is used.
+
+While Regressify runs, a background sender removes acknowledged events. Network
+errors, HTTP 408, 429, and 5xx are retried with backoff: up to three attempts per
+round, 30 seconds per request, then a five-minute pause for that event. Other HTTP
+rejections discard only the rejected event. Closing the app leaves unfinished work
+for the next CLI or Desktop launch; it does not leave a helper process running.
+Replays use the original event ID and timestamp. If the system clock moves behind
+that timestamp, the sender waits without counting a failed attempt. Delivery is silent and best effort:
+tracking failures do not change the deployment result or appear in the UI.
+
+To opt out, uncheck **Send anonymous usage data to help improve Regressify** during
+Windows setup or later in **Help > About**, install on macOS/Linux with
+`curl -fsSL https://regressify.eshn.dev/install.sh | DO_NOT_TRACK=1 sh`, or set
+`DO_NOT_TRACK=1` in the application's environment before launch. Installers and
+About record the choice as an empty `regressify/analytics-disabled` file beside the
+queue (`%LOCALAPPDATA%`, `~/Library/Application Support`, or
+`$XDG_DATA_HOME`/`~/.local/share`). While it exists, or with `DO_NOT_TRACK=1`, the
+CLI and Desktop collect and deliver nothing, and each launch deletes pending events;
+unchecking About deletes them immediately. A delivery already in flight may finish;
+an event merely selected from the queue cannot start delivery after the purge. Both
+enqueue and dispatch recheck the marker under the queue lock, so even if deleting
+pending events fails, a running sender keeps them unsent and retries the purge. About
+rereads the file each time it opens and writes it off the UI thread; a failed write
+restores the checkbox and explains the error below it. With `DO_NOT_TRACK=1`, the
+checkbox is unchecked and disabled. Opting out is forward-only: events PostHog already
+received stay, since anonymous IDs cannot be traced back to the user who opted out,
+and the app never contacts a server to delete them. Site removal from those
+statistics is a manual maintainer action on request. Launching does not collect a launch event. New
+event types can use the same [capture API](../src/analytics.rs) and
+`regressify_[object]_[verb]` namespace.
 
 In **Runs**, **Open Site** appears beside **Open Report** in the toolbar and on
 each published suite's row. It opens the most recently deployed site containing
 that suite at `/suites/<suite-id>`. With multiple suites selected, the toolbar
 opens the newest site containing all of them. Publication membership survives
-restarts and other runs; redeploying a subset replaces the previous membership
-for that site. Failed or cancelled deployments preserve it. Destination changes,
+restarts and other runs. It lists every suite the site serves after a deployment,
+including suites an update kept; replacing the site replaces it. Failed or cancelled deployments preserve it. Destination changes,
 target removal, or successful private publication remove the affected links.
 Older saved URLs without suite membership remain available in the deployment
 dialog and gain suite-specific links after the next successful report deployment.
@@ -711,7 +748,11 @@ The Cloudflare asset-settings control saves HTML handling, not-found handling,
 compatibility date, and excluded paths with each target. Defaults are
 `auto-trailing-slash`, `none`, and `2026-09-25`, with no extra exclusions.
 Excluded paths are an app-relative JSON array of globs, such as
-`["debug/**", "*.map"]`; matching directories are pruned. Keep required report
+`["debug/**", "*.map"]`; matching directories are pruned. A leading `./` or `/` and
+a trailing `/` are ignored, so `private/` and `/private` exclude the `private`
+directory. Backslashes, empty, `.`, or `..` segments, and drive-qualified paths such as
+`C:/report/private` cannot match report paths, so they are rejected instead of silently
+publishing the files. Keep required report
 JSON, images, scripts, and `index.html` included. Private environment files,
 `.dev.vars` variants, `.git`, `.wrangler`, and `node_modules` are always excluded.
 An unsupported `.assetsignore` file or included Pages `_worker.js` code causes
@@ -737,11 +778,55 @@ tokens and does not delete the hosted site. Targets created with the old environ
 their names and Azure environments; edit each target and enter its token once
 to enable deployment.
 
-At least one suite must be selected. When only a subset is selected, the dialog
-lists it and requires explicit confirmation that excluding the other suites is
-intentional. Individual scenario selections do not narrow deployment: the full
-latest report of each selected suite is published. Unsaved changes use the normal
-Save/Cancel guard, and a changed suite catalog requires selection review again.
+Report deployments have two modes:
+
+- **Update selected suites, keep the others on the site** (default) publishes the
+  selected suites and leaves every other suite the site serves untouched, including
+  suites whose local results were cleaned up.
+- **Replace the whole site with the selection** makes the site exactly the selected
+  suites. When that removes suites, the dialog shows how many in red and requires
+  the confirmation checkbox.
+
+The dialog summarizes the change in counts that stay readable for any number of
+suites: suites to update (changed locally since they were published, or every
+selected suite when replacing), add (not on the site), and skip (no changes), plus
+the suites kept on the site. When updating
+on Netlify or Cloudflare, a selected suite whose output files are unchanged since
+this workspace published it, and which the site still serves exactly as published,
+is kept by hash rather than regenerated, staged, and hashed again; the deployment
+log lists these suites. Replace rebuilds every selected suite, so it is also the
+way to start over when a kept copy cannot be used.
+Each count (Update, Add, Skip, Remove, Kept) is a button that lists that group's
+suites by display name, one group at a time, in a list of at most six rows that
+scrolls for longer groups; groups of more than eight suites add a search field and
+a "Showing X of Y" count. The dialog body has a bounded height and scrolls, so its
+buttons stay in the window. Suites on the site that no longer exist in the workspace
+are counted separately and can be removed from the Kept list. Suites this workspace published are compared by their
+recorded inputs, exactly as the deployment compares them; others (published from
+another machine or before records existed) compare run IDs. Individual scenario selections do not narrow
+deployment: the full latest report of each selected suite is published. Unsaved
+changes use the normal Save/Cancel guard, and a changed suite catalog requires
+selection review again.
+
+Below its title, the **Test suites** list names the site its statuses describe
+(**Site: _target_**, which opens Deploy to choose another target) with how many
+suites are deployed there and, when some are, a link to the outdated ones. Each
+suite's second line adds its deployment status in words after its run result:
+**Deployed** (unchanged locally since it was published), **Newer than site**
+(local results changed, including an approval without a new run), or **Not
+deployed**. Statuses are compared again after each run, approval, or cleanup,
+without reading the site. Nothing is shown while the site's suites
+are unknown. The **Outdated** filter and the header link show only suites with
+newer local results, and **All** selects the suites the current filter and search
+show, so filtering by Outdated and pressing All selects every outdated suite. Right-click a published suite and choose **Remove from site: *target*...** to open
+the Deploy dialog for removing just that suite while keeping the others. When the
+right-clicked suite is selected, the item reads **Remove *N* selected suites from
+site: *target*...** and removes every selected suite the site serves; selected
+suites that are not deployed are ignored. The dialog refuses a removal that would
+leave the site empty. For a removal alone, its button reads **Remove *N***. The list
+uses the last state published from this workspace; the site itself is read when
+the Deploy dialog opens, when its target changes, with its refresh button, and
+after each deployment, never in the background.
 
 Deploy validates the token, runs the bundled `snapshot` command for the selected
 suites, and stages the snapshot entry page, versioned JSON, referenced images,
@@ -754,7 +839,109 @@ Snapshot generation also creates fast, deterministic small PNG previews for suit
 browsing. Staging includes those versioned preview dependencies alongside original
 images; comparison and downloads retain full resolution. Preview generation does
 not resize source captures or run expensive image optimization. Repeating it with
-identical inputs produces identical preview bytes and cache versions.
+identical inputs produces identical preview bytes and cache versions. Images whose
+bytes did not change since the previous snapshot reuse their published previews
+instead of being decoded again; see [snapshot preview reuse](commands.md#snapshot-site).
+
+### Site State and Unchanged Deployments
+
+Every report deployment publishes `/_snapshot/deployment.json` with the site. It
+lists each suite the site serves with its summary, capture run, and files, and the
+hash each provider knows each file by. It holds only what the site already exposes:
+suite IDs, paths, hashes, sizes, run IDs, counts, and versions, never workspace
+paths, target names, or credentials. It is served with `Cache-Control: no-cache`,
+and Regressify reads it with a unique query. Because it is published together with
+the reports, it always describes the live site, including Netlify rollbacks and
+deployments from other machines.
+
+An update reads that file first and keeps the other suites without needing their
+local files: Netlify and Cloudflare receive the kept files by hash and upload only
+the selected suites' new content. Azure Static Web Apps accepts only complete
+packages, so an update there re-uploads the suites it keeps (unselected suites, and
+selected ones unchanged since this workspace published them) from this workspace's
+last generated report instead of rebuilding them. Every reused file is checked
+against the size and SHA-256 hash the site state records, before generation; a
+suite whose local copy is missing, different, or cannot be stashed is regenerated from local results,
+and an update fails with a request to replace the site when those are missing.
+After generation, Regressify fills in missing reused files even if deployment failed.
+If staging finished, it checks the local files against their hashes **before**
+any upload optimization; otherwise it uses the hashes checked when it stashed them.
+If an existing file has newer contents or its name resolves to another file,
+recovery warns rather than overwriting it. The local report index is replaced
+only when all suites it would list can be verified locally. A suite kept only
+on the remote site does not become a broken link in the local report. If a shared
+file cannot be replaced, recovery attempts to roll back earlier replacements.
+If a restore fails, its diagnostic names the backup directory retained in the
+local report output, outside temporary deployment staging.
+Sites published before site
+states existed are read from their report manifest and also regenerate kept suites
+from local results. When the site cannot be read (network failure, private site,
+or an access gateway), the last state published from this workspace is used with a
+warning; without one, only Replace is possible. If that saved state is damaged or
+was written by another Regressify version, Update stops and asks for Replace, which
+does not need it. A site this workspace published to
+(including private Cloudflare Workers without a URL) that now serves no report, or
+whose suites are unknown, is never treated as empty: Replace requires confirmation
+there, and the dialog's counts only use a site read for the dialog's own target.
+Deploy waits until the site has been read, even when a saved state is shown
+meanwhile. Updates cannot remove every suite
+from a site, nor keep a suite beside a selected one whose ID differs only in letter
+case (a suite renamed from `shop` to `Shop`): remove the old suite in the same update
+or replace the site. A site whose report data format differs from this Regressify must
+be replaced. Two people deploying to one site at the same moment are not detected;
+the later deployment wins. Cloudflare sets no total size budget (see its limits
+below), so an update keeps the other suites by hash at any site size and uploads the
+generated suites without image changes.
+
+Each selected suite is also compared on its own. After a deployment, Regressify
+records, beside the target settings, each published suite's output file metadata
+(as in step 1 below) together with a digest of the suite exactly as the site serves
+it. These records hold machine-local file times and are never published. A later
+Netlify or Cloudflare update keeps a selected suite whose metadata matches and
+which the site still serves with the same digest, so only changed suites are
+generated and uploaded. A suite republished from elsewhere, an approval, or a new
+run regenerates it. Records start with the first deployment after upgrading, are
+ignored when unreadable, and are forgotten with the target's destination. Azure
+re-uploads unchanged suites from verified local copies instead. Replace and
+**Deploy anyway** regenerate every selected suite.
+
+Deploy recognizes unchanged sites in two steps, so nothing is uploaded when the
+target already serves the same reports:
+
+1. Before generating anything, it compares the selected suites' output files (paths,
+   sizes, and modification times), the report title/heading/subheading, the
+   Regressify build, and the target's site settings with the inputs recorded for
+   the target's last successful deployment. A match skips report generation,
+   staging, and upload; this check takes milliseconds.
+1. Otherwise it generates and stages the reports and compares the staged site with
+   the last deployment, ignoring generation timestamps. This catches changed inputs
+   that produce the same reports, such as an identical rerun, and remembers those
+   inputs for the next early check.
+
+Target settings that shape the hosted site are part of both comparisons: provider,
+Azure environment, Netlify site, and Cloudflare account, Worker, routing, HTML
+handling, compatibility date, and exclusions. When the site can be read, its own
+state decides: a site that no longer serves what this workspace published there
+(a deleted site, another page, an older report, or a damaged state) is published
+again rather than reported up to date. When nothing changed, Activity reports
+**Site already up to date**, keeps **Open Site**, and offers **Deploy anyway**.
+Deploy anyway repeats the same target and suites and publishes without either
+comparison, for example after the site was changed from another workspace or
+machine, which this workspace cannot detect. Any approval, run, metadata edit, or
+retention cleanup in a selected suite counts as a change, even if it restores
+identical bytes; the content comparison then decides. Capture log journals in
+`_diagnostics` are final once their run completes and are not compared.
+
+A skipped deployment does not change the saved URL, suite links, or analytics.
+The first deployment after upgrading, the first deployment to a target, and the
+first deployment after any failed, stopped, or interrupted attempt always publish:
+the recorded content is forgotten before each upload starts, so even an app crash
+cannot leave a stale match, while Open Site links are kept. Destination changes and
+landing-page deployments to the target also forget it. If the target was edited
+or removed after the deployment was prepared, including before **Deploy anyway**,
+the deployment stops before uploading; open Deploy again. Netlify and Cloudflare
+already upload only new file contents when something changed; Azure Static Web Apps
+has no partial upload, so any change still uploads the whole staged report there.
 
 Deployment staging, optimization copies, and upload packages stay inside an
 operation-owned `.staging` container under the selected output folder. Removal
@@ -795,27 +982,34 @@ Deployment budgets are 250 MiB for Free and 500 MiB for Standard per environment
 not the ZIP size. An unrecognized tier is logged and conservatively uses the Free
 budget. Reports already within budget are uploaded without image changes.
 
-Oversized Azure and Cloudflare reports use the same image optimizer, only in a
-separate OS-temporary directory. Cloudflare uses a 2 GiB budget for selected public
-assets; excluded files and hosting policies do not count toward that budget.
+Oversized Azure reports are optimized in a separate OS-temporary directory. Every
+update optimizes the whole package again, so results are kept in the desktop app's
+local cache folder (on Windows,
+`%LOCALAPPDATA%\Regressify\Regressify Desktop\cache\image-optimization`), up to
+4 GiB with the least recently used removed first, and reused by later deployments;
+the folder can be deleted at any time.
 Local screenshots, references, report metadata, and files used by future
-comparisons are never overwritten. Lossless PNG recompression comes first. If
+comparisons are never overwritten. Lossless PNG recompression comes first, a few
+images at a time. If
 more savings are needed, perceptual palette reduction tries progressively lower
 quality floors for passed comparisons (99 down to 50), then failed Reference/Test
 images (99 down to 80). Larger images are tried first at each quality level;
 processing stops when the report fits, with a higher-quality search for the last
 image when possible. Every attempt starts from the original, and replacements
 are kept only if smaller. Dimensions, transparency support, and test results
-remain intact; failed diff images, error placeholders, and generated previews stay lossless. Any changed
+remain intact; diff images, error placeholders (including those identified only by
+the snapshot's image-role flags), and generated previews stay lossless. Any changed
 image bytes receive a new `?v=...` value from `get_asset_version`, and suite JSON
 plus the entry manifest receive updated versions as well. Filenames remain stable,
-and only the temporary staging copy is rewritten.
+and only the temporary staging copy is rewritten. On Windows, the deployment
+staging and optimization copies create literal short names before long siblings
+at each directory level. This copy order does not change compression priority.
 The deployment log reports the budget, savings, reduced images, and skipped
 images. If the report cannot fit within these safeguards, deployment stops before
 upload with sizes and recovery steps. Choose fewer suites or a larger plan;
 Azure may also reject a fitting report if other environments exhaust total app
-storage. Optimization shares each provider's deployment deadline and does not
-affect Netlify.
+storage. Optimization shares the deployment deadline; Netlify and Cloudflare
+reports are uploaded without image changes.
 
 Netlify verifies site access, hashes the staged files, and creates an asynchronous
 file-digest deployment; it does not build or upload a ZIP. The manifest includes
@@ -872,13 +1066,12 @@ Stop cancels local work, not a publication already accepted by Cloudflare.
 
 Cloudflare limits individual files to 25 MiB, including screenshots. Free accounts
 allow 20,000 files per Worker version; Paid accounts allow 100,000. The client
-checks the per-file limit, caps content at 2 GiB and 100,000 paths, and lets the
-manifest API enforce the account's file-count allowance. Reports above the total
-content budget use the shared image optimizer before any API request; asset hashes
-and sizes are rebuilt from the optimized copy, which stays available through
-upload and public verification. Reports already within budget are unchanged.
+checks the per-file limit and 100,000 paths, and lets the manifest API enforce the
+account's file-count allowance. Cloudflare documents no limit on a Worker's total
+asset size and accepted live deployments of up to 10 GB (2026-11-13), so reports
+are uploaded without image changes at any size.
 Manifests and API responses are bounded to 32 MiB and 8 MiB respectively. Individual
-files above 25 MiB still fail before optimization; they are never uploaded to R2.
+files above 25 MiB fail before any API request; they are never uploaded to R2.
 Deploy fewer suites or reduce capture sizes when needed. Azure access restrictions
 are rejected before any Cloudflare API request instead of silently publishing
 unprotected reports.
@@ -924,8 +1117,10 @@ not public files. With HTML normalization enabled, it translates
 `/suites/* /index.html 200` to `/suites/* / 200` because Workers rejects the former
 as a canonical-HTML redirect loop. With HTML handling set to `none`, the original
 `index.html` rewrite is retained. Default not-found handling keeps missing
-`/_snapshot/*` assets as real 404s. HTML and `/_snapshot/status.json` revalidate;
-versioned assets use immutable one-year caching. Versioned resource URLs include
+`/_snapshot/*` assets as real 404s. HTML, every `/suites/*` report route (including
+capture routes ending in `.png`), `/_snapshot/status.json`, and the deployment state
+revalidate; versioned assets under `/_snapshot/assets/`, `/_snapshot/data/`, and
+`/_snapshot/images/` use immutable one-year caching. Versioned resource URLs include
 `?v=...`; any additional CDN must include that parameter
 in its cache key. Stable origin files contain only the current report version.
 These directives ask search engines not to index reports, but do not restrict
@@ -1750,20 +1945,47 @@ Each command is one document undo step. They also work on invalid drafts without
 bypassing save validation. Comment toggling uses YAML `#` comments and is disabled
 for strict JSON. Effective, logs, and Git diffs remain read-only.
 
-| Shortcut                      | Source Operation                                                      |
-| ----------------------------- | --------------------------------------------------------------------- |
-| Ctrl+/                        | Toggle YAML line comments                                             |
-| Tab / Shift+Tab               | Indent / outdent selected lines; Tab accepts an open suggestion first |
-| Ctrl+] / Ctrl+[               | Indent / outdent the current or selected lines                        |
-| Alt+Up / Alt+Down             | Move lines up / down                                                  |
-| Shift+Alt+Up / Shift+Alt+Down | Duplicate lines above / below                                         |
-| Ctrl+Shift+K                  | Delete lines                                                          |
-| Ctrl+Z / Ctrl+Shift+Z         | Undo / redo source edits                                              |
+| Shortcut                       | Source Operation                                                      |
+| ------------------------------ | --------------------------------------------------------------------- |
+| Ctrl+/                         | Toggle YAML line comments                                             |
+| Tab / Shift+Tab                | Indent / outdent selected lines; Tab accepts an open suggestion first |
+| Ctrl+] / Ctrl+[                | Indent / outdent the current or selected lines                        |
+| Alt+Up / Alt+Down              | Move lines up / down                                                  |
+| Shift+Alt+Up / Shift+Alt+Down  | Duplicate lines above / below                                         |
+| Ctrl+Shift+K                   | Delete lines                                                          |
+| Ctrl+Enter / Ctrl+Shift+Enter  | Insert an empty line below / above without splitting the current line |
+| Ctrl+L                         | Select the current line; repeat to extend the selection by a line     |
+| Home / Shift+Home              | Move / select to the first non-blank character, then the line start   |
+| Ctrl+C / Ctrl+X (no selection) | Copy / cut the whole current line, including its line ending          |
+| Ctrl+V (after a line copy)     | Paste the copied line above the current line                          |
+| Ctrl+Z / Ctrl+Shift+Z          | Undo / redo source edits                                              |
 
-On macOS, use Cmd instead of Ctrl and Option instead of Alt for these shortcuts.
-Ctrl+Y also redoes source edits on Windows and Linux. Clipboard, text selection,
-navigation, and Find/Replace retain the editor's native behavior. Line shortcuts
-do not act on the source while a search box or another input has focus.
+On macOS, use Cmd instead of Ctrl and Option instead of Alt for these shortcuts;
+Cmd+Left and Ctrl+A also act as Home. Ctrl+Y also redoes source edits on Windows
+and Linux.
+
+Ctrl+Enter and Ctrl+Shift+Enter work from the caret's line, not the whole selection,
+and leave the caret on the new line. A line below is indented as Enter at the end of
+the line would indent it: it adopts a deeper following line, or adds one level after
+`{`, `[`, or `(`. A line above is Enter at the end of the previous line, so it takes
+that line's indentation; on the first line it reuses the current indentation. Home
+alternates between the first non-blank character and the line start; on a blank
+line, or a later row of a wrapped line, it goes to that line's or row's start. When
+Home steps over indentation it keeps only the active cursor; otherwise every cursor
+moves natively. Ctrl+L
+selects whole lines, so a following Ctrl+C or Ctrl+X takes them with their line
+endings.
+
+Like VS Code, copying or cutting when no cursor selects text takes the active
+caret's whole line; an unterminated last line gets a line ending so it pastes as a
+line. Unlike VS Code and Delete Lines, cutting the last line keeps the line ending
+before it, so the file's final newline survives and pasting keeps the line order.
+Pasting that line with nothing selected inserts it above the caret's line and
+keeps the caret on its text; pasting over a selection replaces the selection. Text
+copied from a selection or another application pastes inline. Copying an empty
+document leaves the clipboard unchanged. Other selection commands, arrow-key
+navigation, and Find/Replace retain the editor's native behavior. Line shortcuts do
+not act on the source while a search box or another input has focus.
 
 Source shortcuts, toolbar Undo/Redo, and document commands share one history,
 including accepted Fields edits. Adjacent typing or deletion is grouped; moving
@@ -1961,6 +2183,14 @@ away from Runs or including unrelated suites that share the same run name.
 Failed or cancelled comparisons do not switch the reviewed run; scoped approval
 continues to refresh the reviewed report in place.
 
+After Run Test or Run Reference completes successfully, Results drops any pinned
+run or saved-report selection and follows the latest default report in the
+request's output folder. Only completed full-suite captures become the default,
+so partial runs do not displace the latest full-suite results. While Results is
+hidden, this refresh reads saved reports only; a capture whose comparison was
+skipped is compared when Results is opened. Failed or cancelled captures retain
+the reviewed report.
+
 Stop terminates the process group, including children. Closing during a run
 requests cancellation; close again after it stops to handle unsaved work.
 The live log is searchable, read-only, and capped at 2 MiB. Its bounded queue may
@@ -2107,7 +2337,9 @@ links remain available.
 
 The Capture Log icon opens the selected capture's archived timeline without
 leaving Results. Reference and Test select their original executions separately;
-the segmented source tabs support pointer selection and keyboard activation.
+the segmented source tabs support pointer selection and keyboard activation:
+Tab enters them on the selected source, Left/Right move focus, and Enter or
+Space selects. A pointer click selects without moving keyboard focus.
 Changing source starts on its first page and discards stale load results;
 the heading shows viewport dimensions and attempt when available. Multiple images
 from one execution share its history. Use Back to comparison to return to the
@@ -2245,11 +2477,21 @@ the same scenario, including across report refreshes and viewport captures of th
 scenario. Selecting a different scenario, leaving Results, or restarting the app
 resets every tab to Fit area. Legacy reports without scenario IDs reset on each
 different capture.
-Zoom buttons and Ctrl/Cmd+mouse wheel use Chrome-style zoom presets, extended to 800%:
+Zoom buttons and Ctrl/Cmd+mouse wheel use Chrome-style zoom presets, extended to 10000% (100×):
 25%, 33.3%, 50%, 66.7%, 75%, 80%, 90%, 100%, 110%, 125%, 150%, 175%, 200%, 250%,
-300%, 400%, 500%, 600%, and 800%. Each action selects the nearest preset in the requested
-direction, starting from the displayed scale. Fit area remains exact and can
+300%, 400%, 500%, 600%, 800%, 1000%, 1250%, 1500%, 2000%, 2500%, 3200%, 4000%,
+5000%, 6400%, 8000%, and 10000%.
+Each action selects the nearest preset in the requested direction, starting
+from the displayed scale. Above 100%, comparison images show crisp source
+pixels instead of interpolated colors. Above 1000%, a faint grid marks each pixel.
+Fit views keep smooth scaling. Fit area remains exact and can
 shrink below 25%; zooming out at that size leaves the image fitted.
+Zoom in/out and the `+`/`-` keys keep the center of each visible lane fixed until
+an image edge is reached. Pinch a supported touchpad for continuous zoom around
+the gesture position; slide two fingers to pan. On Windows, place the pointer
+over the part of the image lane you want to inspect, then pinch on a precision
+touchpad. A pinch starting over the toolbar does not zoom a lane. Direct
+touchscreen pinch is supported in web reports, not the Windows desktop app.
 Ctrl/Cmd+mouse wheel keeps the image point under the pointer fixed. Left-button
 dragging pans images that exceed the viewport; ordinary wheel scrolling,
 scrollbars, and actual-size reset remain available.
@@ -2258,10 +2500,14 @@ actual size, and `W` fits width. Arrow keys pan, Shift+arrows move farther, and
 Escape cancels a drag. Shortcuts do not intercept editor, filter, slider, or menu
 input. Double-click a single-image, wipe, or overlay view to toggle actual size
 and fit-to-window.
-Wipe reveals Reference on the left and Test on the right, following the pointer
-when no button is held. Overlay adjusts the Test image's opacity. Both use a
+Wipe reveals Reference on the left and Test on the right. The divider follows
+the pointer without rounding. Overlay shows and announces the whole
+percentage actually applied to the Test image. Switching back to Wipe at the
+same opacity restores its precise position. Both use a
 0-100% slider with arrow keys and Home/End, share the original images' scale and
 origin, and are disabled for missing images or capture-error placeholders.
+An unmarked file containing the built-in error icon is displayed smoothly
+without a pixel grid; its bytes alone do not mark a capture as failed.
 Side by side shows Reference and Test, followed by Diff on the right when a
 diff image can be loaded. Clicking an image opens its corresponding tab and
 restores that tab's own fit/zoom choice; dragging does not switch tabs.
@@ -2291,7 +2537,11 @@ with the CLI's PNG helper before decoding. When a reference capture failed and
 no baseline image exists, Reference displays the shared rounded report error
 image. Failed Test captures use the same artwork. Older Reference and Test images
 with capture-failure markers also display this rounded image in memory, without
-rewriting their files. These previews never create or promote a baseline.
+rewriting their files. A Diff pointing to the same marked Test file displays the
+same artwork but keeps its original file actions. Substituted artwork neither
+sends nor receives crosshairs; a genuine file displaying its own pixels still
+has image coordinates. A separate Diff is unchanged.
+These previews never create or promote a baseline.
 Successful reference images and the capture's error message remain intact.
 Other missing images, invalid PNGs, and unsafe paths retain their diagnostics.
 Paths resolve relative to `html_report` and must remain inside the output root.
@@ -2355,6 +2605,7 @@ cargo build --features gui --bin regressify-desktop
 
 [Desktop Checks](../.github/workflows/desktop-checks.yml) defines Windows CLI,
 native interaction, build, and lint gates plus Linux headless model tests.
+CI splits the Windows `gui-tests` suite into shards with Cargo Nextest.
 GPUI tests use production views and real clicks/typing; they verify events,
 state, and layout bounds, not full OS IME behavior or pixels.
 
@@ -2391,6 +2642,9 @@ The runner backs up clipboard data into independent storage before smoke input
 and restores it in its outer cleanup boundary, even after partial startup or a
 failed flow. Unsupported user formats stop tests before clipboard mutation;
 missing private formats are ignored only after the fixture owns the clipboard.
+Use `-OverwriteClipboard` only when the current clipboard is disposable: it
+skips the backup, replaces the clipboard with test data, and clears it on exit
+instead of restoring the original contents.
 Foreground activation targets the exact fixture window and never substitutes
 input to another application for a failed focus check.
 

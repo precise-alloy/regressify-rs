@@ -1,6 +1,6 @@
 # Results Review
 
-Verified: 2026-10-21
+Verified: 2026-11-26
 
 - [Overview](../../src/desktop/ui/overview.rs) uses uniform DataTable rows with
   full summaries/errors retained in explicit selectable Details. `overview_table_`
@@ -66,12 +66,12 @@ Verified: 2026-10-21
 - [Results navigation](../../src/desktop/ui/navigation.rs) uses loaded report
   scenario/viewport counts while idle; saved Activity counts can predate approval.
   Live run counts still take precedence during execution.
-- [Compare completion](../../src/desktop/ui/mod.rs) replaces stale Results run and
-  saved-report pins with the completed request's output root/run and compared
-  suite IDs, without changing tabs. `cargo test --features gui-tests --lib
-  comparison_completion_` covers both pin types, custom
-  outputs, shared run names, intermediate mismatches, errors, and cancellation
-  in [Results tests](../../src/desktop/ui/reports.rs).
+- [Run completion](../../src/desktop/ui/mod.rs) replaces stale Results pins without
+  changing tabs. Compare uses the request's output root, run and compared suite IDs;
+  successful Test/Reference calls `follow_latest` (latest full-suite default), and
+  only a visible Results tab generates missing comparisons. `comparison_completion_`
+  and `capture_completion_` in [Results tests](../../src/desktop/ui/reports.rs) cover
+  pins, custom outputs, shared run names, outcomes, and hidden/visible refreshes.
 - [Results approval](../../src/desktop/ui/reports.rs) confirms inline, clears pending
   confirmation on capture changes/refresh, and refreshes its existing output root
   without resetting the current capture or view. It still uses the
@@ -90,11 +90,11 @@ Verified: 2026-10-21
   are current; fit percentages use rendered pixel bounds, including layout rounding,
   while manual percentages use the selected preset. The `image_previews_` GUI tests
   cover one-decimal labels, independent modes, pointer zoom, and resized previews.
-- Wipe/Overlay reuse existing textures, common source bounds, and independent
-  scroll/zoom state; placeholder sources cannot enter these modes. Blend Slider
-  needs capture-phase focus for native keyboard adjustment. `image_previews_`
-  covers all six modes and keys; native Comparison verifies actual blend endpoint
-  pixels in both themes at 1000x640 and 1600x1000. Web/native share 25-800% presets.
+- Wipe/Overlay share source bounds and exclude placeholders; native blend Slider
+  needs capture-phase focus for keys. `image_previews_` covers all modes; native
+  Comparison smoke samples blend endpoints and 10000%. Overlay projects the applied whole percent into the stock slider; returning at the same stop restores the precise Wipe split.
+  [Magnified previews](../../src/desktop/ui/reports/pixelated.rs) bypass GPUI's linear
+  sampling with viewport-bounded device-pixel tiles. Crosshairs use displayed file pixels, not the presence of a file-action path on a replacement Diff.
 - Side-by-side FitWidth pixel-aligns pane widths through public canvas layout;
   fractional widths previously caused tall-image height drift. GUI one-pixel
   checks and native minimum/compact/large Comparison pass without changing zoom,
@@ -117,4 +117,4 @@ Verified: 2026-10-21
 - Underfilled side-by-side canvases drag together within unused lane width/height.
   Normalized placement preserves bounds after resize; weak pan notifications
   avoid retaining Results through pointer layers. `image_previews_` covers fit,
-  manual zoom, all edges, diagonal pan, orthogonal scroll, fit reset, and zoom anchors.
+  manual zoom, all edges, diagonal pan, orthogonal scroll, fit reset, and zoom anchors. Measure stationary bounds per lane: the shared scroll handle has one offset, not an independent window-space origin per pane. Windows GPUI pinch comes from precision touchpads.

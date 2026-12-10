@@ -24,6 +24,7 @@ description: 'Use when changing desktop comparison reports, image previews, nami
 1. Results exposes Approve This Scenario for the current viewport, never whole-run approval. Pin the output root, suite, run, scenario, and capture key. Confirm inline in the comparison and retain draft/preflight guards without switching to Runs. Dismiss pending approval on capture changes or refresh; keep whole-run approval in Runs.
 1. Refresh the currently viewed report in place after scoped approval, preserving capture/filter/view state and its output root. Recompute its complete original scope, including unapproved failures, without recapturing or changing thresholds; show approval errors in Results.
 1. Successful Compare completion replaces older run/saved-report pins with the completed request's output root and run ID, scoped to suites recorded in comparison progress. Unrelated suites sharing a run name must not appear. Do not use mutable Run settings or switch tabs automatically. Failed/cancelled commands retain the reviewed run; scoped approval keeps its in-place refresh path.
+1. Successful Test/Reference completion clears old run/saved-report pins and refreshes the latest default in the completed request's output root. Full-suite runs become the default; partial runs leave the latest completed full-suite report selected. Follow the hidden-refresh rule above: only a visible Results tab generates missing comparisons. Failed/cancelled captures retain the reviewed report. Cover hidden, visible, full, partial, failed and cancelled cases in the completion GUI tests.
 1. Idle Results suite badges use the loaded report's scenario/viewport totals, not stale Activity history or raw screenshot counts. Keep live execution counts while a worker is running.
 1. Keep expensive image/file loading off the UI thread and reject stale completion after selection changes. Own popup menus/subscriptions without retained cycles.
 1. Image context menus use ContextMenuExt on generation-scoped scroll surfaces, freezing validated paths/URLs when built. Invalidate on capture/mode/refresh/Results exit, cancel pan on right-click, and retain the guarded weak dismissal helper. Pane activation requires both mouse down/up to be Left so mixed Left-down/Right-up cannot open a pane; preserve keyboard/touch activation and pathless-error exclusions.
@@ -32,16 +33,31 @@ description: 'Use when changing desktop comparison reports, image previews, nami
 1. Fit-mode zoom readouts use current laid-out image bounds, not the stored manual zoom. Show one decimal place and cover both fit modes, image tabs, capture changes, and preview resizing with the `image_previews_` GUI tests.
 1. Side-by-side FitWidth uses the approved public canvas measurement adapter to align pane widths to device pixels before aspect-ratio layout; fractional widths can amplify height error in tall images. Preserve one-pixel GUI tolerances, no-upscaling, fit-area/manual policies and native pan/zoom/scroll checks.
 1. Side-by-side lanes share maximum image width/height, scale, and top-left origin; never stretch or independently center smaller images. Underfilled canvases drag together within unused lane width/height, stopping at the widest/tallest image's lane boundary without changing fit/zoom or adding scroll overflow. Track each axis independently for diagonal drags and oversized-axis scrolling. Keep normalized placement bounded after resize, reset to horizontal centering/top alignment with fit/capture resets, retain pointer anchors, and use weak ownership for pan notifications. `image_previews_` and native Comparison cover all edge limits.
-1. Keep six independent image views: Reference/Test/Diff/Side by side/Wipe/Overlay. Wipe and opacity reuse loaded textures and common source dimensions, exclude error placeholders, and fall back to Side by side if a refreshed source disappears. Retain desktop/web zoom presets through 800%, modifier-wheel anchoring, scoped image keys and double-click. Blend controls use stock Slider with capture-phase focus and a guarded keyboard adapter; slider thumbs consume mouse down. `image_previews_` covers all modes and controls; native Comparison checks exact source pixels at both blend endpoints in both themes/sizes.
+1. Keep six independent image views: Reference/Test/Diff/Side by side/Wipe/Overlay. Wipe and opacity reuse loaded textures and common source dimensions, exclude error placeholders, and fall back to Side by side if a refreshed source disappears. Retain desktop/web zoom presets through 10000%, modifier-wheel anchoring, scoped image keys and double-click. Above actual size, sample only visible device-pixel tiles from each decoded comparison image using size-derived extents so panning never invalidates tiles; keep smooth fits and error artwork, and release tile atlas entries when they leave the visible range or the capture is reset. Blend controls use stock Slider with capture-phase focus and a guarded keyboard adapter; slider thumbs consume mouse down. `image_previews_` and `magnified_previews_` cover modes, controls, 10000% limits, and tile eviction; native Comparison checks rendered source pixels at 10000% and both blend endpoints.
 1. Crosshairs track hover across each complete visible lane, including padding around the shared canvas. Measure image coordinates separately from the stationary, lane-sized overlay; clip both strokes to the lane without adding scroll overflow. Use saved comparison `alignment` to map through virtual diff rows. Reject inconsistent gap heights, placeholders, missing images, and target rows within a missing band; do not clamp coordinates to image or canvas dimensions. Clear geometry/alignment on reset and apply asynchronous metadata only with the matching capture generation. Preserve raw-pixel fallback for legacy reports without alignment. `crosshairs_` covers blank-lane hover and overlay bounds; native Comparison samples full-lane strokes.
 
 ## Checks
+
+Check toolbar/keyboard steps against the visible lane center, clamped at image edges. Native pinch consumes incremental toolkit deltas, not presets. Precision pans must retain linked offsets and bounded placement; Windows Direct Manipulation delivers touchpad, not raw touchscreen pinch.
+
+The pixel grid is visible strictly above 1000%. Clip its one-device-pixel
+strokes to the image and use the same pixel boundaries as nearest-neighbor sampling.
+Keep the Wipe pointer fraction unrounded; whole percentages belong to the
+slider steps and Overlay opacity. The Overlay slider's accessible numeric value
+must equal the opacity painted, without losing the Wipe fraction on a tab switch.
+Byte-identical unmarked error artwork is a sampling decision,
+not grounds to change capture identity, file actions, or approval.
+Only a Diff resolving to this capture's marked Test inherits its replacement
+artwork; keep the Diff path for file actions and avoid unrelated sidecar reads.
+Register crosshair geometry for displayed file pixels, never a substituted icon.
 
 ```sh
 cargo test --features desktop --lib desktop::results::tests
 cargo test --features desktop --lib snapshot::capture_report::tests
 cargo test --features gui-tests --lib comparison_completion_
+cargo test --features gui-tests --lib capture_completion_
 cargo test --features gui-tests --lib crosshairs_
+cargo test --features gui-tests --lib magnified_previews_
 cargo test --features gui-tests --lib -- image_previews_ side_by_side_scrolls
 cargo test --features gui-tests --lib desktop::ui::tests
 ```

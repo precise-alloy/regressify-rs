@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page, type Request, test } from "@playwright/test";
+import { expect, type Locator, type Page, type Request, test } from "@playwright/test";
 import { PNG } from "pngjs";
 import { browserExecutable } from "../scripts/create-fixture";
 import { getAssetVersion } from "../scripts/version-assets";
@@ -777,6 +777,98 @@ test("pass-rate bars distinguish failing suites in light and dark themes", async
     }
     await page.locator(".results-table-wrap").evaluate((element) => element.scrollTo(0, 0));
     await screenshot(page, info.project.name, `pass-rates-${theme.toLowerCase()}`);
+  }
+});
+
+const linkColors = {
+  Light: { link: "rgb(7, 119, 95)", hover: "rgb(5, 89, 74)", visited: "#6b3fb8" },
+  Dark: { link: "rgb(99, 214, 179)", hover: "rgb(158, 233, 209)", visited: "#c4a7ff" },
+} as const;
+
+async function expectTextLink(page: Page, link: Locator, theme: keyof typeof linkColors) {
+  await expect(link).toHaveCSS("cursor", "pointer");
+  await expect(link).toHaveCSS("text-decoration-line", "underline");
+  await expect(link).toHaveCSS("color", linkColors[theme].link);
+  await link.hover();
+  await expect(link).toHaveCSS("color", linkColors[theme].hover);
+  await page.mouse.move(0, 0);
+}
+
+test("text links show default, hover, and visited colors with a pointer", async ({ page }) => {
+  await page.route("**/_snapshot/data/manifest.json?*", async (route) => {
+    const response = await route.fetch();
+    const manifest = await response.json();
+    manifest.subheading = "**Northstar** / [Release notes](https://notes.invalid/)";
+    await route.fulfill({ response, json: manifest });
+  });
+  const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+  const pages = [
+    {
+      path: "/",
+      links: [
+        page.locator(".results-table .suite-name").first(),
+        page.locator(".report-subheading a"),
+        page.locator(".app-footer a"),
+      ],
+    },
+    {
+      path: "/suites/workspace-overview",
+      links: [
+        breadcrumb.getByRole("link", { name: "Overview", exact: true }),
+        page.locator(".app-footer a"),
+      ],
+    },
+    {
+      path: "/suites/workspace-overview/images/overview__desktop.png",
+      links: [page.locator(".back-link"), breadcrumb.getByRole("link").nth(1)],
+      info: true,
+    },
+  ];
+  for (const { path, links, info } of pages) {
+    await page.goto(path);
+    for (const theme of ["Light", "Dark"] as const) {
+      await chooseTheme(page, theme);
+      for (const link of links) await expectTextLink(page, link, theme);
+      if (info) {
+        await page.getByRole("button", { name: "Capture information", exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: "Capture information" });
+        for (const link of await dialog.getByRole("link").all()) {
+          await expect(link).toHaveCSS("cursor", "pointer");
+          await expect(link).toHaveCSS("text-decoration-line", "underline");
+          await expect(link).toHaveCSS("color", linkColors[theme].link);
+        }
+        await expect(dialog.getByRole("link")).toHaveCount(2);
+        await dialog.getByRole("button", { name: "Close capture information" }).click();
+        await expect(dialog).toHaveCount(0);
+      }
+      // Browsers hide `:visited` from scripts and automated Chromium never renders
+      // it, so check the declared rule and the theme's value instead.
+      const visited = await page.evaluate(() => {
+        const find = (rules: CSSRuleList): string | null => {
+          for (const rule of Array.from(rules)) {
+            if ("cssRules" in rule) {
+              const nested = find((rule as CSSGroupingRule).cssRules);
+              if (nested) return nested;
+            }
+            if (
+              rule instanceof CSSStyleRule &&
+              rule.selectorText.split(",").some((selector) => selector.trim() === ".link:visited")
+            )
+              return rule.style.getPropertyValue("color");
+          }
+          return null;
+        };
+        const declared = Array.from(document.styleSheets)
+          .map((sheet) => find(sheet.cssRules))
+          .find(Boolean);
+        const value = getComputedStyle(document.documentElement).getPropertyValue("--link-visited");
+        return { declared, value: value.trim() };
+      });
+      expect(visited).toEqual({
+        declared: "var(--link-visited)",
+        value: linkColors[theme].visited,
+      });
+    }
   }
 });
 
@@ -2622,6 +2714,7 @@ async function mockComparisonImages(
   page: Page,
   imageSizes: Record<"reference" | "test" | "diff", { width: number; height: number }>,
   hasDiff: boolean,
+  paintImage?: (image: PNG) => void,
 ) {
   const roles = ["reference", "test", "diff"] as const;
   const paths = Object.fromEntries(
@@ -2639,7 +2732,265 @@ async function mockComparisonImages(
     if (!role) throw new Error("Unexpected shared canvas fixture image");
     const image = new PNG(imageSizes[role]);
     image.data.fill(255);
+    paintImage?.(image);
     await route.fulfill({ contentType: "image/png", body: PNG.sync.write(image) });
+  });
+}
+
+test("wipe follows fine pointer motion on a scrolled 100x comparison", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const size = { width: 1920, height: 80 };
+  await mockComparisonImages(page, { reference: size, test: size, diff: size }, false);
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=wipe");
+  const pane = page.locator(".image-pane");
+  await pane.press("1");
+  for (let step = 0; step < 22; step++) await pane.press("+");
+  await expect(page.getByLabel("Zoom level")).toHaveText("10000%");
+  await pane.evaluate((element) => element.scrollTo(95800, 0));
+  const bounds = await pane.boundingBox();
+  if (!bounds) throw new Error("Missing wipe viewport");
+  const divider = page.locator(".wipe-divider");
+  for (const offset of [120, 122]) {
+    const x = Math.round(bounds.x) + offset;
+    await page.mouse.move(x, Math.round(bounds.y) + 20);
+    await expect
+      .poll(() => divider.evaluate((el, x) => Math.abs(el.getBoundingClientRect().left - x), x))
+      .toBeLessThan(1);
+  }
+  const slider = page.getByRole("slider", { name: "Wipe position" });
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveValue("51");
+
+  // The native slider already reads 0/100 at these hover positions, but the wipe isn't there yet.
+  const world = page.locator(".image-world");
+  for (const end of [false, true]) {
+    await pane.evaluate((el, end) => el.scrollTo(end ? el.scrollWidth : 0, 0), end);
+    const image = await world.boundingBox();
+    if (!image) throw new Error("Missing magnified wipe image");
+    const edge = image.x + (end ? image.width : 0);
+    const near = Math.round(edge + (end ? -30 : 30));
+    for (const action of end ? ["End", "ArrowRight", "click"] : ["Home", "ArrowLeft", "click"]) {
+      await page.mouse.move(near, Math.round(bounds.y) + 20);
+      await expect(slider).toHaveValue(end ? "100" : "0");
+      await expect
+        .poll(() => divider.evaluate((el) => el.getBoundingClientRect().left))
+        .toBeCloseTo(near, 0);
+      if (action === "click") {
+        const track = await slider.boundingBox();
+        if (!track) throw new Error("Missing wipe slider");
+        await slider.click({ position: { x: end ? track.width - 2 : 2, y: track.height / 2 } });
+      } else {
+        await slider.press(action);
+      }
+      await expect
+        .poll(() => divider.evaluate((el) => el.getBoundingClientRect().left))
+        .toBeCloseTo(edge, 0);
+      await expect(world.locator("[style*='clip-path']")).toHaveCSS(
+        "clip-path",
+        end ? "inset(0px 0px 0px 100%)" : "inset(0px 0px 0px 0%)",
+      );
+      await page.mouse.move(near + 1, Math.round(bounds.y) + 22);
+    }
+  }
+});
+
+test("artifact metadata keeps legacy error artwork smooth without hiding valid peer pixels", async ({
+  page,
+}) => {
+  await page.route("**/_snapshot/data/suites/workspace-overview.json?*", async (route) => {
+    const response = await route.fetch();
+    const suite = await response.json();
+    suite.tests[0].placeholderImages = { reference: true, test: false, diff: true };
+    await route.fulfill({ response, json: suite });
+  });
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+  const panes = page.locator(".comparison-lane");
+  await panes.first().press("1");
+  for (let step = 0; step < 13; step++) await panes.first().press("+");
+  await expect(page.getByLabel("Zoom level")).toHaveText("1250%");
+  for (const [index, isArtwork] of [true, false, true].entries()) {
+    await expect(panes.nth(index).locator("img")).toHaveCSS(
+      "image-rendering",
+      isArtwork ? "auto" : "pixelated",
+    );
+    await expect(panes.nth(index).locator(".pixel-grid")).toHaveCount(isArtwork ? 0 : 1);
+  }
+});
+
+test("image viewer magnifies original pixels up to 10000%", async ({ page, isMobile }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const size = { width: 80, height: 80 };
+  await mockComparisonImages(page, { reference: size, test: size, diff: size }, true, (image) => {
+    for (let x = 0; x < image.width; x += 2) {
+      for (let y = 0; y < image.height; y++) {
+        image.data.fill(0, (y * image.width + x) * 4, (y * image.width + x) * 4 + 3);
+      }
+    }
+  });
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=test");
+  const images = page.locator(".image-world img");
+  const zoom = page.getByLabel("Zoom level");
+  const more = page.getByRole("button", { name: "Zoom in", exact: true });
+  const less = page.getByRole("button", { name: "Zoom out", exact: true });
+  const grid = page.locator(".pixel-grid");
+  await page.getByRole("button", { name: "Fit to window", exact: true }).click();
+  await expect(images).toHaveCSS("image-rendering", "auto");
+  await page.getByRole("button", { name: "Actual size", exact: true }).click();
+  await expect(images).toHaveCSS("image-rendering", "auto");
+  await more.click();
+  await expect(images).toHaveCSS("image-rendering", "pixelated");
+  await page.locator(".image-pane").focus();
+  for (let step = 0; step < 11; step++) await page.locator(".image-pane").press("+");
+  await expect(zoom).toHaveText("1000%");
+  await expect(grid).toHaveCount(0);
+  await page.locator(".image-pane").press("+");
+  await expect(zoom).toHaveText("1250%");
+  await expect(grid).toHaveCSS("background-size", "12.5px 12.5px, 12.5px 12.5px");
+  for (let step = 0; step < 2; step++) await page.locator(".image-pane").press("+");
+  await expect(zoom).toHaveText("2000%");
+  await more.click();
+  await expect(zoom).toHaveText("2500%");
+  for (const percent of [3200, 4000, 5000, 6400, 8000, 10000]) {
+    await more.click();
+    await expect(zoom).toHaveText(`${percent}%`);
+  }
+  await expect(more).toBeDisabled();
+  await page.locator(".image-pane").press("+");
+  await expect(zoom).toHaveText("10000%");
+
+  await page.locator(".image-pane").evaluate((pane) => pane.scrollTo(0, 0));
+  const bounds = await images.boundingBox();
+  if (!bounds) throw new Error("Magnified image is unavailable");
+  const pixels = PNG.sync.read(
+    await page.screenshot({
+      scale: "css",
+      clip: { x: Math.round(bounds.x) + 93, y: Math.round(bounds.y) + 93, width: 15, height: 15 },
+    }),
+  );
+  const red = (x: number, y: number) => pixels.data[(y * pixels.width + x) * 4];
+  expect(Array.from({ length: pixels.width }, (_, x) => red(x, 0))).toEqual([
+    0, 0, 0, 0, 0, 0, 0, 241, 255, 255, 255, 255, 255, 255, 255,
+  ]);
+  expect(Array.from({ length: pixels.height }, (_, y) => red(0, y))).toEqual([
+    0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+  await less.click();
+  await expect(zoom).toHaveText("8000%");
+
+  // Verify both layers in blend modes and all available lanes in side-by-side.
+  for (const [mode, label] of [
+    ["side", "Side by side"],
+    ["wipe", "Wipe"],
+    ["overlay", "Overlay"],
+    ["reference", "Reference"],
+    ["diff", "Diff"],
+  ]) {
+    if (isMobile) await page.getByRole("combobox", { name: "Comparison mode" }).selectOption(mode);
+    else await page.getByRole("button", { name: label, exact: true }).click();
+    await expect(images.first()).toHaveCSS("image-rendering", "auto");
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await more.click();
+    for (const image of await images.all())
+      await expect(image).toHaveCSS("image-rendering", "pixelated");
+    if (mode === "wipe") {
+      await page.locator(".image-pane").focus();
+      for (let step = 0; step < 21; step++) await page.locator(".image-pane").press("+");
+      await expect(zoom).toHaveText("10000%");
+      const divider = await page.locator(".wipe-divider").boundingBox();
+      expect(divider?.width).toBe(3);
+    }
+  }
+
+  // Failed-capture error placeholders stay smooth and ungridded while valid peers magnify crisply.
+  let diffCase: "alias" | "distinct" | "explicit" = "alias";
+  await page.route("**/_snapshot/data/manifest.json?*", async (route) => {
+    const response = await route.fetch();
+    const manifest = await response.json();
+    const summary = manifest.suites.find(
+      (suite: { id: string }) => suite.id === "workspace-overview",
+    );
+    if (summary) summary.errors += 1;
+    await route.fulfill({ response, json: manifest });
+  });
+  await page.route("**/_snapshot/data/suites/workspace-overview.json*", async (route) => {
+    const response = await route.fetch();
+    const suite = await response.json();
+    Object.assign(suite.tests[0], {
+      status: "fail",
+      mismatch: null,
+      error: "Test scenario failed to capture: click timed out",
+      diff: diffCase === "distinct" ? suite.tests[0].diff : suite.tests[0].test,
+      dimensions: null,
+    });
+    if (diffCase === "explicit") {
+      suite.tests[0].placeholderImages = { reference: false, test: true, diff: false };
+    } else {
+      delete suite.tests[0].placeholderImages;
+    }
+    await route.fulfill({ response, json: suite });
+  });
+  for (diffCase of ["alias", "distinct", "explicit"] as const) {
+    await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await page.locator(".image-pane").first().focus();
+    for (let step = 0; step < 13; step++) await page.locator(".image-pane").first().press("+");
+    await expect(zoom).toHaveText("1250%");
+    await expect(images.nth(0)).toHaveCSS("image-rendering", "pixelated");
+    await expect(images.nth(1)).toHaveCSS("image-rendering", "auto");
+    await expect(page.locator(".comparison-lane").nth(0).locator(".pixel-grid")).toHaveCount(1);
+    await expect(page.locator(".comparison-lane").nth(1).locator(".pixel-grid")).toHaveCount(0);
+    await expect(images.nth(2)).toHaveCSS(
+      "image-rendering",
+      diffCase === "alias" ? "auto" : "pixelated",
+    );
+    await expect(page.locator(".comparison-lane").nth(2).locator(".pixel-grid")).toHaveCount(
+      diffCase === "alias" ? 0 : 1,
+    );
+  }
+});
+
+for (const diagnostic of [null, "Test scenario failed to capture: timeout"]) {
+  test(`side by side crosshairs exclude artwork ${diagnostic ? "with" : "without"} a capture diagnostic`, async ({
+    page,
+  }) => {
+    if (diagnostic) {
+      await page.route("**/_snapshot/data/manifest.json?*", async (route) => {
+        const response = await route.fetch();
+        const manifest = await response.json();
+        manifest.suites.find((s: { id: string }) => s.id === "workspace-overview").errors++;
+        await route.fulfill({ response, json: manifest });
+      });
+    }
+    await page.route("**/_snapshot/data/suites/**", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const capture = data.tests[0];
+      capture.mismatch = null;
+      capture.error = diagnostic;
+      capture.placeholderImages = { reference: false, test: true, diff: false };
+      await route.fulfill({ response, json: data });
+    });
+    await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+    const images = page.locator(".comparison-image");
+    await expect
+      .poll(() =>
+        images
+          .locator("img")
+          .evaluateAll(
+            (nodes) => nodes.filter((img) => (img as HTMLImageElement).naturalWidth > 0).length,
+          ),
+      )
+      .toBe(3);
+    await images.first().hover();
+    const guideIn = (lane: string) =>
+      page
+        .getByRole("region", { name: `${lane} image viewport`, exact: true })
+        .locator(".comparison-crosshair");
+    await expect(guideIn("Reference")).toHaveCount(1);
+    await expect(guideIn("Diff")).toHaveCount(1);
+    await expect(guideIn("Test")).toHaveCount(0);
+    await images.nth(1).hover();
+    await expect(page.locator(".comparison-crosshair")).toHaveCount(0);
   });
 }
 
@@ -2970,6 +3321,34 @@ for (const hasDiff of [false, true]) {
         .toBeLessThan(1);
       expect((await placement()).every((pane) => pane.overflow === 0)).toBe(true);
     }
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await expect(page.getByLabel("Zoom level")).toHaveText("100%");
+    const rightDrag = await lanes.first().evaluate((element) => {
+      const pane = element.getBoundingClientRect();
+      const surface = element.querySelector(".image-surface")?.getBoundingClientRect();
+      if (!surface) throw new Error("Comparison canvas is unavailable");
+      return {
+        x: Math.round(surface.left + surface.width / 2),
+        y: Math.round(pane.top + element.clientTop + 20),
+        right: pane.left + element.clientLeft + element.clientWidth - surface.right + 2,
+      };
+    });
+    await page.mouse.move(rightDrag.x, rightDrag.y);
+    await page.mouse.down();
+    try {
+      await page.mouse.move(rightDrag.x + rightDrag.right, rightDrag.y, { steps: 4 });
+    } finally {
+      await page.mouse.up();
+    }
+    await page.getByRole("button", { name: "Zoom in", exact: true }).click();
+    await expect(page.getByLabel("Zoom level")).toHaveText("110%");
+    for (const width of [viewport.width + 400, viewport.width]) {
+      await page.setViewportSize({ ...viewport, width });
+      await expect
+        .poll(async () => Math.max(...(await placement()).map((pane) => Math.abs(pane.right))))
+        .toBeLessThan(1);
+      expect((await placement()).every((pane) => pane.overflow === 0)).toBe(true);
+    }
     const source = lanes.first();
     const image = source.locator("img");
     const before = await image.boundingBox();
@@ -3246,6 +3625,617 @@ test("image viewer drags underfilled canvases diagonally without overflow", asyn
   await page.screenshot({
     path: `.fixtures\\screenshots\\${isMobile ? "mobile" : "desktop"}\\comparison-diagonal-pan.png`,
   });
+});
+
+// Explicit per-contact packets also exercise partial touchcancel, which CDP only sends for all fingers.
+type LaneContact = { id: number; lane: number; x: number; y: number };
+async function laneTouches(
+  page: Page,
+  type: "touchstart" | "touchmove" | "touchcancel" | "touchend",
+  contacts: LaneContact[],
+  changed: LaneContact[] = contacts,
+) {
+  await page.locator(".image-pane").evaluateAll(
+    (panes, { type, contacts, changed }) => {
+      const touch = (c: LaneContact) => {
+        const target = panes[c.lane];
+        if (!target) throw new Error("Missing touch target lane");
+        const box = target.getBoundingClientRect();
+        return new Touch({
+          identifier: c.id,
+          target,
+          clientX: box.left + c.x,
+          clientY: box.top + c.y,
+        });
+      };
+      const changedTouches = changed.map(touch);
+      const target = changedTouches[0]?.target;
+      if (!target) throw new Error("Missing changed touch");
+      target.dispatchEvent(
+        new TouchEvent(type, { bubbles: true, touches: contacts.map(touch), changedTouches }),
+      );
+    },
+    { type, contacts, changed },
+  );
+}
+
+test("image viewer recognizes pinch from the resized fit and ignores cancelled peer contacts", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const dimensions = { width: 1200, height: 1800 };
+  await mockComparisonImages(
+    page,
+    { reference: dimensions, test: dimensions, diff: dimensions },
+    true,
+  );
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+  const panes = page.locator(".image-pane");
+  await page.getByRole("button", { name: "Fit images", exact: true }).click();
+  const output = page.getByLabel("Zoom level");
+  const initial = await output.innerText();
+  const a = { id: 3, lane: 0, x: 45, y: 70 },
+    b = { id: 4, lane: 0, x: 75, y: 70 };
+  await laneTouches(page, "touchstart", [a, b]);
+  const viewport = page.viewportSize();
+  if (!viewport) throw new Error("Viewport unavailable");
+  await page.setViewportSize({ ...viewport, width: viewport.width + 300 });
+  await expect(output).not.toHaveText(initial);
+  const fitScale = await panes
+    .first()
+    .locator(".image-surface")
+    .evaluate((el) => el.getBoundingClientRect().width / 1200);
+  await laneTouches(page, "touchmove", [
+    { ...a, x: 40 },
+    { ...b, x: 80 },
+  ]);
+  await expect(output).toHaveText(`${Math.round(((fitScale * 4) / 3) * 1000) / 10}%`);
+  await laneTouches(page, "touchend", [], [a, b]);
+
+  await page.getByRole("button", { name: "Actual size", exact: true }).click();
+  await panes.first().evaluate((el) => el.scrollTo(100, 150));
+  const peer = { ...b, lane: 1 };
+  await laneTouches(page, "touchstart", [a]);
+  await laneTouches(page, "touchstart", [a, peer], [peer]);
+  await laneTouches(page, "touchcancel", [a], [peer]);
+  await laneTouches(page, "touchmove", [{ ...a, y: 50 }]);
+  await expect.poll(() => panes.first().evaluate((el) => el.scrollTop)).toBe(170);
+  await laneTouches(page, "touchcancel", [], [a]);
+  await laneTouches(page, "touchmove", [{ ...a, y: 35 }]);
+  expect(await panes.first().evaluate((el) => el.scrollTop)).toBe(170);
+});
+
+test("image viewer parallel contact packets do not ratchet zoom at a limit", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=test");
+  const pane = page.locator(".image-pane");
+  await pane.press("1");
+  for (let i = 0; i < 7; i++) await pane.press("-");
+  const output = page.getByLabel("Zoom level");
+  await expect(output).toHaveText("25%");
+  const a = { id: 3, lane: 0, x: 50, y: 50 },
+    b = { id: 4, lane: 0, x: 90, y: 50 };
+  await laneTouches(page, "touchstart", [a, b]);
+  await laneTouches(page, "touchmove", [{ ...a, x: 62 }, b], [{ ...a, x: 62 }]);
+  await laneTouches(
+    page,
+    "touchmove",
+    [
+      { ...a, x: 62 },
+      { ...b, x: 102 },
+    ],
+    [{ ...b, x: 102 }],
+  );
+  await expect(output).toHaveText("25%");
+  await laneTouches(page, "touchend", [], [a, b]);
+  // The leading finger can reopen the span by turning, not just by moving straight back.
+  for (const [x, y, expected] of [
+    [70, 65, "31.3%"],
+    [71, 65, "30.3%"],
+    [60, 50, "37.5%"],
+  ] as const) {
+    await pane.press("-");
+    await expect(output).toHaveText("25%");
+    await laneTouches(page, "touchstart", [a, b]);
+    await laneTouches(page, "touchmove", [{ ...a, x: 70 }, b], [{ ...a, x: 70 }]);
+    await laneTouches(page, "touchmove", [{ ...a, x, y }, b], [{ ...a, x, y }]);
+    await expect(output).toHaveText(expected);
+    await laneTouches(page, "touchend", [], [a, b]);
+  }
+});
+
+test("image viewer centers after a native horizontal scrollbar disappears", async ({
+  playwright,
+  baseURL,
+  isMobile,
+}) => {
+  test.skip(isMobile, "Requires classic desktop scrollbars.");
+  const browser = await playwright.chromium.launch({
+    executablePath: browserExecutable(),
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+    args: ["--disable-features=OverlayScrollbar,FluentOverlayScrollbar"],
+  });
+  try {
+    const page = await browser.newPage({
+      baseURL,
+      viewport: { width: 1440, height: 1000 },
+      reducedMotion: "reduce",
+    });
+    const dimensions = { width: 320, height: 240 };
+    await mockComparisonImages(
+      page,
+      { reference: dimensions, test: dimensions, diff: dimensions },
+      true,
+    );
+    await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+    // Fix the test geometry independently of sidebar width, OS theme and scrollbar preferences.
+    await page.addStyleTag({
+      content: `
+      .image-pane { width: 310px !important; height: 400px !important; scrollbar-color: auto; }
+      .image-pane::-webkit-scrollbar { width: 16px; height: 16px; }
+    `,
+    });
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    // Put the underfilled canvas away from either edge; the center anchor can then be preserved exactly.
+    const lane = page.locator(".image-pane").first();
+    const box = await lane.boundingBox();
+    if (!box) throw new Error("Lane unavailable");
+    await page.mouse.move(box.x + 30, box.y + 40);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 30, box.y + 100);
+    await page.mouse.up();
+    const geometry = () =>
+      lane.evaluate((el, height) => {
+        const image = el.querySelector(".image-surface")?.getBoundingClientRect();
+        if (!image) throw new Error("Missing canvas");
+        return {
+          client: el.clientHeight,
+          row:
+            ((el.getBoundingClientRect().top + el.clientTop + el.clientHeight / 2 - image.top) *
+              height) /
+            image.height,
+        };
+      }, dimensions.height);
+    const before = await geometry();
+    await lane.press("-");
+    await expect(page.getByLabel("Zoom level")).toHaveText("90%");
+    await expect.poll(async () => (await geometry()).client).toBeGreaterThan(before.client + 2);
+    expect(Math.abs((await geometry()).row - before.row)).toBeLessThan(1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("image viewer drags wheel-padded scroll ranges without replacing them", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  // Both dimensions extend beyond the lane at actual size and underfill it at 25%.
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+  const lane = page.locator(".image-pane").first();
+  const dimensions = await lane.evaluate((el) => ({
+    width: 2 * el.clientWidth,
+    height: 2 * el.clientHeight,
+  }));
+  await mockComparisonImages(
+    page,
+    { reference: dimensions, test: dimensions, diff: dimensions },
+    true,
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Actual size", exact: true }).click();
+  const box = await lane.boundingBox();
+  if (!box) throw new Error("Lane unavailable");
+  await page.mouse.move(box.x + box.width * 0.9, box.y + box.height * 0.9);
+  await page.keyboard.down("Control");
+  try {
+    for (const level of ["90%", "80%", "75%", "66.7%", "50%", "33.3%", "25%"]) {
+      await page.mouse.wheel(0, 80);
+      await expect(page.getByLabel("Zoom level")).toHaveText(level);
+    }
+  } finally {
+    await page.keyboard.up("Control");
+  }
+  const geometry = () =>
+    lane.evaluate((el) => {
+      const r = el.querySelector(".image-surface")?.getBoundingClientRect();
+      if (!r) throw new Error("Missing image");
+      return {
+        x: r.left,
+        y: r.top,
+        w: el.scrollWidth - el.clientWidth,
+        h: el.scrollHeight - el.clientHeight,
+      };
+    });
+  const before = await geometry();
+  expect(Math.min(before.w, before.h)).toBeGreaterThan(15);
+  const a = { id: 2, lane: 0, x: 60, y: 80 };
+  await laneTouches(page, "touchstart", [a]);
+  await laneTouches(page, "touchmove", [{ ...a, x: 45, y: 65 }]);
+  const after = await geometry();
+  expect(after.w).toBe(before.w);
+  expect(after.h).toBe(before.h);
+  expect(after.x - before.x).toBeCloseTo(-15, 0);
+  expect(after.y - before.y).toBeCloseTo(-15, 0);
+  await laneTouches(page, "touchend", [], [a]);
+});
+
+test("image viewer prints a center-zoomed wipe without screen anchor padding", async ({ page }) => {
+  const dimensions = { width: 80, height: 60 };
+  await mockComparisonImages(
+    page,
+    { reference: dimensions, test: dimensions, diff: dimensions },
+    true,
+  );
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=wipe");
+  await page.getByRole("button", { name: "Zoom in", exact: true }).click();
+  const stage = page.locator(".comparison-stage");
+  expect(
+    await stage.evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft)),
+  ).toBeGreaterThan(0);
+  await page.emulateMedia({ media: "print" });
+  await expect(stage).toHaveCSS("padding-left", "0px");
+  await expect(stage).toHaveCSS("padding-top", "0px");
+  const centered = await stage.evaluate((el) => {
+    const pane = el.parentElement,
+      image = el.querySelector(".image-surface")?.getBoundingClientRect();
+    if (!pane || !image) throw new Error("Missing print geometry");
+    return (
+      image.left +
+      image.width / 2 -
+      pane.getBoundingClientRect().left -
+      pane.clientLeft -
+      pane.clientWidth / 2
+    );
+  });
+  expect(Math.abs(centered)).toBeLessThan(1);
+});
+
+test("image viewer prints full lanes with the suite index open", async ({ page, isMobile }) => {
+  test.skip(isMobile, "The open desktop suite index switches to block layout when printed.");
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+  const lanes = page.locator(".comparison-lane");
+  await expect(lanes).toHaveCount(3);
+  await page.emulateMedia({ media: "print" });
+  await expect
+    .poll(() =>
+      lanes.evaluateAll((panes) =>
+        panes.every((pane) => {
+          const image = pane.querySelector(".image-surface")?.getBoundingClientRect();
+          return image && image.height > 2 && pane.clientHeight >= Math.floor(image.height);
+        }),
+      ),
+    )
+    .toBe(true);
+});
+
+test("image viewer anchors center controls and touch gestures in linked lanes", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const size = { width: 1200, height: 1800 };
+  await mockComparisonImages(page, { reference: size, test: size, diff: size }, true);
+  await page.goto("/suites/workspace-overview/images/overview__desktop.png?mode=side");
+  await page.getByRole("button", { name: "Actual size", exact: true }).click();
+  const lanes = page.locator(".comparison-lane");
+  await lanes.nth(1).evaluate((pane) => pane.scrollTo(126, 230));
+  await expect.poll(() => lanes.first().evaluate((pane) => pane.scrollTop)).toBe(230);
+  const metrics = () =>
+    lanes.evaluateAll((panes) =>
+      panes.map((pane) => {
+        const surface = pane.querySelector<HTMLElement>(".image-surface");
+        if (!surface) throw new Error("Missing image canvas");
+        const image = surface.getBoundingClientRect();
+        const rect = pane.getBoundingClientRect();
+        const x = rect.left + pane.clientLeft + pane.clientWidth / 2;
+        const y = rect.top + pane.clientTop + pane.clientHeight / 2;
+        const scale = image.width / 1200;
+        return {
+          x,
+          y,
+          left: image.left,
+          top: image.top,
+          scale,
+          imageX: (x - image.left) / scale,
+          imageY: (y - image.top) / scale,
+        };
+      }),
+    );
+  const before = await metrics();
+  await page.getByRole("button", { name: "Zoom in", exact: true }).click();
+  await expect(page.getByLabel("Zoom level")).toHaveText("110%");
+  const laneAt = (values: typeof before, index: number) => {
+    const lane = values[index];
+    if (!lane) throw new Error(`Missing lane ${index}`);
+    return lane;
+  };
+  for (const [index, pane] of (await metrics()).entries()) {
+    expect(Math.abs(pane.imageX - laneAt(before, index).imageX)).toBeLessThan(1);
+    expect(Math.abs(pane.imageY - laneAt(before, index).imageY)).toBeLessThan(1);
+  }
+  await lanes.nth(1).press("-");
+  await expect(page.getByLabel("Zoom level")).toHaveText("100%");
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (
+    type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+    touchPoints: { x: number; y: number; id: number }[],
+  ) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  const { x, y } = laneAt(before, 1);
+  const at = (id: number, dx: number, dy: number) => ({
+    id,
+    x: Math.round(x) + dx,
+    y: Math.round(y) + dy,
+  });
+  try {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await touch("touchStart", [at(1, -10, 0)]);
+    await touch("touchMove", [at(1, -20, 15)]);
+    await expect.poll(() => lanes.first().evaluate((p) => p.scrollTop)).toBe(215);
+    const prior = laneAt(await metrics(), 1);
+    await touch("touchStart", [at(1, -20, 15), at(2, 20, 15)]);
+    await touch("touchMove", [at(1, -23, 25), at(2, 33, 25)]);
+    await expect(page.getByLabel("Zoom level")).toHaveText("140%");
+    const imageX = (Math.round(x) - prior.left) / prior.scale;
+    const imageY = (Math.round(y) + 15 - prior.top) / prior.scale;
+    const after = laneAt(await metrics(), 1);
+    expect(Math.abs(after.left + imageX * after.scale - (Math.round(x) + 5))).toBeLessThan(1.5);
+    expect(Math.abs(after.top + imageY * after.scale - (Math.round(y) + 25))).toBeLessThan(1.5);
+    // Parallel two-finger move at unchanged spread after pinching must keep panning both axes.
+    const beforeParallel = await lanes
+      .first()
+      .evaluate((p) => ({ left: p.scrollLeft, top: p.scrollTop }));
+    await touch("touchMove", [at(1, -53, -15), at(2, 3, -15)]);
+    await expect
+      .poll(async () =>
+        Math.round((await lanes.first().evaluate((p) => p.scrollLeft)) - beforeParallel.left),
+      )
+      .toBe(30);
+    await expect
+      .poll(async () =>
+        Math.round((await lanes.first().evaluate((p) => p.scrollTop)) - beforeParallel.top),
+      )
+      .toBe(40);
+    await touch("touchEnd", [at(2, 3, -15)]);
+    const offset = await lanes.first().evaluate((p) => p.scrollTop);
+    await touch("touchMove", [at(1, -53, 5)]);
+    await expect.poll(() => lanes.first().evaluate((p) => p.scrollTop)).toBe(offset - 20);
+    await touch("touchCancel", []);
+    await expect(page.locator(".zoom-canvas")).not.toHaveClass(/is-panning/);
+    expect(await page.evaluate(() => window.visualViewport?.scale)).toBe(1);
+
+    // At the 10000% maximum zoom limit, outward pinch + midpoint pan must still follow fingers
+    // and never leave stale anchors behind for a later resize.
+    await lanes.nth(1).focus();
+    for (let step = 0; step < 24; step++) await lanes.nth(1).press("+");
+    await expect(page.getByLabel("Zoom level")).toHaveText("10000%");
+    const beforeMaxPan = await lanes
+      .first()
+      .evaluate((p) => ({ left: p.scrollLeft, top: p.scrollTop }));
+    await touch("touchStart", [at(1, -20, 0), at(2, 20, 0)]);
+    await touch("touchMove", [at(1, -60, -25), at(2, 0, -25)]);
+    await expect
+      .poll(async () =>
+        Math.round((await lanes.first().evaluate((p) => p.scrollLeft)) - beforeMaxPan.left),
+      )
+      .toBe(30);
+    await expect
+      .poll(async () =>
+        Math.round((await lanes.first().evaluate((p) => p.scrollTop)) - beforeMaxPan.top),
+      )
+      .toBe(25);
+    await touch("touchEnd", []);
+    await lanes.nth(1).evaluate((p) => p.scrollTo(0, 0));
+    await expect.poll(() => lanes.first().evaluate((p) => p.scrollLeft + p.scrollTop)).toBe(0);
+    const maxViewport = page.viewportSize();
+    if (maxViewport) {
+      await page.setViewportSize({ ...maxViewport, width: maxViewport.width + 40 });
+      expect(await lanes.first().evaluate((p) => p.scrollLeft + p.scrollTop)).toBe(0);
+      await page.setViewportSize(maxViewport);
+    }
+
+    await page.getByRole("button", { name: "Fit to window", exact: true }).click();
+    const fitted = await page.getByLabel("Zoom level").innerText();
+    await touch("touchStart", [at(1, -18, 0), at(2, 18, 0)]);
+    // Staggered per-finger packet arrival introduces transient ~3px spread jitter during a parallel pan.
+    await touch("touchMove", [at(1, -18, 15), at(2, 18, 0)]);
+    await touch("touchMove", [at(1, -18, 20), at(2, 18, 20)]);
+    await expect(page.getByLabel("Zoom level")).toHaveText(fitted);
+    await expect(page.getByRole("button", { name: "Fit to window", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await touch("touchMove", [at(1, -32, 20), at(2, 32, 20)]);
+    await touch("touchEnd", []);
+    await expect(page.getByLabel("Zoom level")).toHaveText(fitted);
+
+    // Pinching an underfilled Side-by-side lane centered must stay centered after viewport resize.
+    const initialSize = page.viewportSize();
+    if (initialSize && initialSize.width >= 1000) {
+      await page.getByRole("button", { name: "Fit to window", exact: true }).click();
+      const centerMetric = laneAt(await metrics(), 1);
+      const cx = Math.round(centerMetric.x);
+      const cy = Math.round(centerMetric.y);
+      await touch("touchStart", [
+        { id: 1, x: cx - 60, y: cy },
+        { id: 2, x: cx + 60, y: cy },
+      ]);
+      await touch("touchMove", [
+        { id: 1, x: cx - 30, y: cy },
+        { id: 2, x: cx + 30, y: cy },
+      ]);
+      await touch("touchEnd", []);
+      await expect(page.getByLabel("Zoom level")).toHaveText("25%");
+      await page.setViewportSize({ ...initialSize, width: initialSize.width + 360 });
+      await expect
+        .poll(() =>
+          lanes.nth(1).evaluate((pane) => {
+            const surface = pane.querySelector(".image-surface")?.getBoundingClientRect();
+            const bounds = pane.getBoundingClientRect();
+            if (!surface) return Infinity;
+            const left = surface.left - bounds.left - pane.clientLeft;
+            const right = bounds.left + pane.clientLeft + pane.clientWidth - surface.right;
+            return Math.abs(left - right);
+          }),
+        )
+        .toBeLessThan(2);
+      await page.setViewportSize(initialSize);
+    }
+
+    // Clamped pre-pinch pan, edge-clamped pinch pan, and 25% limit reversal must stay live.
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await lanes.nth(1).evaluate((p) => p.scrollTo(0, 0));
+    await expect.poll(() => lanes.first().evaluate((p) => p.scrollLeft + p.scrollTop)).toBe(0);
+    const box = await lanes.nth(1).evaluate((p) => {
+      const r = p.getBoundingClientRect();
+      return {
+        left: Math.round(r.left + p.clientLeft),
+        top: Math.round(r.top + p.clientTop),
+        cx: Math.round(r.left + p.clientLeft + p.clientWidth / 2),
+        cy: Math.round(r.top + p.clientTop + p.clientHeight / 2),
+      };
+    });
+    await touch("touchStart", [
+      { id: 1, x: box.left + 40, y: box.top + 60 },
+      { id: 2, x: box.left + 80, y: box.top + 60 },
+    ]);
+    await touch("touchMove", [
+      { id: 1, x: box.left + 100, y: box.top + 130 },
+      { id: 2, x: box.left + 140, y: box.top + 130 },
+    ]);
+    await touch("touchMove", [
+      { id: 1, x: box.left + 80, y: box.top + 130 },
+      { id: 2, x: box.left + 160, y: box.top + 130 },
+    ]);
+    await touch("touchEnd", []);
+    await expect(page.getByLabel("Zoom level")).toHaveText("200%");
+    await expect
+      .poll(() => lanes.first().evaluate((p) => Math.round(p.scrollLeft)))
+      .toBeCloseTo(120, -1);
+    await expect
+      .poll(() => lanes.first().evaluate((p) => Math.round(p.scrollTop)))
+      .toBeCloseTo(130, -1);
+
+    // Edge-clamped inward pinch at (0, 0) must still pan immediately when fingers move up-left.
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await lanes.nth(1).evaluate((p) => p.scrollTo(0, 0));
+    await expect.poll(() => lanes.first().evaluate((p) => p.scrollLeft + p.scrollTop)).toBe(0);
+    await touch("touchStart", [
+      { id: 1, x: box.cx - 50, y: box.cy },
+      { id: 2, x: box.cx + 50, y: box.cy },
+    ]);
+    await touch("touchMove", [
+      { id: 1, x: box.cx - 40, y: box.cy },
+      { id: 2, x: box.cx + 40, y: box.cy },
+    ]);
+    await expect(page.getByLabel("Zoom level")).toHaveText("80%");
+    await touch("touchMove", [
+      { id: 1, x: box.cx - 65, y: box.cy - 30 },
+      { id: 2, x: box.cx + 15, y: box.cy - 30 },
+    ]);
+    await touch("touchEnd", []);
+    await expect
+      .poll(() => lanes.first().evaluate((p) => Math.round(p.scrollTop)))
+      .toBeCloseTo(30, 0);
+
+    // Reversing outward after clamping at 25% must respond immediately without dead-zone travel.
+    await touch("touchStart", [
+      { id: 1, x: box.cx - 48, y: box.cy },
+      { id: 2, x: box.cx + 48, y: box.cy },
+    ]);
+    await touch("touchMove", [
+      { id: 1, x: box.cx - 12, y: box.cy },
+      { id: 2, x: box.cx + 12, y: box.cy },
+    ]);
+    await expect(page.getByLabel("Zoom level")).toHaveText("25%");
+    await touch("touchMove", [
+      { id: 1, x: box.cx - 24, y: box.cy },
+      { id: 2, x: box.cx + 24, y: box.cy },
+    ]);
+    await touch("touchEnd", []);
+    await expect(page.getByLabel("Zoom level")).toHaveText("50%");
+
+    // Zooming out when Fit to window is already <= 25% must keep Fit to window active.
+    const currentViewport = page.viewportSize();
+    if (currentViewport) {
+      await page.setViewportSize({ width: currentViewport.width, height: 500 });
+      await page.getByRole("button", { name: "Fit to window", exact: true }).click();
+      const fitButton = page.getByRole("button", { name: "Fit to window", exact: true });
+      await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      await lanes.nth(1).focus();
+      await lanes.nth(1).press("-");
+      await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      const shortBox = await lanes.nth(1).evaluate((p) => {
+        const r = p.getBoundingClientRect();
+        return {
+          cx: Math.round(r.left + p.clientLeft + p.clientWidth / 2),
+          cy: Math.round(r.top + p.clientTop + p.clientHeight / 2),
+        };
+      });
+      const lead = { id: 5, lane: 1, x: 45, y: 60 },
+        peer = { id: 6, lane: 1, x: 85, y: 60 };
+      await laneTouches(page, "touchstart", [lead, peer]);
+      await laneTouches(page, "touchmove", [{ ...lead, x: 57 }, peer], [{ ...lead, x: 57 }]);
+      await laneTouches(
+        page,
+        "touchmove",
+        [
+          { ...lead, x: 57 },
+          { ...peer, x: 97 },
+        ],
+        [{ ...peer, x: 97 }],
+      );
+      await laneTouches(
+        page,
+        "touchmove",
+        [
+          { ...lead, x: 57 },
+          { ...peer, x: 98 },
+        ],
+        [{ ...peer, x: 98 }],
+      );
+      await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      await laneTouches(
+        page,
+        "touchmove",
+        [
+          { ...lead, x: 57 },
+          { ...peer, x: 108 },
+        ],
+        [{ ...peer, x: 108 }],
+      );
+      await expect(fitButton).toHaveAttribute("aria-pressed", "false");
+      await laneTouches(page, "touchend", [], [lead, peer]);
+      await fitButton.click();
+      await page.mouse.move(shortBox.cx, shortBox.cy);
+      await page.keyboard.down("Control");
+      try {
+        await page.mouse.wheel(0, 100);
+      } finally {
+        await page.keyboard.up("Control");
+      }
+      await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      await touch("touchStart", [
+        { id: 1, x: shortBox.cx - 40, y: shortBox.cy },
+        { id: 2, x: shortBox.cx + 40, y: shortBox.cy },
+      ]);
+      // Drift at the fitted floor can move an underfilled axis without committing a manual pinch.
+      for (const dx of [12, 22, 30]) {
+        await touch("touchMove", [
+          { id: 1, x: shortBox.cx - 40 + dx, y: shortBox.cy + dx / 2 },
+          { id: 2, x: shortBox.cx + 40, y: shortBox.cy },
+        ]);
+        await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      }
+      await touch("touchMove", [
+        { id: 1, x: shortBox.cx - 20, y: shortBox.cy },
+        { id: 2, x: shortBox.cx + 20, y: shortBox.cy },
+      ]);
+      await touch("touchEnd", []);
+      await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+      await page.setViewportSize(currentViewport);
+    }
+  } finally {
+    await cdp.detach();
+  }
 });
 
 test("image viewer keeps per-mode zoom and cancels interrupted drags", async ({

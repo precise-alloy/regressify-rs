@@ -361,6 +361,28 @@ if [ "$install_desktop" = "1" ] && [ "$os_name" = "Darwin" ]; then
   install_macos_app
 fi
 
+# Record an install-time analytics opt-out where the CLI and desktop app look for it
+# (analytics::opt_out_marker uses directories' data_local_dir). Without DO_NOT_TRACK=1
+# an existing marker is kept, so a routine update never re-enables analytics.
+if [ "${DO_NOT_TRACK:-}" = "1" ]; then
+  if [ "$os_name" = "Darwin" ]; then
+    data_dir="$HOME/Library/Application Support"
+  else
+    # Like the directories crate, ignore a relative XDG_DATA_HOME.
+    case "${XDG_DATA_HOME:-}" in
+      /*) data_dir="$XDG_DATA_HOME" ;;
+      *) data_dir="$HOME/.local/share" ;;
+    esac
+  fi
+  analytics_marker="$data_dir/regressify/analytics-disabled"
+  # Any existing entry already opts out; never write through a symlink.
+  if [ ! -e "$analytics_marker" ] && [ ! -L "$analytics_marker" ]; then
+    mkdir -p "$data_dir/regressify" && : > "$analytics_marker" ||
+      fail "Cannot record the analytics opt-out at '$analytics_marker'"
+  fi
+  printf 'Anonymous usage analytics disabled (%s)\n' "$analytics_marker"
+fi
+
 if [ "${REGRESSIFY_SKIP_CHROMIUM:-0}" != "1" ]; then
   printf 'Preparing managed Chromium build...\n'
   if ! "$install_dir/regressify" install; then

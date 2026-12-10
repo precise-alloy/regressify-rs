@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 pub mod macos_install;
 
+use crate::helpers::FileLock;
+
 pub const CURRENT_VERSION: &str = match option_env!("REGRESSIFY_DESKTOP_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
@@ -991,7 +993,7 @@ enum CheckMode {
 }
 
 pub struct UpdateLease {
-    _lock: fs::File,
+    _lock: FileLock,
     cache: PathBuf,
 }
 
@@ -1004,8 +1006,8 @@ impl UpdateLease {
             .create(true)
             .truncate(false)
             .open(cache.join("coordinator.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Some(Self {
+        match FileLock::try_exclusive(lock) {
+            Ok(lock) => Ok(Some(Self {
                 _lock: lock,
                 cache: cache.to_path_buf(),
             })),
@@ -1043,7 +1045,7 @@ impl UpdateLease {
     }
 }
 
-fn lock_cache(cache: &Path) -> Result<fs::File> {
+fn lock_cache(cache: &Path) -> Result<FileLock> {
     fs::create_dir_all(cache).context("Cannot create the update cache")?;
     let lock = OpenOptions::new()
         .read(true)
@@ -1051,9 +1053,8 @@ fn lock_cache(cache: &Path) -> Result<fs::File> {
         .create(true)
         .truncate(false)
         .open(cache.join("update.lock"))?;
-    lock.try_lock()
-        .map_err(|error| anyhow::anyhow!("Update cache is in use or cannot be locked: {error}"))?;
-    Ok(lock)
+    FileLock::try_exclusive(lock)
+        .map_err(|error| anyhow::anyhow!("Update cache is in use or cannot be locked: {error}"))
 }
 
 #[derive(Debug)]
@@ -5822,18 +5823,41 @@ mod tests {
                 (preparation.await, true)
             }
         };
-        assert!(
-            result.is_err(),
-            "{mode} completed while a child was still running"
-        );
-        if lock_path.exists() {
-            let hold = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .unwrap();
-            hold.try_lock().expect("Preparation child survived cleanup");
-        }
+        let error = result.expect_err("Preparation completed while a descendant was still running");
+        let expected = if became_ready && mode != "timeout" {
+            "Download cancelled. No update was installed"
+        } else {
+            "Update binary preparation timed out; retry later"
+        };
+        assert_eq!(error.to_string(), expected, "{mode}: {error:#}");
+        let hold = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(hold) => hold,
+            Err(error) if !became_ready && error.kind() == std::io::ErrorKind::NotFound => {
+                return false;
+            }
+            Err(error) => panic!("{mode}: cannot open preparation descendant lock: {error}"),
+        };
+        // Windows can release a terminated process's file locks asynchronously.
+        // A surviving fixture never unlocks: it parks with this handle held.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match hold.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(fs::TryLockError::Error(error)) => {
+                        panic!("{mode}: cannot check preparation descendant lock: {error}");
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode}: descendant lock still held 5s after cleanup"));
         became_ready
     }
 }

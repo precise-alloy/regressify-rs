@@ -98,6 +98,12 @@ if ($SmokeTest) {
     foreach ($path in @($desktopShortcut, $programGroup, $legacyProgramGroup, $pathOwner) + @($contextMenus.Path)) {
         if (Test-Path -LiteralPath $path) { throw "Installer smoke tests will not modify existing shell integration: $path" }
     }
+    # Setup is per-user, so the opt-out marker is the runner's real choice; silent setup keeps
+    # it and uninstall removes it. Refuse rather than change it.
+    $analyticsMarker = Join-Path $env:LOCALAPPDATA 'regressify\analytics-disabled'
+    if (Test-Path -LiteralPath $analyticsMarker) {
+        throw "Installer smoke tests will not modify an existing analytics opt-out: $analyticsMarker"
+    }
     function Get-UserPathState {
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
         try {
@@ -237,7 +243,9 @@ if ($SmokeTest) {
             if ($command -cne $expected) { throw "Folder context-menu command is incorrect: $command" }
         }
     }
+    $originalAnalyticsFixture = $env:REGRESSIFY_TEST_NO_ANALYTICS
     try {
+        $env:REGRESSIFY_TEST_NO_ANALYTICS = '1'
         $prepareLog = Join-Path $fixture 'prepare.log'
         $runningForPrepare = [System.Threading.Mutex]::new($false, 'Local\Regressify.Desktop.Running.ED6F0908-7E11-4608-A532-E43482AA117B')
         try {
@@ -316,6 +324,15 @@ if ($SmokeTest) {
         if ($skipOutput -notmatch 'Chromium preparation skipped' -or $skipOutput -match 'Chromium: Checking Chromium cache') {
             throw 'Explicit Chromium skip did not leave preparation to Reference/Test.'
         }
+        if (Test-Path -LiteralPath $analyticsMarker) { throw 'Default installation must keep analytics enabled.' }
+        if ((Invoke-InstallerFixture $installer ($arguments + @('/SKIPCHROMIUM=1', '/MERGETASKS=!analytics'))) -ne 0) {
+            throw 'Silent analytics opt-out installation failed.'
+        }
+        if (-not (Test-Path -LiteralPath $analyticsMarker -PathType Leaf)) { throw 'Silent opt-out did not record the analytics marker.' }
+        if ((Invoke-InstallerFixture $installer ($arguments + @('/SKIPCHROMIUM=1'))) -ne 0) {
+            throw 'Silent upgrade after the analytics opt-out failed.'
+        }
+        if (-not (Test-Path -LiteralPath $analyticsMarker -PathType Leaf)) { throw 'Upgrade did not keep the previous analytics opt-out.' }
         $parts = @($Version.Split('.') | ForEach-Object { [int]$_ })
         for ($index = 3; $index -ge 0; $index--) {
             if ($parts[$index] -gt 0) {
@@ -332,8 +349,9 @@ if ($SmokeTest) {
         if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $originalHash) { throw 'An unsuccessful installation changed the executable.' }
         if ((Get-FileHash -LiteralPath $installedCli -Algorithm SHA256).Hash -ne $originalCliHash) { throw 'An unsuccessful installation changed the CLI.' }
         Assert-InstallerCliPath
-        Write-Output 'Fresh install, CLI lookup through user PATH, Chromium cache reuse/network fallback/skip, visible update foreground handoff, fully silent setup, shortcuts, folder context menus, running-app protection and downgrade protection passed.'
+        Write-Output 'Fresh install, CLI lookup through user PATH, Chromium cache reuse/network fallback/skip, visible update foreground handoff, fully silent setup, analytics opt-out, shortcuts, folder context menus, running-app protection and downgrade protection passed.'
     } finally {
+        $env:REGRESSIFY_TEST_NO_ANALYTICS = $originalAnalyticsFixture
         if (Test-Path -LiteralPath $uninstaller) {
             $uninstallLog = Join-Path $fixture 'uninstall.log'
             $result = Invoke-InstallerFixture $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + $uninstallLog + '"'))
@@ -356,6 +374,7 @@ if ($SmokeTest) {
                 if (Test-Path -LiteralPath $path) { throw "Uninstall left shell integration behind: $path" }
             }
             if ($sentinel -and -not (Test-Path -LiteralPath $sentinel)) { throw 'Uninstall removed user data.' }
+            if (Test-Path -LiteralPath $analyticsMarker) { throw 'Uninstall left the analytics opt-out marker behind.' }
             Write-Output 'Uninstall removed both executables, its PATH entry, shortcuts and context menus; user data and unrelated PATH entries were preserved.'
         }
     }
