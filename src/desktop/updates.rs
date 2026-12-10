@@ -3535,7 +3535,7 @@ mod tests {
         let record = dir.path().join("args");
         let good = script(
             "good",
-            &format!("printf '%s ' \"$@\" > {}", record.display()),
+            &format!("printf '%s ' \"$@\" > '{}'", record.display()),
         );
         assert!(open_new_instance_bounded(
             &good,
