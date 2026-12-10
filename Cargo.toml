@@ -65,7 +65,7 @@ serde = { version = "1.0.152", features = ["derive", "rc"] }
 serde_json = { version = "1.0.91", features = ["raw_value"] }
 schemars = "1"
 serde_yaml = "0.9.34"
-sha1 = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 sha2 = "0.10.7"
 similar = { version = "2.7", optional = true }
 strsim = { version = "0.11", optional = true }
