@@ -59,7 +59,7 @@ rayon = "1.11.0"
 regex = "1"
 reqwest = { version = "0.13", features = ["blocking", "json", "stream" ] }
 rgb = "0.8"
-rfd = { version = "0.15", optional = true }
+rfd = { version = "0.18", optional = true }
 saphyr-parser = { version = "0.0.12", optional = true }
 serde = { version = "1.0.152", features = ["derive", "rc"] }
 serde_json = { version = "1.0.91", features = ["raw_value"] }
