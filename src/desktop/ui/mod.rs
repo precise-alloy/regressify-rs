@@ -3144,7 +3144,21 @@ impl Workbench {
                             && !this.unsaved(cx)
                             && !this.runs.read(cx).running()
                         {
-                            this.quit_or_install(cx);
+                            // A landing draft opened during the save wait gets the same
+                            // Save/Discard/Keep editing guard as a native close. A guarded
+                            // update restart re-arms `install_on_close` when it continues.
+                            let install = this.updates.read(cx).install_on_close;
+                            let guarded = if install {
+                                this.guard_landing_restart(window, cx)
+                            } else {
+                                this.guard_landing_close(window, cx)
+                            };
+                            if guarded {
+                                this.updates
+                                    .update(cx, |state, _| state.install_on_close = false);
+                            } else {
+                                this.quit_or_install(cx);
+                            }
                         } else {
                             this.updates
                                 .update(cx, |state, _| state.install_on_close = false);
