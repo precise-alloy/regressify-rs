@@ -45,6 +45,17 @@ up to 100 events for 30 days. To turn this off and clear pending events, opt out
 **About**, or set `DO_NOT_TRACK=1`. Events that were already sent aren't deleted; see
 [Anonymous usage data](/docs/desktop-app/install/#anonymous-usage-data).
 
+## Check a report link before sharing
+
+Open a capture from **Open Site** and copy the full comparison URL. Paste it directly into a clean browser profile, or
+use a [separate browser desktop](https://cloudbrowser.tv/browser-in-browser) if you need to check from another machine.
+For a private report, sign in with the same access a recipient will have. Check that the reference and test images load
+for a capture that has both.
+
+If the overview loads but the pasted comparison URL returns 404, check that the host serves the generated `index.html`
+for `/suites/*` routes. If the comparison opens but its images are missing, check that the generated `_snapshot/images/`
+files were deployed with the report.
+
 ## Update a site
 
 The Deploy dialog compares your selection with the suites the site already serves.
