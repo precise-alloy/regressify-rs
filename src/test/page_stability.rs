@@ -164,12 +164,21 @@ async fn hide_text_carets(page: &Page) -> Result<()> {
         super::runtime::evaluate_main_document(
             page,
             r#"(() => {
-                const styleId = '__regressify_capture_stability__';
-                if (!document.getElementById(styleId)) {
-                    const style = document.createElement('style');
-                    style.id = styleId;
-                    style.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
-                    (document.head || document.documentElement).appendChild(style);
+                // Inline styles can be silently blocked by CSP. Construct each sheet in
+                // its own document and follow focus across accessible style boundaries.
+                let root = document;
+                while (root) {
+                    const doc = root.ownerDocument || root;
+                    const sheet = new doc.defaultView.CSSStyleSheet();
+                    sheet.replaceSync('*, *::before, *::after { caret-color: transparent !important; }');
+                    const rule = sheet.cssRules[0].cssText;
+                    if (!root.adoptedStyleSheets.some(s => !s.disabled && !s.media.length &&
+                        s.cssRules.length === 1 && s.cssRules[0].cssText === rule)) {
+                        root.adoptedStyleSheets.push(sheet);
+                    }
+                    const active = root.activeElement;
+                    root = active?.shadowRoot ||
+                        (active?.localName === 'iframe' ? active.contentDocument : null);
                 }
             })()"#,
         ),
@@ -567,6 +576,56 @@ mod tests {
             .await
             .expect("Missing or non-positive screenshot delays must not wait");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium; run regressify install"]
+    async fn caret_hiding_survives_strict_style_csp_and_focused_nested_roots() -> Result<()> {
+        let (mut browser, handler, directory) =
+            crate::test::browser_tests::launch_browser("caret-csp", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            page.evaluate(
+                r#"(() => {
+                    const policy = document.createElement('meta');
+                    policy.httpEquiv = 'Content-Security-Policy';
+                    policy.content = "style-src 'none'";
+                    document.head.append(policy);
+                    const theme = new CSSStyleSheet();
+                    theme.replaceSync('input { color: rgb(14, 160, 80); }');
+                    document.adoptedStyleSheets = [theme];
+                    window.main = document.body.appendChild(document.createElement('input'));
+                    main.focus();
+                    const frame = document.body.appendChild(document.createElement('iframe'));
+                    const doc = frame.contentDocument;
+                    window.shadow = doc.body.appendChild(doc.createElement('div')).attachShadow({mode:'open'});
+                    window.nested = shadow.appendChild(doc.createElement('input'));
+                    nested.value = 'abcd';
+                })()"#,
+            ).await?;
+            hide_text_carets(&page).await?;
+            anyhow::ensure!(page.evaluate(
+                "document.activeElement === main && getComputedStyle(main).caretColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(main).color === 'rgb(14, 160, 80)'"
+            ).await?.into_value::<bool>()?, "Strict CSP blocked caret suppression or theme was lost");
+            page.evaluate(
+                "document.adoptedStyleSheets = [document.adoptedStyleSheets[0]]; nested.focus(); nested.setSelectionRange(2, 2)"
+            ).await?;
+            for _ in 0..2 {
+                hide_text_carets(&page).await?;
+                anyhow::ensure!(page.evaluate(r#"document.adoptedStyleSheets.length === 2 &&
+                    getComputedStyle(main).caretColor === 'rgba(0, 0, 0, 0)' &&
+                    shadow.adoptedStyleSheets.length === 1 && shadow.activeElement === nested &&
+                    nested.selectionStart === 2 && nested.selectionEnd === 2 &&
+                    getComputedStyle(nested).caretColor === 'rgba(0, 0, 0, 0)'"#)
+                    .await?.into_value::<bool>()?, "Nested caret, focus, selection or stylesheet reuse changed");
+            }
+            page.close().await?;
+            Ok(())
+        }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = fs::remove_dir_all(directory);
+        result
     }
 
     #[tokio::test]

@@ -858,7 +858,7 @@ cannot load their missing content.
 
 Set `delay: 0` to skip the explicit delay, `settleTimeout: 0` to disable settling, or `freezeAnimations: false` when an animated intermediate state is intentional. `postInteractionWait` remains a separate wait after actions, before the final captures.
 
-Before capture, blinking text carets are hidden with `caret-color: transparent`, independently of animation freezing and settling. Focus, selection, and input values are preserved. Re-capture affected reference/test screenshots if they already contain a visible caret; rerunning `compare` alone cannot remove caret pixels from existing PNGs.
+Before capture, blinking text carets are hidden with `caret-color: transparent`, independently of animation freezing and settling. Focus, selection, and input values are preserved. This works under strict style CSP and follows focus into same-origin iframes and open shadow roots. Cross-origin frames and closed shadow roots may still show a caret. Re-capture affected reference/test screenshots if they already contain a visible caret; rerunning `compare` alone cannot remove caret pixels from existing PNGs.
 
 With `imageSimplification: pixelate`, preparation also flags qualifying images
 for [image simplification](#image-simplification) after the second animation

@@ -2353,10 +2353,11 @@ async fn element_areas(
         .collect()
 }
 
-/// Regressify-owned page state; every value must stay zero in mode `none`.
+/// Count only simplification sheets, independently of caret suppression.
 const SIMPLIFICATION_DOM_STATE: &str = "({ \
     hosts: document.querySelectorAll('svg[id^=\"regressify-simplify-host-\"]').length, \
-    sheets: document.adoptedStyleSheets.length, \
+    sheets: document.adoptedStyleSheets.filter(sheet => [...sheet.cssRules].some(\
+        rule => rule.cssText.includes('regressify-simplify-filter-'))).length, \
     flags: document.querySelectorAll('[data-regressify-simplify]').length, \
     filters: [...document.querySelectorAll('img, video, svg image')].map(element => getComputedStyle(element).filter).filter(filter => filter !== 'none') })";
 

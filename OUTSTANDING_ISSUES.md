@@ -401,15 +401,15 @@ are historical evidence, not open implementation tasks.
 
 ## Document CSS Under Strict CSP And In Frames (2026-10-27)
 
+- Resolved for [caret hiding](src/test/page_stability.rs) on 2026-12-17:
+  constructed stylesheets work under strict CSP and follow focus into same-origin
+  iframes and open shadow roots. Cross-origin frames and closed roots remain
+  out of reach. The Chromium regression also checks application sheet replacement.
 - Open, confirmed: [document hooks](src/test/hooks.rs) inject the CSS override
   (`common/_override.css` or `cssOverridePath`) and the `hideSelectors` and
-  `removeSelectors` rules as one `<style>` element, and
-  [caret hiding](src/test/page_stability.rs) adds another. A page whose Content
-  Security Policy limits `style-src` without `'unsafe-inline'` blocks both while
-  hook setup still succeeds, so the override, masks, and caret hiding are silently
-  missing from captures unless `bypassCsp: true`. Image simplification is
-  unaffected: its filter uses CSSOM and an adopted constructed stylesheet.
-- Both elements reach only the main document of the captured page (after each
+  `removeSelectors` rules as one `<style>` element. A strict `style-src` can
+  silently block it unless `bypassCsp: true`. Image simplification is unaffected.
+- The hook stylesheet reaches only the main document of the captured page (after each
   navigation and `switchTab`), never iframes. This limitation affects configured
   lists, not action-level `hide` and `remove`. The [scenario docs](docs/create-scenario.md),
   schema descriptions, and [MCP recipes](src/mcp/guides/recipes.md) now
