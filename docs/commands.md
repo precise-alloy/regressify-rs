@@ -845,8 +845,9 @@ scenarios:
 Every `save` checkpoint and the final capture sequence share the resolved `delay` and one `settleTimeout` budget for font/image readiness plus DOM/layout quiet. Animation freezing runs before and after settling to catch newly started animations. Capture preparation does not repeat lazy-load scrolling or move the pointer. Settling remains best-effort: a timeout or settling error is logged and capture continues.
 
 Settling rechecks fonts and image sources throughout the quiet window. An incomplete
-lazy image without a layout box (for example, inside `display: none`) does not
-block a capture unless it reappears. Offscreen images with layout boxes still
+lazy image in a hidden subtree (for example, `display: none`, a closed `details`
+panel or `content-visibility: hidden`) does not block a capture unless it
+reappears. Offscreen images in rendered content still
 count. In the capture log, a timeout identifies pending `fonts`, `images`, or
 `stable` (DOM or layout quiet). A failed font face is reported separately:
 the browser can finish loading and still render fallback text. Neither warning

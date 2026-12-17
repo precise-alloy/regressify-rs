@@ -498,9 +498,9 @@ fn build_settle_script(timeout_ms: u64, quiet_window_ms: u64) -> String {
             const imagePending = (image) => {
                 if (!image.complete) {
                     decodes.delete(image);
-                    // Chromium may never request a lazy image under display:none. Offscreen
-                    // boxes still matter for full-page captures, and hidden images can reappear.
-                    return image.loading !== 'lazy' || image.getClientRects().length !== 0;
+                    // Closed details and other skipped subtrees can have client rects but
+                    // never request lazy images. The default check still includes offscreen boxes.
+                    return image.loading !== 'lazy' || image.checkVisibility();
                 }
                 if (!image.naturalWidth || typeof image.decode !== 'function') return false;
                 const source = image.currentSrc || image.src;
@@ -798,14 +798,17 @@ mod tests {
 
         let png = lodepng::encode32(&[rgb::RGBA8::new(14, 160, 80, 255)], 1, 1)?;
         let site = Site::new(move |request| {
-            if request.url() == "/slow.png" {
+            if request.url().starts_with("/slow.png") {
                 std::thread::sleep(Duration::from_millis(950));
                 let _ = request.respond(tiny_http::Response::from_data(png.clone()));
             } else {
                 let _ = request.respond(
                     tiny_http::Response::from_string(
                         "<!doctype html><style>div { display: none }</style>\
-                     <div><img loading=lazy width=32 height=32 src=/slow.png></div>",
+                         <div><img loading=lazy width=32 height=32 src=/slow.png></div>\
+                         <details><summary>Open</summary><img loading=lazy src=/slow.png?details></details>\
+                         <section hidden=until-found><img loading=lazy src=/until-found.png></section>\
+                         <section style='content-visibility:hidden'><img loading=lazy src=/hidden.png></section>",
                     )
                     .with_header(
                         tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap(),
@@ -825,7 +828,7 @@ mod tests {
                 "Hidden lazy image blocked settling: {hidden:?}"
             );
             anyhow::ensure!(
-                page.evaluate("!document.images[0].complete")
+                page.evaluate("[...document.images].every(image => !image.complete)")
                     .await?
                     .into_value::<bool>()?
             );
@@ -840,6 +843,15 @@ mod tests {
                     .await?
                     .into_value::<bool>()?,
                 "Settled before the newly visible image loaded"
+            );
+
+            page.evaluate("document.querySelector('details').open = true").await?;
+            let expanded = wait_for_page_settle(&runtime, Duration::from_secs(4)).await?;
+            anyhow::ensure!(expanded.settled);
+            anyhow::ensure!(
+                page.evaluate("document.images[1].naturalWidth === 1 && !document.images[2].complete && !document.images[3].complete")
+                    .await?.into_value::<bool>()?,
+                "Expanded image must load without waiting on the still-hidden sections"
             );
 
             page.evaluate(

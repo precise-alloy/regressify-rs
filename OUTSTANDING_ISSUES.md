@@ -7,8 +7,9 @@ are historical evidence, not open implementation tasks.
 
 - Resolved: [settling](src/test/page_stability.rs) could capture fallback text
   during a new font load without a DOM mutation, or time out on hidden lazy
-  images with no layout box. Both failures reproduced in managed Chromium.
-  Settling now rechecks current font readiness, image sources and layout boxes
+  images in hidden subtrees, including closed `details` panels that still
+  report client rectangles. Both failures reproduced in managed Chromium.
+  Settling now rechecks current font readiness, image sources and visibility
   within one deadline. Failed faces and timeout conditions are separate warnings.
   A timeout alone is not evidence of a font failure.
 - Resolved: Chromiumoxide's ordinary request timeout ended a 70-second settle
