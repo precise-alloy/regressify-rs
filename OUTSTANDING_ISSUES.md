@@ -18,6 +18,10 @@ are historical evidence, not open implementation tasks.
 
 ## Dependency Update Checks (2026-12-02)
 
+- Resolved 2026-12-17: `sha1` 0.11 digest output no longer implements
+  `LowerHex`, breaking desktop builds. [Netlify](src/desktop/deployment/netlify.rs)
+  now encodes each byte as two lowercase hex digits for manifest generation,
+  upload verification and [incremental reuse](src/desktop/deployment/incremental.rs).
 - Resolved: after the PostHog SDK upgrade, two loopback tests expected the old
   batch API and the sender relied on the SDK to reject future timestamps. The
   [delivery tests](src/analytics/delivery_tests.rs) now use the current capture
