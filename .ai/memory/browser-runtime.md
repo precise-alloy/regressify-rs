@@ -1,6 +1,6 @@
 # Browser Runtime
 
-Verified: 2026-10-20
+Verified: 2026-12-17
 
 - [Script hooks](../../src/test/hooks.rs) run entirely in Chromium: document-start
   `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` after readiness and
@@ -63,11 +63,11 @@ Verified: 2026-10-20
   changes, URL timeout expiry, and frame-scoped URL matching. Run their ignored
   tests with the managed Chromium cache; do not use real credentials or baselines.
 - The [lazy-load pass](../../src/test/page_stability.rs) bypasses CSS smooth
-  scrolling and checks both scroll offsets for a quiet window at the top. A fixed
-  500 ms delay previously returned mid-scroll in action-free scenarios. The live
-  [scenario regression](../../src/test/test_scenario.rs) reproduces this with
-  capture settling disabled; page-stability fixtures cover delayed/interrupted
-  returns and the blocked-scroll deadline. Both fixtures require managed Chromium.
+  scrolling and checks both offsets for a quiet window at the top even with
+  settling disabled. Browser fixtures cover delayed, interrupted and blocked returns.
+- [Settling tests](../../src/test/page_stability.rs) reproduce new font cycles
+  without DOM mutations and hidden lazy images that never load. Check the current
+  font promise after layout; distinguish failed faces from pending resources.
 - The lazy-load pass now holds visible native/deferred image and picture sources
   and common lazy-loader backgrounds until ready, rather than accepting decoded
   placeholders. Intersections exclude clipped slides; growing page height is

@@ -12,6 +12,7 @@ description: 'Use when changing screenshot settling, lazy loading, animation fre
 ## Procedure and Invariants
 
 1. Preserve bounded DOM/resource/font/image/layout readiness and configurable settling. Avoid replacing observable conditions with arbitrary sleeps.
+1. Recheck the current font readiness promise after layout even without a DOM mutation. A failed face is terminal, not a timeout. Track current image sources, not stale load listeners; skip incomplete lazy images with no layout box, not offscreen boxes. Keep font failures and timeout conditions categorical in diagnostics.
 1. Run lazy-load scrolling after initial navigation/readiness hooks and before prerequisite, scenario, or legacy actions so it cannot disturb their hover or scroll state. `noScrollTop` skips this pass; keep it distinct from selecting a viewport-only capture.
 1. Bypass CSS smooth scrolling for the lazy-load pass and verify both offsets stay at the top for a quiet window before returning. Bound the completion wait and propagate failure; a fixed delay or later capture settling is not proof that scrolling finished.
 1. Resolve `lazyLoadScrollDelay` (default 250 ms, zero allowed) and `lazyLoadTimeout` (default 20000 ms, positive) independently through scenario -> suite -> workspace. Hold each viewport until visible native/deferred images decode and common lazy-loader states finish, including picture sources and LazySizes backgrounds. Use intersections to exclude clipped slides; decoded placeholders are not loaded sources. Recheck growing document height, bound scroll steps, disconnect observers, and restore the top on failure. Do not rewrite application sources or require global network idle. The total deadline includes the stable return and uses the existing runtime CDP client so long waits are not evicted by Chromiumoxide.
@@ -39,6 +40,7 @@ For scenario and checkpoint preparation, with managed Chromium already installed
 ```sh
 cargo test --lib test::test_scenario::tests::lazy_loading_precedes_actions_and_preserves_hover -- --ignored --exact
 cargo test --lib test::page_stability::tests::lazy_loading_ -- --ignored
+cargo test --lib test::page_stability::tests::settling_ -- --include-ignored
 cargo test --lib test::page_stability::tests::screenshot_preparation_hides_carets_without_blurring_inputs -- --ignored --exact
 cargo test --lib test::test_action::tests::save_actions_wait_for_the_resolved_screenshot_delay -- --ignored --exact
 cargo test --lib test::test_scenario::tests::selector_saves_and_final_captures_match_pixels_and_inventory -- --ignored --exact
