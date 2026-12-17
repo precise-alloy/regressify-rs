@@ -3,6 +3,15 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Screenshot Resource Settling (2026-12-17)
+
+- Resolved: [settling](src/test/page_stability.rs) could capture fallback text
+  during a new font load without a DOM mutation, or time out on hidden lazy
+  images with no layout box. Both failures reproduced in managed Chromium.
+  Settling now rechecks current font readiness, image sources and layout boxes
+  within one deadline. Failed faces and timeout conditions are separate warnings.
+  A timeout alone is not evidence of a font failure.
+
 ## Dependency Update Checks (2026-12-02)
 
 - Resolved: after the PostHog SDK upgrade, two loopback tests expected the old

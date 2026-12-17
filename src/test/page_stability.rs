@@ -13,10 +13,65 @@ const DOM_READY_POLL: Duration = Duration::from_millis(100);
 const EVALUATION_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_QUIET_WINDOW_MS: u64 = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettleResult {
     pub settled: bool,
+    #[serde(rename = "elapsed")]
     pub elapsed_ms: u64,
+    pending_fonts: bool,
+    pending_images: bool,
+    failed_fonts: bool,
+}
+
+impl SettleResult {
+    fn record(self) {
+        if self.failed_fonts {
+            diagnostics::event(
+                Stage::ScreenshotSettling,
+                DiagnosticEvent::Decision,
+                Severity::Warn,
+                [
+                    (Field::Condition, FieldValue::Kind(SafeValue::Fonts)),
+                    (Field::State, FieldValue::Kind(SafeValue::Failed)),
+                ],
+            );
+        }
+        let elapsed = (Field::ElapsedMs, FieldValue::Number(self.elapsed_ms));
+        if self.settled {
+            diagnostics::event(
+                Stage::ScreenshotSettling,
+                DiagnosticEvent::Decision,
+                Severity::Debug,
+                [
+                    (Field::State, FieldValue::Kind(SafeValue::Complete)),
+                    elapsed,
+                ],
+            );
+            return;
+        }
+        for (pending, condition) in [
+            (self.pending_fonts, SafeValue::Fonts),
+            (self.pending_images, SafeValue::Images),
+            (
+                !self.pending_fonts && !self.pending_images,
+                SafeValue::Stable,
+            ),
+        ] {
+            if pending {
+                diagnostics::event(
+                    Stage::ScreenshotSettling,
+                    DiagnosticEvent::Decision,
+                    Severity::Warn,
+                    [
+                        (Field::Reason, FieldValue::Kind(SafeValue::Timeout)),
+                        (Field::Condition, FieldValue::Kind(condition)),
+                        elapsed.clone(),
+                    ],
+                );
+            }
+        }
+    }
 }
 
 pub fn is_dom_ready(state: &str) -> bool {
@@ -66,28 +121,7 @@ async fn prepare_screenshot_inner(
 
     if config.settle_timeout_ms > 0 {
         match wait_for_page_settle(page, Duration::from_millis(config.settle_timeout_ms)).await {
-            Ok(result) if result.settled => {
-                diagnostics::event(
-                    Stage::ScreenshotSettling,
-                    DiagnosticEvent::Decision,
-                    Severity::Debug,
-                    [
-                        (Field::State, FieldValue::Kind(SafeValue::Complete)),
-                        (Field::ElapsedMs, FieldValue::Number(result.elapsed_ms)),
-                    ],
-                );
-            }
-            Ok(result) => {
-                diagnostics::event(
-                    Stage::ScreenshotSettling,
-                    DiagnosticEvent::Decision,
-                    Severity::Warn,
-                    [
-                        (Field::Reason, FieldValue::Kind(SafeValue::Timeout)),
-                        (Field::ElapsedMs, FieldValue::Number(result.elapsed_ms)),
-                    ],
-                );
-            }
+            Ok(result) => result.record(),
             Err(_) => {
                 diagnostics::event(
                     Stage::ScreenshotSettling,
@@ -421,122 +455,87 @@ pub async fn wait_for_page_settle(page: &Page, timeout: Duration) -> Result<Sett
     let result = tokio::time::timeout(budget, super::runtime::evaluate_main_document(page, script))
         .await
         .map_err(|_| anyhow!("Settle wait exceeded {}ms budget", budget.as_millis()))??;
-    let value = result.value().unwrap_or(&serde_json::Value::Null);
-
-    Ok(SettleResult {
-        settled: value
-            .get("settled")
-            .and_then(|field| field.as_bool())
-            .unwrap_or(false),
-        elapsed_ms: value
-            .get("elapsed")
-            .and_then(|field| field.as_u64())
-            .unwrap_or(0),
-    })
+    Ok(result.into_value()?)
 }
 
 fn build_settle_script(timeout_ms: u64, quiet_window_ms: u64) -> String {
     // Use performance.now() rather than Date.now() so pages or ready hooks that
     // freeze Date.now() for deterministic timestamps cannot stall settling.
     format!(
-        r#"(async () => {{
-            const SETTLE_TIMEOUT = {timeout_ms};
-            const QUIET_WINDOW = {quiet_window_ms};
+        "(async () => {{ const SETTLE_TIMEOUT = {timeout_ms}, QUIET_WINDOW = {quiet_window_ms}; {} }})()",
+        r#"
             const POLL = 100;
             const start = performance.now();
             const deadline = start + SETTLE_TIMEOUT;
-            const remaining = () => Math.max(0, deadline - performance.now());
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-            const waitWithinDeadline = (promise) => new Promise((resolve) => {{
-                const ms = remaining();
-                if (ms === 0) {{ resolve(false); return; }}
-                let done = false;
-                const finish = (completed) => {{
-                    if (done) return;
-                    done = true;
-                    clearTimeout(timer);
-                    resolve(completed);
-                }};
-                const timer = setTimeout(() => finish(false), ms);
-                Promise.resolve(promise).then(() => finish(true), () => finish(true));
-            }});
-
-            let lastMutation = performance.now();
-            let resourceGeneration = 0;
-            const relevantAttributes = new Set([
-                'class', 'style', 'src', 'srcset', 'href', 'width', 'height', 'hidden', 'open',
-            ]);
-            const observer = new MutationObserver((mutations) => {{
-                const relevant = mutations.some((mutation) =>
-                    mutation.type !== 'attributes' || relevantAttributes.has(mutation.attributeName)
-                );
-                if (relevant) {{
-                    lastMutation = performance.now();
-                    resourceGeneration++;
-                }}
-            }});
-            observer.observe(document.documentElement, {{
+            let lastChange = start;
+            const observer = new MutationObserver(() => { lastChange = performance.now(); });
+            observer.observe(document, {
                 attributes: true, childList: true, subtree: true, characterData: true,
-                attributeFilter: Array.from(relevantAttributes),
-            }});
+                attributeFilter: ['class', 'style', 'src', 'srcset', 'sizes', 'loading', 'media',
+                    'href', 'width', 'height', 'hidden', 'open'],
+            });
 
-            const waitForImage = async (image) => {{
-                if (!image.complete) {{
-                    const loaded = new Promise((resolve) => {{
-                        image.addEventListener('load', resolve, {{ once: true }});
-                        image.addEventListener('error', resolve, {{ once: true }});
-                    }});
-                    if (!await waitWithinDeadline(loaded)) return false;
-                }}
-                if (image.complete && image.naturalWidth > 0 && typeof image.decode === 'function')
-                    return waitWithinDeadline(image.decode());
-                return true;
-            }};
-            const waitForResources = async () => {{
-                let fontsReady = true;
-                if (document.fonts && document.fonts.ready)
-                    fontsReady = await waitWithinDeadline(document.fonts.ready);
-                const imageResults = await Promise.all(Array.from(document.images).map(waitForImage));
-                return fontsReady && imageResults.every(Boolean);
-            }};
-
-            const signature = () => {{
-                const root = document.documentElement;
-                const body = document.body || root;
-                return [root.scrollWidth, root.scrollHeight, body.scrollWidth, body.scrollHeight,
-                    window.innerWidth, window.innerHeight].join('x');
-            }};
-
+            // Don't retain event listeners or await stale resources after removal or replacement.
+            const track = (key, promise) => {
+                const entry = { key, pending: true };
+                const done = () => { entry.pending = false; };
+                promise.then(done, done);
+                return entry;
+            };
+            const decodes = new WeakMap();
+            const imagePending = (image) => {
+                if (!image.complete) {
+                    decodes.delete(image);
+                    // Chromium may never request a lazy image under display:none. Offscreen
+                    // boxes still matter for full-page captures, and hidden images can reappear.
+                    return image.loading !== 'lazy' || image.getClientRects().length !== 0;
+                }
+                if (!image.naturalWidth || typeof image.decode !== 'function') return false;
+                const source = image.currentSrc || image.src;
+                let entry = decodes.get(image);
+                if (!entry || entry.key !== source) {
+                    entry = track(source, image.decode());
+                    decodes.set(image, entry);
+                }
+                return entry.pending;
+            };
+            let fontCycle;
+            let pendingFonts = false;
+            let pendingImages = false;
             let lastSignature = '';
             let stableCount = 0;
             let settled = false;
-            let checkedGeneration = -1;
-            let resourcesReady = false;
-            while (remaining() > 0) {{
-                if (checkedGeneration !== resourceGeneration) {{
-                    const generationBeforeCheck = resourceGeneration;
-                    resourcesReady = await waitForResources();
-                    checkedGeneration = generationBeforeCheck;
-                    if (checkedGeneration !== resourceGeneration) {{
-                        resourcesReady = false;
-                        continue;
-                    }}
-                }}
-                await sleep(Math.min(POLL, remaining()));
-                const currentSignature = signature();
-                const quiet = performance.now() - lastMutation >= QUIET_WINDOW;
-                if (resourcesReady && currentSignature === lastSignature && quiet) {{
-                    stableCount++;
-                    if (stableCount >= 2) {{ settled = true; break; }}
-                }} else {{
-                    stableCount = 0;
-                }}
-                lastSignature = currentSignature;
-            }}
-
-            observer.disconnect();
-            return {{ settled, elapsed: Math.round(performance.now() - start) }};
-        }})()"#
+            try {
+                while (true) {
+                    // Flush layout first: CSSOM edits can start a new font cycle without a
+                    // mutation, and the previous FontFaceSet.ready stays fulfilled forever.
+                    const root = document.documentElement;
+                    const body = document.body || root;
+                    const signature = [root.scrollWidth, root.scrollHeight, body.scrollWidth,
+                        body.scrollHeight, window.innerWidth, window.innerHeight].join('x');
+                    const ready = document.fonts?.ready;
+                    if (ready && ready !== fontCycle?.key) fontCycle = track(ready, ready);
+                    pendingFonts = document.fonts?.status === 'loading' || !!fontCycle?.pending;
+                    pendingImages = false;
+                    for (const image of document.images) {
+                        if (imagePending(image)) pendingImages = true;
+                    }
+                    const now = performance.now();
+                    if (now >= deadline) break;
+                    if (pendingFonts || pendingImages || signature !== lastSignature) lastChange = now;
+                    lastSignature = signature;
+                    stableCount = now - lastChange >= QUIET_WINDOW ? stableCount + 1 : 0;
+                    if (stableCount >= 2) { settled = true; break; }
+                    await new Promise(resolve => setTimeout(resolve, Math.min(POLL, deadline - now)));
+                }
+                // A failed face is terminal too: ready resolves after fallback was selected.
+                const failedFonts = Array.from(document.fonts || []).some(face => face.status === 'error');
+                return { settled, elapsed: Math.round(performance.now() - start),
+                    pendingFonts, pendingImages, failedFonts };
+            } finally {
+                observer.disconnect();
+            }
+        "#
     )
 }
 
@@ -726,6 +725,155 @@ mod tests {
         browser.close().await?;
         handler.await?;
         let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium; run regressify install"]
+    async fn settling_tracks_hidden_revealed_and_detached_lazy_images() -> Result<()> {
+        use crate::test::browser_tests::{Site, launch_browser};
+
+        let png = lodepng::encode32(&[rgb::RGBA8::new(14, 160, 80, 255)], 1, 1)?;
+        let site = Site::new(move |request| {
+            if request.url() == "/slow.png" {
+                std::thread::sleep(Duration::from_millis(950));
+                let _ = request.respond(tiny_http::Response::from_data(png.clone()));
+            } else {
+                let _ = request.respond(
+                    tiny_http::Response::from_string(
+                        "<!doctype html><style>div { display: none }</style>\
+                     <div><img loading=lazy width=32 height=32 src=/slow.png></div>",
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap(),
+                    ),
+                );
+            }
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("settle-images", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page(site.origin.as_str()).await?;
+            page.wait_for_navigation().await?;
+            let hidden = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            anyhow::ensure!(
+                hidden.settled,
+                "Hidden lazy image blocked settling: {hidden:?}"
+            );
+            anyhow::ensure!(
+                page.evaluate("!document.images[0].complete")
+                    .await?
+                    .into_value::<bool>()?
+            );
+
+            // CSSOM changes need not deliver a DOM mutation or resize the document.
+            page.evaluate("setTimeout(() => document.styleSheets[0].deleteRule(0), 150)")
+                .await?;
+            let revealed = wait_for_page_settle(&page, Duration::from_secs(4)).await?;
+            anyhow::ensure!(revealed.settled);
+            anyhow::ensure!(
+                page.evaluate("document.images[0].naturalWidth === 1")
+                    .await?
+                    .into_value::<bool>()?,
+                "Settled before the newly visible image loaded"
+            );
+
+            page.evaluate(
+                r#"(() => {
+                const img = new Image();
+                img.loading = 'lazy';
+                img.style.cssText = 'position:absolute;top:50000px;width:20px;height:20px';
+                img.src = '/offscreen.png';
+                document.body.append(img);
+                window.offscreen = img;
+            })()"#,
+            )
+            .await?;
+            let pending = wait_for_page_settle(&page, Duration::from_millis(900)).await?;
+            anyhow::ensure!(
+                !pending.settled && pending.pending_images && !pending.pending_fonts,
+                "Skipped a laid-out full-page image: {pending:?}"
+            );
+            page.evaluate("setTimeout(() => window.offscreen.remove(), 150)")
+                .await?;
+            let removed = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            anyhow::ensure!(removed.settled, "Detached image blocked settling");
+            page.close().await?;
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium; run regressify install"]
+    async fn settling_waits_for_late_fonts_without_a_dom_mutation() -> Result<()> {
+        use crate::test::browser_tests::{Site, launch_browser};
+
+        let site = Site::new(|request| {
+            if request.url() == "/slow.woff2" {
+                std::thread::sleep(Duration::from_millis(1000));
+                let font =
+                    include_bytes!("../snapshot/data/_snapshot/assets/roboto-combined.woff2");
+                let _ = request.respond(tiny_http::Response::from_data(font.to_vec()));
+            } else {
+                let html = tiny_http::Response::from_string(
+                    "<!doctype html><span style='font:32px Fixture,monospace'>iiiiiiii</span>",
+                );
+                let _ = request.respond(html.with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap(),
+                ));
+            }
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("settle-fonts", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page(site.origin.as_str()).await?;
+            page.wait_for_navigation().await?;
+            page.evaluate(
+                r#"(() => {
+                window.width = () => document.querySelector('span').getBoundingClientRect().width;
+                window.before = width();
+                setTimeout(() => {
+                    window.face = new FontFace('Fixture', 'url(/slow.woff2)');
+                    document.fonts.add(face);
+                    face.load();
+                }, 150);
+            })()"#,
+            )
+            .await?;
+            let result = wait_for_page_settle(&page, Duration::from_secs(4)).await?;
+            anyhow::ensure!(result.settled, "Late font did not settle: {result:?}");
+            anyhow::ensure!(
+                page.evaluate("face.status === 'loaded' && width() !== before")
+                    .await?
+                    .into_value::<bool>()?,
+                "Settled on fallback text: {result:?}"
+            );
+            anyhow::ensure!(!result.failed_fonts);
+            page.evaluate(
+                r#"(() => {
+                const missing = new FontFace('Missing', 'url(data:font/woff2;base64,AAAA)');
+                document.fonts.add(missing);
+                missing.load().catch(() => {});
+            })()"#,
+            )
+            .await?;
+            let failed = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            anyhow::ensure!(
+                failed.settled && failed.failed_fonts && !failed.pending_fonts,
+                "Failed face must be reported, not treated as still loading: {failed:?}"
+            );
+            page.close().await?;
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = fs::remove_dir_all(directory);
         result
     }
 
@@ -1140,17 +1288,112 @@ mod tests {
         assert!(is_dom_ready("complete"));
     }
 
-    #[test]
-    fn settle_script_has_one_deadline_and_decodes_images() {
-        let script = build_settle_script(5_000, 500);
+    #[tokio::test]
+    async fn settling_journal_distinguishes_failed_fonts_and_timeout_conditions() -> Result<()> {
+        use crate::diagnostics::{journal::JournalReader, record::*, runtime};
+        let root = tempfile::tempdir()?;
+        let operation =
+            runtime::Operation::start(root.path(), OperationKind::Capture, None, None, None);
+        runtime::scope(Some(operation.context()), async {
+            let result = SettleResult {
+                settled: false,
+                elapsed_ms: 5000,
+                pending_fonts: false,
+                pending_images: false,
+                failed_fonts: false,
+            };
+            SettleResult {
+                failed_fonts: true,
+                settled: true,
+                ..result
+            }
+            .record();
+            SettleResult {
+                pending_fonts: true,
+                pending_images: true,
+                ..result
+            }
+            .record();
+            result.record();
+        })
+        .await;
+        let reference = operation.finish(Outcome::Success).await;
+        let reader = JournalReader::open(root.path(), &reference.operation_id)?;
+        let mut warnings = Vec::new();
+        reader.visit(|record| {
+            if record.stage == Stage::ScreenshotSettling && record.severity == Severity::Warn {
+                warnings.push((
+                    record.fields[&Field::Condition].clone(),
+                    record
+                        .fields
+                        .get(&Field::Reason)
+                        .unwrap_or_else(|| &record.fields[&Field::State])
+                        .clone(),
+                ));
+            }
+        })?;
+        use FieldValue::Kind;
+        assert_eq!(
+            warnings,
+            [
+                (Kind(SafeValue::Fonts), Kind(SafeValue::Failed)),
+                (Kind(SafeValue::Fonts), Kind(SafeValue::Timeout)),
+                (Kind(SafeValue::Images), Kind(SafeValue::Timeout)),
+                (Kind(SafeValue::Stable), Kind(SafeValue::Timeout)),
+            ]
+        );
+        Ok(())
+    }
 
-        assert!(script.contains("const deadline = start + SETTLE_TIMEOUT"));
-        assert!(script.contains("document.images"));
-        assert!(script.contains("image.decode"));
-        assert!(script.contains("resourceGeneration"));
-        assert!(script.contains("checkedGeneration = generationBeforeCheck"));
-        assert!(script.contains("attributeFilter"));
-        assert!(!script.contains("requestAnimationFrame"));
+    #[test]
+    fn settling_discards_obsolete_decodes_and_bounds_pending_resources() {
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let script = build_settle_script(1_000, 200);
+        let harness = format!(
+            r#"const assert = require('node:assert/strict');
+let now = 0, disconnected = 0, decodes = [];
+global.performance = {{ now: () => now }};
+global.setTimeout = (resolve, ms) => {{ now += ms; resolve(); }};
+global.MutationObserver = class {{
+    observe() {{}}
+    disconnect() {{ disconnected++; }}
+}};
+global.window = {{ innerWidth: 800, innerHeight: 600 }};
+const pending = new Promise(() => {{}});
+const image = {{
+    complete: true, naturalWidth: 1,
+    get currentSrc() {{ return now < 300 ? 'old' : 'new'; }},
+    decode() {{ decodes.push(this.currentSrc); return now < 300 ? pending : Promise.resolve(); }}
+}};
+global.document = {{
+    documentElement: {{ scrollWidth: 800, scrollHeight: 600 }},
+    fonts: {{ ready: Promise.resolve() }},
+    images: [image],
+}};
+const settle = () => {script};
+(async () => {{
+    const first = await settle();
+    assert.equal(first.settled, true);
+    assert.deepEqual(decodes, ['old', 'new']);
+    document.fonts.ready = pending;
+    image.complete = false;
+    const second = await settle();
+    assert.equal(second.elapsed, 1000);
+    assert.ok(!second.settled && second.pendingFonts && second.pendingImages);
+    assert.equal(disconnected, 2);
+}})();"#
+        );
+        let output = Command::new("node")
+            .args(["-e", &harness])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
