@@ -94,7 +94,7 @@ const platformNavLink =
               .map((archive) => (
               <Button href={archive.url} title={archive.fileName}>
                 <Icon name="download" />
-                {id === 'macos' ? (archive.target.startsWith('aarch64') ? 'Apple silicon' : 'Intel') : 'Download desktop'}
+                {id === 'macos' ? (archive.target.startsWith('aarch64') ? 'Desktop · Apple silicon' : 'Desktop · Intel') : 'Download desktop'}
               </Button>
             ))}
           </div>

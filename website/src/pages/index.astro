@@ -1,81 +1,125 @@
 ---
 import { Image } from 'astro:assets';
-import overview from '../assets/docs/desktop/overview.png';
+import wipe from '../assets/docs/desktop/results-wipe.png';
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Button from '../components/Button.astro';
+import CheckoutComparison from '../components/CheckoutComparison.astro';
 import CodeBlock from '../components/CodeBlock.astro';
 import DownloadButton from '../components/DownloadButton.astro';
 import Icon from '../components/Icon.astro';
 import ReleaseMeta from '../components/ReleaseMeta.astro';
+import { SITE } from '../config/site';
 
-const inlineLink = 'inline-flex items-center gap-sm text-(length:--text-sm) no-underline';
-const highlight = 'flex items-center gap-[10px] text-(length:--text-sm)';
+const inlineLink = 'inline-flex items-center gap-sm text-sm font-medium';
 const scriptLink = 'mt-[10px] inline-block text-(length:--text-xs) text-muted-foreground';
+const heading = 'text-2xl leading-[1.25]';
+const suite = `viewportNames: [phone, desktop]
+urlReplacements:
+  - ref: https://shop.example
+    test: https://staging.shop.example
+scenarios:
+  - label: Order summary
+    url: https://shop.example/checkout
+    selector: "#order-summary"`;
 ---
 
 <BaseLayout>
-  <section class="pt-[64px] pb-[40px] max-[480px]:pt-[36px] max-[480px]:pb-[28px]">
-    <div class="page-container flex flex-col items-start gap-[18px]">
-      <p class="eyebrow">Visual regression testing</p>
-      <h1 class="text-[3.5rem] leading-[1.05] tracking-[0] max-[480px]:text-[2.5rem]">Regressify</h1>
-      <p class="max-w-[48ch] text-lg text-muted-foreground">
-        Catch visual changes before your users do.<br class="max-[480px]:hidden" />
-        From your desktop or your CI pipeline.
+  <section class="page-container grid items-center gap-xxl py-xxl sm:py-[56px] min-[900px]:grid-cols-[1.2fr_1fr] min-[900px]:gap-[48px]">
+    <div class="grid gap-lg">
+      <p class="eyebrow">Open-source visual regression testing</p>
+      <h1 class="max-w-[19ch] text-[clamp(2.25rem,5vw,3.25rem)] leading-[1.08] tracking-[-0.035em]">
+        You changed a button. What else changed?
+      </h1>
+      <p class="max-w-[48ch] text-lg text-tab-foreground">
+        Regressify highlights changes in website screenshots across phone, tablet, and desktop sizes.
+        Review them in the app or run the same tests from the CLI.
       </p>
-      <div class="mt-[6px] grid w-full gap-md">
-        <div class="flex flex-wrap items-center gap-md max-[480px]:flex-col max-[480px]:items-stretch">
-          <DownloadButton />
-          <Button size="lg" variant="ghost" href="/docs/getting-started/">
-            Get started
-            <Icon name="arrow-right" />
-          </Button>
-        </div>
-        <ReleaseMeta />
+      <div class="mt-sm flex flex-wrap gap-md max-[480px]:flex-col">
+        <DownloadButton />
+        <Button size="lg" href="/docs/getting-started/">
+          Run your first test <Icon name="arrow-right" />
+        </Button>
       </div>
+      <ReleaseMeta />
     </div>
+    <CheckoutComparison />
   </section>
 
-  <section aria-label="Regressify Desktop">
-    <div class="page-container">
-      <a class="block" href="/docs/desktop-app/" aria-label="Explore Regressify Desktop">
+  <div class="page-container">
+    <div class="grid gap-[40px] border-y border-y-border py-[44px] md:grid-cols-2 md:gap-[48px]">
+      <section class="flex min-w-0 flex-col items-start gap-lg" aria-labelledby="desktop">
+        <p class="eyebrow flex items-center gap-sm"><Icon name="monitor" /> Native desktop app</p>
+        <h2 id="desktop" class={heading}>Approve one screen size at a time</h2>
+        <p class="text-tab-foreground">
+          Enter a URL in the Fields editor and capture a reference. After your next change,
+          run the test. Select <strong>Wipe</strong> ① and drag the slider ② to compare the screenshots.
+        </p>
         <Image
-          src={overview}
-          alt="Regressify Desktop workspace listing test suites with capture, run, and review actions."
-          widths={[640, 960, 1600]}
-          sizes="(max-width: 1080px) 100vw, 1016px"
+          src={wipe}
+          alt="Regressify Desktop comparing two checkout forms with the Wipe tab (1) and split slider (2) highlighted."
+          widths={[480, 760, 1112]}
+          sizes="(max-width: 767px) 100vw, 492px"
           format="webp"
-          loading="eager"
-          fetchpriority="high"
-          class="h-auto w-full rounded-md border border-border"
+          class="h-auto w-full rounded-lg border border-border"
         />
-      </a>
-      <div class="flex flex-wrap items-center justify-between gap-md pt-[14px] pb-[28px] text-(length:--text-sm) text-muted-foreground">
-        <span>Capture. Compare. Approve.</span>
-        <a href="/docs/desktop-app/" class={inlineLink}>Explore the desktop app <Icon name="arrow-right" size={14} /></a>
-      </div>
-      <ul class="m-0 flex list-none flex-wrap gap-x-[40px] gap-y-[18px] border-y border-y-border px-0 py-xl max-[480px]:gap-x-xl max-[480px]:gap-y-lg" aria-label="At a glance">
-        <li class={highlight}><Icon name="layout-dashboard" size={18} /> Desktop &amp; CLI</li>
-        <li class={highlight}><Icon name="globe" size={18} /> Managed Chromium</li>
-        <li class={highlight}><Icon name="file-text" size={18} /> YAML &amp; JSON suites</li>
-      </ul>
-    </div>
-  </section>
+        <p class="text-tab-foreground">
+          Keep the new desktop layout while you fix the phone layout. Share an interactive{' '}
+          <a href="/docs/desktop-app/publishing-reports/">web report</a> with teammates who don't have the app.
+        </p>
+        <a class={`${inlineLink} mt-auto`} href="/docs/desktop-app/">Explore the desktop app <Icon name="arrow-right" size={14} /></a>
+      </section>
 
-  <section class="pt-[48px] pb-lg" aria-labelledby="terminal-install">
+      <section class="flex min-w-0 flex-col gap-lg" aria-labelledby="cli">
+        <p class="eyebrow flex items-center gap-sm"><Icon name="terminal" /> CLI &amp; CI</p>
+        <h2 id="cli" class={heading}>Compare staging with production</h2>
+        <p class="text-tab-foreground">
+          Keep YAML or JSON tests in Git. Both the desktop app and the Rust CLI drive managed
+          Chromium directly, without a Node.js or Playwright runtime.
+        </p>
+        <CodeBlock title="visual_tests/checkout.tests.yaml" lang="yaml" code={suite} />
+        <p class="text-tab-foreground">
+          In a workspace created with <code>regressify init</code>, save this suite with your domains
+          and selector. Run <code>regressify ref --test-suite checkout</code> once to capture production.
+          After each staging deployment, run:
+        </p>
+        <CodeBlock wrap title="Terminal" lang="sh" code="regressify test --test-suite checkout" />
+        <p class="text-sm text-tab-foreground">
+          <strong>In CI,</strong> <a href="/docs/getting-started/#test-for-visual-changes">check the run's JSON report</a>.
+          Visual differences and website failures still return exit code zero.
+        </p>
+        <a class={`${inlineLink} mt-auto self-start`} href="/docs/desktop-app/environments-and-domains/">Set up your environments <Icon name="arrow-right" size={14} /></a>
+      </section>
+    </div>
+  </div>
+
+  <section class="pt-[44px] pb-lg" aria-labelledby="terminal-install">
     <div class="page-container">
       <div class="flex flex-wrap items-center justify-between gap-md">
-        <h2 id="terminal-install" class="text-xl leading-[1.3]">Install from your terminal</h2>
+        <h2 id="terminal-install" class={heading}>Install from your terminal</h2>
         <a href="/download/" class={inlineLink}>All downloads <Icon name="arrow-right" size={14} /></a>
       </div>
+      <p class="mt-md text-tab-foreground">Both scripts install the desktop app and CLI. Review the script for your platform before running it.</p>
       <div class="mt-xl grid gap-xl min-[900px]:grid-cols-2">
         <div class="min-w-0">
-          <CodeBlock wrap title="Windows · PowerShell" lang="powershell" code="irm https://regressify.eshn.dev/install.ps1 | iex" />
+          <CodeBlock wrap title="Windows x64 · PowerShell" lang="powershell" code="irm https://regressify.eshn.dev/install.ps1 | iex" />
           <a class={scriptLink} href="/install.ps1">Review PowerShell script</a>
         </div>
         <div class="min-w-0">
-          <CodeBlock wrap title="macOS & Linux" lang="sh" code="curl -fsSL https://regressify.eshn.dev/install.sh | sh" />
+          <CodeBlock wrap title="macOS (Apple silicon or Intel) · Linux x64 (glibc)" lang="sh" code="curl -fsSL https://regressify.eshn.dev/install.sh | sh" />
           <a class={scriptLink} href="/install.sh">Review shell script</a>
         </div>
+      </div>
+      <p class="mt-lg text-sm text-tab-foreground">
+        Unsigned apps may trigger Windows SmartScreen or macOS Gatekeeper warnings. See how to{' '}
+        <a href="/docs/desktop-app/install/#anonymous-usage-data">opt out of usage data when publishing reports</a>.
+      </p>
+      <div class="mt-xl flex flex-wrap items-center gap-lg">
+        {SITE.repoUrl && (
+          <a class={inlineLink} href={SITE.repoUrl}>
+            <Icon name="github" /> Source on GitHub
+          </a>
+        )}
+        <a class={inlineLink} href="/about/#license-heading">{SITE.license} with an output exception</a>
       </div>
     </div>
   </section>

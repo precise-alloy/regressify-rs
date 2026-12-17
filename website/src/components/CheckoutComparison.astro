@@ -1,0 +1,57 @@
+---
+import { Image } from 'astro:assets';
+import reference from '../assets/checkout/reference.png';
+import test from '../assets/checkout/test.png';
+import diff from '../assets/checkout/diff.png';
+
+const views = [
+  {
+    name: 'Reference',
+    image: reference,
+    caption: 'The button is blue and shipping is $6.00. Select Test to see the update.',
+  },
+  {
+    name: 'Test',
+    image: test,
+    caption: 'The button is now orange and shipping is free. Select Diff to see both changes.',
+  },
+  {
+    name: 'Diff',
+    image: diff,
+    caption: 'Magenta marks 15,360 changed pixels. The button changed color, but shipping also went from $6.00 to Free.',
+  },
+];
+---
+
+<fieldset id="checkout-demo" class="m-0 min-w-0 w-full max-w-[450px] rounded-xl border border-border bg-navigator p-0 shadow-lg">
+  <legend class="visually-hidden">Compare checkout screenshots</legend>
+  <div class="flex flex-wrap items-center justify-between gap-sm px-lg pt-lg text-sm font-medium">
+    <span>Checkout demo</span>
+    <span class="text-danger">14.83% mismatch</span>
+  </div>
+  <div class="relative grid grid-cols-3 p-md">
+    {views.map(({ name, image, caption }) => (
+      <div class="contents">
+        <input
+          class="peer visually-hidden"
+          type="radio"
+          name="checkout-view"
+          id={`checkout-${name}`}
+          aria-describedby={`caption-${name}`}
+          checked={name === 'Diff'}
+        />
+        <label
+          for={`checkout-${name}`}
+          class="grid min-h-[44px] cursor-pointer place-items-center rounded-sm border-b-2 border-b-transparent text-sm text-tab-foreground hover:bg-accent peer-checked:border-b-tab-underline peer-checked:font-semibold peer-checked:text-tab-active-foreground peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-2 peer-focus-visible:outline-focus-indicator"
+        >
+          {name}
+        </label>
+        {/* Each radio already announces its caption via aria-describedby. Keep the visual panels out of the group's reading order. */}
+        <div aria-hidden="true" class="invisible col-span-full row-start-2 pt-md peer-checked:visible">
+          <Image src={image} alt="" format="png" loading="eager" class="mx-auto h-auto w-full max-w-[400px] rounded-lg" />
+          <p id={`caption-${name}`} class="mt-md px-xs pb-xs text-sm text-tab-foreground">{caption}</p>
+        </div>
+      </div>
+    ))}
+  </div>
+</fieldset>

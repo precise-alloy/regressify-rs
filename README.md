@@ -1,91 +1,118 @@
 # Regressify
 
-Regressify is a visual regression testing tool built in Rust, available as both a standalone CLI (`regressify`) and a native desktop workbench (`regressify-desktop`).
+**Open-source visual regression testing for websites.** Regressify captures screenshots in Chromium, compares them with your approved references, and highlights the pixels that changed. Use the native desktop app to review changes or run the same YAML or JSON tests from the Rust CLI.
 
-Both interfaces share the same Rust engine: they launch a managed Chromium build directly through the Chrome DevTools Protocol (`chromiumoxide`—no Node.js or Playwright runtime required), execute declarative YAML/JSON test suites, compare captured screenshots against reference baselines, and generate self-contained interactive HTML reports.
+[Download](https://regressify.eshn.dev/download/) · [First visual test](#run-your-first-visual-test) · [Desktop guide](https://regressify.eshn.dev/docs/desktop-app/) · [CLI reference](docs/commands.md) · [Build from source](#build-and-validate)
+
+**You changed the checkout button. Did you mean to change shipping too?**
+
+| Reference                                                                             | Test                                                                              | Diff                                                                                                        |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| ![Blue Continue button and $6.00 shipping](website/src/assets/checkout/reference.png) | ![Orange Continue button and free shipping](website/src/assets/checkout/test.png) | ![Regressify highlights the button and the shipping price in magenta](website/src/assets/checkout/diff.png) |
+
+Regressify flagged **15,360 pixels (14.83%)**. The button turned orange, but shipping also went from **$6.00** to **Free**. [Try the interactive comparison](https://regressify.eshn.dev/#checkout-demo).
+
+- **Test what people actually see.** Capture a whole page, the visible viewport, or a single component after interactions such as opening a menu or filling in a form.
+- **Review on your machine.** Compare screenshots side by side, drag a wipe slider, or overlay them. Approve a desktop change without accepting a broken phone layout.
+- **Share the evidence.** Generate an interactive static report for teammates to review in a browser. Publish from the desktop app to [Cloudflare, Netlify, or Azure](https://regressify.eshn.dev/docs/desktop-app/publishing-reports/).
 
 ## Install
 
-Download prebuilt releases from <https://regressify.eshn.dev/download/> or install from a terminal:
+On Windows x64, the [installer](https://regressify.eshn.dev/download/#windows) includes the desktop app and CLI. On macOS (Apple silicon or Intel) and Linux x64 (glibc), use the shell command below for both. The [desktop ZIPs](https://regressify.eshn.dev/download/) don't include the CLI.
 
-- **Windows (Desktop + CLI):**
+These commands download and run a script. Review the [PowerShell](https://regressify.eshn.dev/install.ps1) or [shell](https://regressify.eshn.dev/install.sh) script first. The scripts verify the size and SHA-256 of the downloaded installer or archives. Unsigned apps may trigger Windows SmartScreen or macOS Gatekeeper warnings.
 
-  ```powershell
-  irm https://regressify.eshn.dev/install.ps1 | iex
-  ```
+### Windows (PowerShell)
 
-- **macOS / Linux (CLI):**
-
-  ```sh
-  curl -fsSL https://regressify.eshn.dev/install.sh | sh
-  ```
-
-These commands execute an install script from the site after SHA-256 verification; unsigned application warnings may still apply. On Windows, setup installs `regressify-desktop.exe` and `regressify.exe` into `%LOCALAPPDATA%\Programs\Regressify`, adds that directory to the user `PATH`, registers **Open with Regressify Desktop** in Explorer context menus, and prepares the pinned Chromium build in `%LOCALAPPDATA%\regressify\chromium` (shared by CLI and Desktop). Official Windows builds also check for updates in the background and support in-app installation.
-
-## Desktop App (`regressify-desktop`)
-
-The Rust-native [GPUI Kit](https://gpui-kit.com) workbench lets QA and developers author, run, review, version-control, and publish visual regression suites without leaving the app:
-
-- **Guided & Source Authoring:** Edit workspace configuration (`regressify.yaml`), suites, scenarios, all action types, and viewports through structured **Fields** forms or syntax-highlighted **Source** editors (YAML, JSON, JavaScript) with JSON Schema validation, hover documentation, autocompletion, inheritance previews (`scenario -> suite -> workspace -> defaults`), comment-preserving saves, external-conflict detection, and undo/redo.
-- **Bundled Worker Execution:** Runs `ref`, `test`, `compare`, `approve`, `snapshot`, `optimize`, `clean`, `install`, and `init` in isolated background worker processes with no separate CLI binary required. Select multiple suites with checkboxes and track scenarios live through `queued`, `running`, `captured`, `comparing`, `passed`, `failed`, and `cancelled` states.
-- **Visual Results & Log Review:** Inspect reference, current, and diff images in side-by-side, wipe, overlay, or diff modes; approve updated baselines in place per viewport; and inspect structured capture and command diagnostic logs.
-- **Integrated Git Review:** Track repository status and remote ahead/behind counts from the title bar; review side-by-side text diffs; stage, commit, or discard selected files; and manage remotes (`fetch`, fast-forward `pull`, `push`). Project changes and `.regressify*` **Comparison Changes** are separated into distinct trees so baseline/report artifacts are never committed accidentally.
-- **Report & Landing App Publishing:** Deploy generated snapshot reports and multi-site customer **Landing Apps** (with live `/_snapshot/status.json` pass-rate badges) directly to **Azure Static Web Apps**, **Netlify**, or **Cloudflare Workers Static Assets**, using credentials stored in the OS keyring via reusable **Deployment Tokens**.
-- **Workspace Management:** Enforces single-instance window ownership per workspace with activation handoff, supports Windows taskbar **Recent Workspaces** Jump Lists, and initializes missing workspace files automatically on open.
-
-Build or launch from source:
-
-```bash
-cargo build --features gui --bin regressify-desktop
-cargo run --features gui --bin regressify-desktop -- /path/to/test-workspace
+```powershell
+irm https://regressify.eshn.dev/install.ps1 | iex
 ```
 
-Omit the workspace argument to use the native folder picker. For distribution, build with `cargo build --release --features gui --bin regressify-desktop`. See [the desktop guide](docs/desktop.md) for workflows, shortcuts, safety limits, and test commands, and [the delivery plan](docs/desktop-plan.md) for feature scope and verification evidence.
+### macOS and Linux
 
-## CLI (`regressify`)
+```sh
+curl -fsSL https://regressify.eshn.dev/install.sh | sh
+```
 
-The default Cargo build produces the standalone CLI binary (`regressify`).
+Open a new terminal after setup. On macOS and Linux, follow the installer's `PATH` instructions. Both tools manage Chromium for you, with no Node.js or Playwright runtime. The first capture downloads Chromium if it's missing; run `regressify install` to prepare it ahead of time. See [installation, updates, and usage data](https://regressify.eshn.dev/docs/desktop-app/install/).
 
-| Command    | Purpose                                                                                                                                                                                          |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `init`     | Create missing starter files, schemas, editor associations, and `.ai/memory` guidance; configure the Regressify MCP endpoint without overwriting user data.                                      |
-| `install`  | Fetch the pinned Chromium build into the shared per-user cache.                                                                                                                                  |
-| `ref`      | Capture baseline screenshots and promote successful captures to references while preserving existing baselines on capture errors. Whole-workspace runs also regenerate the HTML snapshot report. |
-| `test`     | Capture screenshots for selected suites/scenarios and compare against references (unless `--skip-compare` is set). Compared whole-workspace runs also regenerate the HTML snapshot report.       |
-| `compare`  | Re-run image comparisons against reference screenshots for the latest completed run or an explicit `--run-id`.                                                                                   |
-| `approve`  | Promote successful test screenshots from the latest completed run (or `--run-id`) to references, optionally scoped by `--scenario`.                                                              |
-| `snapshot` | Generate the static HTML snapshot SPA from existing comparison reports, with optional `--test-suite` glob filters.                                                                               |
-| `optimize` | Losslessly or lossily compress PNG files across the project output tree.                                                                                                                         |
-| `clean`    | Preview and delete old completed test runs and unreferenced logs (`--keep-runs`, `--yes`) while protecting active baselines.                                                                     |
-| `version`  | Print the CLI version and Git commit hash.                                                                                                                                                       |
+## Run your first visual test
 
-Key engine capabilities shared by CLI and Desktop:
+### Desktop app
 
-- **Browser Automation:** Actionability-waited `click`, `hover`, `input`, `press`, `key`, `select`, `check`, `uncheck`, `focus`, `scroll`, `dragAndDrop`, `upload`, `wait`, `navigate`, and `switchTab` actions across the main document, nested/cross-origin iframes, and popup tabs.
-- **Session & Lifecycle Control:** `persist` and `restore` browser storage state (cookies and origin-scoped `localStorage`), HTTP Basic Auth, URL replacement profiles, CSS overrides, and lifecycle hooks (`onBeforeScript`, `onReadyScript`, `jsOnReadyPath`).
-- **Capture Stability & Run Retention:** Multi-viewport expansion, lazy-load settling, animation/caret freezing, selector clipping, per-suite `runs.json` completion tracking, opt-in automatic run retention (`autoCleanRuns`, `keepTestRuns`), and bounded `_diagnostics` journals.
+1. Open an empty folder in Regressify Desktop. Choose **New suite**, name it `shop`, and keep the example URL in **Scenario 1**.
+1. In **Runs**, select `shop` and choose **Run Reference** to save the original screenshots.
+1. Under **Workspace files**, open `_override.css`, add `body { background: gold !important; }`, and save. This changes the page only in Regressify.
+1. Choose **Run Test** in **Runs**. In **Results**, compare the original and gold backgrounds. Remove the rule, save, and test again.
 
-See [docs/commands.md](docs/commands.md) for global flags (`--root`, `--site-env`, `--run-id`, `--async-capture-limit`, `--debug`, `--log-level`), output directories, and exit-code semantics, and [docs/get-started.md](docs/get-started.md) for authoring your first suite.
+For a real project, enter your URL in **Fields** and capture a new reference. When a change is intentional, **Approve This Scenario** updates the reference for the displayed viewport.
+
+[Follow the illustrated desktop guide](https://regressify.eshn.dev/docs/desktop-app/) for editing, Git review, and publishing.
+
+### CLI
+
+Start in an **empty folder**. The starter suite captures `https://example.com` at phone, tablet, and desktop sizes.
+
+```sh
+regressify init
+regressify ref
+```
+
+Once all three reference captures succeed, add this rule to `common/_override.css`. It changes only what Regressify captures.
+
+```css
+body { background: gold !important; }
+```
+
+Save the file and compare:
+
+```sh
+regressify test
+```
+
+Expect a mismatch. Open the folder in Regressify Desktop and select **Results**, or inspect the diff PNGs in `.regressify/alloy/bitmaps_test/<run>/`. Remove the rule and rerun `regressify test` to check the fix. A full workspace test also builds a [web report](docs/commands.md#snapshot-site) for HTTP hosting, not `file://` viewing.
+
+## Compare staging with production
+
+In the workspace you initialized, save this as `visual_tests/checkout.tests.yaml`. Substitute your own domains and CSS selector:
+
+```yaml
+viewportNames: [phone, desktop]
+urlReplacements:
+  - ref: https://shop.example
+    test: https://staging.shop.example
+scenarios:
+  - label: Order summary
+    url: https://shop.example/checkout
+    selector: "#order-summary"
+```
+
+Run `regressify ref --test-suite checkout` once to capture the production order summary. Run `regressify test --test-suite checkout` after each staging deployment. Omit `selector` to compare the whole page. Both interfaces read the same files, so a teammate can edit this suite in **Fields** without learning YAML.
+
+**In CI, check the report, not just the exit code.** Visual mismatches, failed actions, and page errors [exit zero](docs/commands.md#exit-codes). Configuration, infrastructure, and artifact write failures exit nonzero.
+
+Make the approved references available to your CI job and give each run a unique ID, for example `regressify --run-id ci-170 test --test-suite checkout`. Check that every expected capture has `status: "pass"` in the [comparison report](docs/commands.md#comparison-reports) at `.regressify/checkout/bitmaps_test/ci-170/report.json`. A run that skips other suites leaves the combined web report unchanged. Run `regressify snapshot` to refresh it.
+
+## Go further
+
+- [Browser actions](docs/create-action.md) and [scenarios](docs/create-scenario.md): test user flows, signed-in pages, iframes, and popup tabs.
+- [Capture stability](docs/commands.md#capture-stability): handle animations, lazy loading, and dynamic content.
+- [CLI commands](docs/commands.md#commands): compare saved captures, approve reviewed results, regenerate reports, optimize PNGs, and clean up old runs.
+- [MCP authoring](docs/commands.md#mcp-authoring-worker): `regressify init` configures VS Code to use the [read-only MCP service](https://regressify.eshn.dev/mcp) for versioned guides, schemas, and examples.
 
 ## Build and Validate
 
-Build and install the CLI from source:
+From a checkout with stable Rust, build the CLI or launch the [GPUI Kit](https://gpui-kit.com) desktop app:
 
 ```bash
-cargo build --release
+cargo build --release --bin regressify
 cargo run -- --help
-cargo install --path .
+cargo run --features gui --bin regressify-desktop
 ```
 
-Cargo features:
+Use `cargo install --path .` to install the CLI. The desktop app opens a folder picker unless you pass `-- <workspace>` after the binary name. See [desktop build and launch](docs/desktop.md#build-and-launch) for prerequisites.
 
-- `local` (default): CLI binary and core engine.
-- `cloud`: Cloud integration support.
-- `desktop`: Headless desktop workspace, editor, Git, and deployment models.
-- `gui`: Native GPUI Kit desktop application (`regressify-desktop`).
-- `gui-tests`: Headless and native GPUI test support.
-
-Run CLI and model validation gates:
+Run the CLI and headless desktop model checks:
 
 ```bash
 cargo fmt --all -- --check
@@ -101,18 +128,9 @@ cargo test --features gui-tests --all-targets
 cargo clippy --features gui --lib -- -D warnings
 ```
 
-On an interactive Windows desktop, run [the native smoke test](ci/desktop-smoke.ps1)
-to verify real windows, screenshot rendering, and GUI-to-CLI execution. See [docs/commands.md](docs/commands.md) for all CLI options.
+On an interactive Windows desktop, run [the native smoke test](ci/desktop-smoke.ps1) to verify real windows, screenshot rendering, and GUI-to-CLI execution.
 
-## MCP Authoring Guidance
-
-The hosted, read-only MCP service at <https://regressify.eshn.dev/mcp> provides versioned authoring guides, schemas, and synthetic examples. `regressify init` configures the endpoint for VS Code. See [docs/commands.md](docs/commands.md#mcp-authoring-worker) for details.
-
-## Snapshot Frontend and Website
-
-- **Snapshot SPA ([frontend](frontend/README.md)):** React + Vite + TypeScript app for interactive comparison reports and static landing pages. Run `bun run build` in `frontend/` to regenerate the embedded assets in `src/snapshot/data` (ordinary Cargo builds do not require JavaScript tooling).
-- **Public Website ([website](website/README.md)):** Astro site serving <https://regressify.eshn.dev> (downloads, documentation, blog, and private deployment admin view).
-- **Release Pipeline:** Version tags build all supported targets, publish verified GitHub Release assets and the Windows bootstrapper, and deploy the website and `/mcp` Worker to Cloudflare. See the [release guide](docs/desktop.md#release-pipeline).
+Working on the project? Start with the [Rust CLI](src/application.rs), [desktop app](docs/desktop.md), [React report viewer](frontend/README.md), [Astro website](website/README.md), or [release pipeline](docs/desktop.md#release-pipeline). Ordinary Cargo builds use the embedded report assets and don't require JavaScript tooling.
 
 ## Contributors
 

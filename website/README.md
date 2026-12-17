@@ -126,7 +126,11 @@ The schemas live in [src/content.config.ts](src/content.config.ts); a build fail
 
 ### Copies of Repository Docs
 
-The getting-started doc, the landing page quickstart, and the download page's build-from-source steps are copies of [docs/get-started.md](../docs/get-started.md), [docs/commands.md](../docs/commands.md), and [docs/desktop.md](../docs/desktop.md). Update them when those sources change.
+Keep the [first-run walkthrough](src/content/docs/docs/getting-started.md) in sync with the
+[README](../README.md#run-your-first-visual-test) and [generated starter suite](../src/init.rs).
+It uses prebuilt downloads, not the older source-build walkthrough. Check homepage examples
+and download instructions against [CLI commands](../docs/commands.md) and the
+[desktop guide](../docs/desktop.md).
 
 The desktop app pages in `src/content/docs/docs/desktop-app/` are a user-facing adaptation of [docs/desktop.md](../docs/desktop.md). Update the matching page when desktop workflows, labels, or shortcuts change:
 
@@ -202,8 +206,18 @@ The download buttons and the archive table are resolved once at build time by [s
 
 Only validated values reach the page, as escaped text; manifest text is never rendered as HTML.
 
-The home page keeps a short introduction, an existing desktop screenshot, and
-terminal commands. Downloads are grouped by platform, with archive tables,
+The home page's [checkout comparison](src/components/CheckoutComparison.astro)
+uses native radio controls so Reference, Test, and Diff work without JavaScript.
+The [three PNGs](src/assets/checkout) are shared with the [repository README](../README.md).
+To refresh them, use the [Northwind fixture](scripts/screenshots/fixture.py) on loopback,
+add `selector: aside` to the checkout scenario and `aside { align-self: start; }`
+to the fixture workspace's `common/_override.css` to keep the summary independent
+of the adjacent form's height. Run `regressify ref --test-suite checkout` then
+`regressify test --test-suite checkout`. Copy the reference, test, and diff PNGs
+and update both pages' counts from `report.json`. Check the three views by click
+and arrow key on desktop and mobile, in both themes and without JavaScript.
+
+Downloads are grouped by platform, with archive tables,
 checksums, installer details, and source builds in native `details` disclosures.
 Keep all files accessible without JavaScript and preserve the platform anchors.
 The global scrollbar reserves a stable gutter and uses opaque theme-aware thumb

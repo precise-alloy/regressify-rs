@@ -3,18 +3,16 @@
 
 export const SITE = {
   name: 'Regressify',
-  title: 'Regressify: visual regression testing for web pages',
+  title: 'Regressify | Open-source visual regression testing',
   description:
-    'Visual regression testing for web pages, from the command line or a native desktop app. It drives Chromium with no Node or Playwright to install.',
+    'Compare website screenshots across screen sizes, see which pixels changed, and approve updates. Run the same tests in a native desktop app or from the Rust CLI.',
   /**
    * Public source repository. Verified reachable on 2026-10-22; set to `null` to
    * hide every repository link if the project moves or becomes private. Content
    * Markdown must not hard-code repository URLs, so this stays the only switch.
    */
   repoUrl: 'https://github.com/precise-alloy/regressify-rs' as string | null,
-  // TODO(maintainer): the repository has no LICENSE file yet. Add one before the
-  // site describes Regressify as open source, then set its SPDX id here.
-  license: null as string | null,
+  license: 'AGPL-3.0-or-later',
 } as const;
 
 /** Fallback for every download button when no verified release is available. */

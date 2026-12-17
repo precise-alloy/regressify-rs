@@ -7,24 +7,26 @@ sidebar:
 # would not say which overview the card leads to.
 next:
   label: Desktop app overview
-lastUpdated: 2026-11-30
+lastUpdated: 2026-12-17
 ---
 
-This guide takes you from an empty folder to a reviewed visual check. It is adapted from the repository's
-`docs/get-started.md` and `docs/commands.md` documents.
+Try a visual test without changing a live site. You'll capture a page, change its background just for the test,
+and see the difference. Prefer not to use a terminal? [Create a suite in the desktop app](/docs/desktop-app/editing-suites/#create-a-suite)
+and [run it from the Runs tab](/docs/desktop-app/running-tests/#first-run).
 
 ## Install
 
-On Windows x64, run the installer from the [download page](/download/). It installs the desktop app and the
-`regressify` CLI for your user, adds them to your PATH, and prepares the managed Chromium build. Open a new terminal
-after setup to run `regressify`.
+**Windows x64:** use the [Windows installer](/download/#windows) for both the desktop app and CLI.
+Open a new terminal after setup.
 
-On other platforms, or to build it yourself, install the stable [Rust toolchain](https://www.rust-lang.org/tools/install)
-and run this from a checkout of the repository:
+**macOS (Apple silicon or Intel) and Linux x64 (glibc):** the desktop ZIPs don't include the CLI.
+To install both, review the [shell script](/install.sh), run the command below, and follow its `PATH` instructions.
 
 ```sh
-cargo install --path .
+curl -fsSL https://regressify.eshn.dev/install.sh | sh
 ```
+
+You only need Rust if you [build from source](/download/#source-heading).
 
 Regressify supports Chromium only. A missing pinned Chromium build is downloaded automatically into a per-user cache shared by
 every workspace, the CLI, and the desktop app. Installed Chrome and Edge are not used. To prepare the cache ahead of
@@ -39,7 +41,7 @@ Regressify sends anonymous usage data when you publish a report. You can turn it
 
 ## Create a workspace
 
-Create a folder for your tests and initialize it:
+Create an empty folder for your tests. In that folder, run:
 
 ```sh
 regressify init
@@ -58,14 +60,13 @@ created automatically.
 
 ## Write your first suite
 
-Each suite lives in the `visual_tests` folder and follows the `<name>.tests.yaml` naming convention. A suite lists the
-pages to capture:
+For this first run, keep the generated `visual_tests/alloy.tests.yaml` as it is. The starter suite captures one page
+at three sizes: phone, tablet, and desktop.
 
 ```yaml
 scenarios:
-  - url: https://alloy.eshn.dev/pages/home.html
-  - url: https://alloy.eshn.dev/pages/service.html
-  - url: https://alloy.eshn.dev/pages/contact/default.html
+  - url: https://example.com
+    label: example-home
 ```
 
 Scenarios can also run actions such as `click`, `input`, `hover`, and `scroll` before the screenshot, and can target
@@ -84,30 +85,41 @@ existing reference is left in place.
 
 ## Test for visual changes
 
-After a deployment, capture again and compare against the references:
+Once the reference captures succeed, add this rule to `common/_override.css` and save it:
+
+```css
+body { background: gold !important; }
+```
+
+This changes the page only in Regressify's browser. Capture it again and compare against the references:
 
 ```sh
 regressify test --test-suite alloy
 ```
 
-Results are written under `.regressify/<suite>/`. While `alloy` is the only suite, this run also rebuilds the snapshot
-report. Once the workspace has other suites, a run that skips any of them leaves the report unchanged; run
-`regressify snapshot` to rebuild it. The snapshot report offers side-by-side, wipe, overlay, and diff views. In the
-desktop app, use the Results view instead.
+Expect a mismatch at each size. Open the folder in Regressify Desktop, go to [Results](/docs/desktop-app/reviewing-results/),
+and switch between **Reference**, **Test**, and **Diff**. Or inspect the PNGs under
+`.regressify/alloy/bitmaps_test/<run>/`. Remove the CSS rule and run `regressify test` again.
+The background should match the reference.
 
-Website and visual problems, such as timeouts, failed actions, and mismatches, are recorded in the report and the
-command still exits with zero. Configuration and infrastructure problems return a non-zero exit code, so CI can tell
-them apart.
+A full workspace test also builds an interactive web report at `.regressify/index.html`.
+It needs HTTP hosting; opening the file directly with `file://` won't work. Runs that skip suites
+or scenarios leave it unchanged; use `regressify snapshot` to rebuild it.
+
+**In CI**, check `.regressify/<suite>/bitmaps_test/<run>/report.json` for the current run.
+Look for all expected captures and check that every `tests[].status` is `"pass"`.
+Timeouts, failed actions, and mismatches can produce `"fail"` with exit code zero.
+Configuration, infrastructure, and artifact write failures return a nonzero exit code.
 
 ## Approve intended changes
 
-When the differences are expected, promote the latest successful screenshots to references:
+For your own site, replace the sample URL and label, capture new references, then run tests after each change.
+You can also [compare production with staging](/docs/desktop-app/environments-and-domains/).
+Once you've reviewed **every viewport** in `alloy` and want to keep the changes, promote its successful screenshots:
 
 ```sh
 regressify approve --test-suite alloy
 ```
 
-In the desktop app, use **Approve This Scenario** on the result. If the differences are bugs, report them, wait for a
-fix, and run `regressify test` again.
-
-Repeat the test and approve steps after every deployment to keep the site visually in check.
+To update just one scenario at one screen size, use **Approve This Scenario** in the desktop app.
+If you find a bug, keep the reference, fix the page, and run `regressify test` again.

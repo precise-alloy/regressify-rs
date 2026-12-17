@@ -3,6 +3,15 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## First-run guidance (2026-12-17)
+
+- Resolved: the [README](README.md#install) described the macOS/Linux script as
+  CLI-only and implied that the piped scripts were verified before execution.
+  The scripts verify the downloaded installer or archives, and both install
+  Desktop and CLI by default. The [quickstart](website/src/content/docs/docs/getting-started.md)
+  now distinguishes the desktop-only ZIPs from installation with the CLI and
+  uses the actual starter suite instead of requiring Rust or a separate demo site.
+
 ## Screenshot Resource Settling (2026-12-17)
 
 - Resolved: [settling](src/test/page_stability.rs) could capture fallback text

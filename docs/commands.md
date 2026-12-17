@@ -948,6 +948,12 @@ view. The records never contain selectors, URLs, or paths.
 
 ## Comparison Reports
 
+With the default output directory, a compared run writes
+`.regressify/<suite>/bitmaps_test/<run>/report.json`. In CI, use a unique
+`--run-id` before `test` and check this run's file for each selected suite.
+Verify that all expected captures are present and every `tests[].status` is
+`"pass"`. A `"fail"` result can accompany [exit code zero](#exit-codes).
+
 Comparison reports retain diff artifacts only for current mismatches. The standalone `compare` command accepts `--async-compare-limit` (default `2`); `test` and `ref` use the suite or workspace `asyncCompareLimit` value.
 
 For equal-width captures, comparison can align several inserted or deleted
