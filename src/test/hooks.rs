@@ -424,6 +424,7 @@ mod tests {
             super::super::browser_tests::launch_browser("hook-context", Default::default()).await?;
         let result: Result<()> = async {
             let page = browser.new_page(site.origin.as_str()).await?;
+            let runtime = super::super::runtime::Runtime::new(&browser, &page).await?;
             let storage =
                 super::super::storage_state::StorageState::install(&browser, &page, None, &site.origin)
                     .await?;
@@ -447,12 +448,12 @@ mod tests {
                     "hooks must reach the current document exactly once"
                 );
                 let settled = super::super::page_stability::wait_for_page_settle(
-                    &page,
+                    &runtime,
                     Duration::from_millis(1_200),
                 )
                 .await?;
                 anyhow::ensure!(settled.settled, "settle wait failed with stale context");
-                super::super::page_stability::prepare_screenshot(&page, &config, "hook-context")
+                super::super::page_stability::prepare_screenshot(&page, &runtime, &config, "hook-context")
                     .await?;
                 storage.capture(&page).await?;
             }

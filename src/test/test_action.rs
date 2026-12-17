@@ -746,7 +746,8 @@ async fn exec_test_action_inner(
             // images after the checkpoint even when it fails.
             let simplifier = ImageSimplifier::from_config(config)?;
             let saved = async {
-                super::page_stability::prepare_screenshot(main_page, config, log_prefix).await?;
+                super::page_stability::prepare_screenshot(main_page, runtime, config, log_prefix)
+                    .await?;
                 save_screenshot_with_target(
                     test_suite,
                     scenario,

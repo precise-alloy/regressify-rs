@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use chromiumoxide::Page;
 
+use super::runtime::Runtime;
 use crate::config::ResolvedConfig;
 use crate::diagnostics::{
     record::{DiagnosticEvent, Field, FieldValue, SafeValue, Severity, Stage},
@@ -94,6 +95,7 @@ pub async fn wait_for_screenshot_delay(delay: Option<f64>, _log_prefix: &str) {
 
 pub async fn prepare_screenshot(
     page: &Page,
+    runtime: &Runtime,
     config: &ResolvedConfig,
     log_prefix: &str,
 ) -> Result<()> {
@@ -103,13 +105,14 @@ pub async fn prepare_screenshot(
             Field::TimeoutMs,
             FieldValue::Number(config.settle_timeout_ms),
         )],
-        prepare_screenshot_inner(page, config, log_prefix),
+        prepare_screenshot_inner(page, runtime, config, log_prefix),
     )
     .await
 }
 
 async fn prepare_screenshot_inner(
     page: &Page,
+    runtime: &Runtime,
     config: &ResolvedConfig,
     log_prefix: &str,
 ) -> Result<()> {
@@ -120,7 +123,7 @@ async fn prepare_screenshot_inner(
     }
 
     if config.settle_timeout_ms > 0 {
-        match wait_for_page_settle(page, Duration::from_millis(config.settle_timeout_ms)).await {
+        match wait_for_page_settle(runtime, Duration::from_millis(config.settle_timeout_ms)).await {
             Ok(result) => result.record(),
             Err(_) => {
                 diagnostics::event(
@@ -449,12 +452,12 @@ pub async fn freeze_animations(page: &Page) -> Result<(u64, u64)> {
 }
 
 /// Wait for fonts, image decoding, DOM quiet, and stable document dimensions.
-pub async fn wait_for_page_settle(page: &Page, timeout: Duration) -> Result<SettleResult> {
+pub async fn wait_for_page_settle(runtime: &Runtime, timeout: Duration) -> Result<SettleResult> {
     let script = build_settle_script(timeout.as_millis() as u64, SETTLE_QUIET_WINDOW_MS);
     let budget = timeout.saturating_add(Duration::from_secs(2));
-    let result = tokio::time::timeout(budget, super::runtime::evaluate_main_document(page, script))
-        .await
-        .map_err(|_| anyhow!("Settle wait exceeded {}ms budget", budget.as_millis()))??;
+    let result = runtime
+        .evaluate_main_document_with_timeout(script, budget)
+        .await?;
     Ok(result.into_value()?)
 }
 
@@ -588,6 +591,7 @@ mod tests {
                 (true, "div"),
             ] {
                 let page = browser.new_page("about:blank").await?;
+                let runtime = Runtime::new(&browser, &page).await?;
                 // Scenario captures always set device metrics. Without them, a fresh tab under
                 // parallel load can return a surface sized before the headless window settled.
                 page.execute(
@@ -646,7 +650,7 @@ mod tests {
                     if capture_index > 0 {
                         tokio::time::sleep(Duration::from_millis(350)).await;
                     }
-                    prepare_screenshot(&page, &config, "caret-test").await?;
+                    prepare_screenshot(&page, &runtime, &config, "caret-test").await?;
                     let state: serde_json::Value = page
                         .evaluate(
                             r#"({
@@ -755,7 +759,8 @@ mod tests {
         let result: Result<()> = async {
             let page = browser.new_page(site.origin.as_str()).await?;
             page.wait_for_navigation().await?;
-            let hidden = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            let runtime = Runtime::new(&browser, &page).await?;
+            let hidden = wait_for_page_settle(&runtime, Duration::from_secs(2)).await?;
             anyhow::ensure!(
                 hidden.settled,
                 "Hidden lazy image blocked settling: {hidden:?}"
@@ -769,7 +774,7 @@ mod tests {
             // CSSOM changes need not deliver a DOM mutation or resize the document.
             page.evaluate("setTimeout(() => document.styleSheets[0].deleteRule(0), 150)")
                 .await?;
-            let revealed = wait_for_page_settle(&page, Duration::from_secs(4)).await?;
+            let revealed = wait_for_page_settle(&runtime, Duration::from_secs(4)).await?;
             anyhow::ensure!(revealed.settled);
             anyhow::ensure!(
                 page.evaluate("document.images[0].naturalWidth === 1")
@@ -789,14 +794,14 @@ mod tests {
             })()"#,
             )
             .await?;
-            let pending = wait_for_page_settle(&page, Duration::from_millis(900)).await?;
+            let pending = wait_for_page_settle(&runtime, Duration::from_millis(900)).await?;
             anyhow::ensure!(
                 !pending.settled && pending.pending_images && !pending.pending_fonts,
                 "Skipped a laid-out full-page image: {pending:?}"
             );
             page.evaluate("setTimeout(() => window.offscreen.remove(), 150)")
                 .await?;
-            let removed = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            let removed = wait_for_page_settle(&runtime, Duration::from_secs(2)).await?;
             anyhow::ensure!(removed.settled, "Detached image blocked settling");
             page.close().await?;
             Ok(())
@@ -833,6 +838,7 @@ mod tests {
         let result: Result<()> = async {
             let page = browser.new_page(site.origin.as_str()).await?;
             page.wait_for_navigation().await?;
+            let runtime = Runtime::new(&browser, &page).await?;
             page.evaluate(
                 r#"(() => {
                 window.width = () => document.querySelector('span').getBoundingClientRect().width;
@@ -845,7 +851,7 @@ mod tests {
             })()"#,
             )
             .await?;
-            let result = wait_for_page_settle(&page, Duration::from_secs(4)).await?;
+            let result = wait_for_page_settle(&runtime, Duration::from_secs(4)).await?;
             anyhow::ensure!(result.settled, "Late font did not settle: {result:?}");
             anyhow::ensure!(
                 page.evaluate("face.status === 'loaded' && width() !== before")
@@ -862,7 +868,7 @@ mod tests {
             })()"#,
             )
             .await?;
-            let failed = wait_for_page_settle(&page, Duration::from_secs(2)).await?;
+            let failed = wait_for_page_settle(&runtime, Duration::from_secs(2)).await?;
             anyhow::ensure!(
                 failed.settled && failed.failed_fonts && !failed.pending_fonts,
                 "Failed face must be reported, not treated as still loading: {failed:?}"
@@ -1246,6 +1252,38 @@ mod tests {
             }
             Ok(())
         }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium; run regressify install"]
+    async fn settling_honors_timeouts_beyond_the_cdp_default() -> Result<()> {
+        let (mut browser, handler, directory) =
+            crate::test::browser_tests::launch_browser("settle-long-timeout", Default::default())
+                .await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let runtime = Runtime::new(&browser, &page).await?;
+            // Keep the DOM changing past two handler eviction ticks without blocking Chromium.
+            page.evaluate(
+                r#"(() => {
+                    const timer = setInterval(() => document.body.toggleAttribute('hidden'), 100);
+                    setTimeout(() => clearInterval(timer), 61000);
+                })()"#,
+            )
+            .await?;
+            let settled = wait_for_page_settle(&runtime, Duration::from_secs(70)).await?;
+            anyhow::ensure!(
+                settled.settled && settled.elapsed_ms >= 60_000,
+                "{settled:?}"
+            );
+            page.close().await?;
+            Ok(())
+        }
+        .await;
         browser.close().await?;
         handler.await?;
         let _ = fs::remove_dir_all(directory);
