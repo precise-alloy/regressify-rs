@@ -253,7 +253,7 @@ impl Runtime {
         expression: impl Into<String>,
         timeout: Duration,
     ) -> Result<EvaluationResult> {
-        // Long lazy-load waits must not inherit Chromiumoxide's periodic request eviction.
+        // Lazy loading and screenshot settling can outlast Chromiumoxide's request timeout.
         let params = EvaluateParams::builder()
             .expression(expression)
             .await_promise(true)

@@ -75,10 +75,10 @@ Verified: 2026-12-17
   resource, clipping, timeout-cleanup, and scenario-hover regressions pass.
   `lazyLoadScrollDelay` (250 ms, zero allowed) and `lazyLoadTimeout` (20000 ms,
   positive) cascade through all three scopes; CLI and desktop tests cover them.
-- [Timed main-document evaluation](../../src/test/runtime.rs) uses the existing
-  scenario CDP client for long lazy-load waits. Chromiumoxide checks expired
-  commands periodically: a 31-second probe passed on the old path. The retained
-  61-second [regression](../../src/test/page_stability.rs) verifies the explicit budget.
+- [Timed main-document evaluation](../../src/test/runtime.rs) uses the active
+  tab's scenario CDP client for lazy loading and screenshot settling. Chromiumoxide
+  checks expired commands periodically; use the 61-second [browser regressions](../../src/test/page_stability.rs)
+  to cross two ticks, not a 31-second wait that may finish between checks.
 - [Screenshot preparation](../../src/test/page_stability.rs) is shared by `save`
   and final captures: resolved delay, freeze, bounded settling, then freeze again
   for late animations. Initial animation stabilization also runs before lazy

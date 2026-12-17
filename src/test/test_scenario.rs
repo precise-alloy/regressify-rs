@@ -879,7 +879,7 @@ async fn run_scenario_capture_inner(
     // of this preparation, then are restored even when a capture fails.
     let simplifier = ImageSimplifier::from_config(resolved)?;
     let captured = async {
-        prepare_screenshot(&active.page, resolved, log_prefix).await?;
+        prepare_screenshot(&active.page, &active.runtime, resolved, log_prefix).await?;
         for screenshot_type in screenshot_types {
             hooks.apply(&active.page).await?;
             if let Some(tabs) = &active.tabs {

@@ -2298,8 +2298,13 @@ async fn content_size(page: &chromiumoxide::Page) -> Result<(f64, f64)> {
 }
 
 /// Wait for images, then for video posters, which document.images omits.
-async fn settle_simplification_page(page: &chromiumoxide::Page) -> Result<()> {
-    let settled = super::page_stability::wait_for_page_settle(page, Duration::from_secs(5)).await?;
+async fn settle_simplification_page(
+    browser: &chromiumoxide::Browser,
+    page: &chromiumoxide::Page,
+) -> Result<super::runtime::Runtime> {
+    let runtime = super::runtime::Runtime::new(browser, page).await?;
+    let settled =
+        super::page_stability::wait_for_page_settle(&runtime, Duration::from_secs(5)).await?;
     anyhow::ensure!(settled.settled, "fixture page did not settle");
     super::runtime::evaluate_main_document(
         page,
@@ -2308,7 +2313,7 @@ async fn settle_simplification_page(page: &chromiumoxide::Page) -> Result<()> {
          .then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))",
     )
     .await?;
-    Ok(())
+    Ok(runtime)
 }
 
 async fn element_areas(
@@ -2443,13 +2448,13 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
 
         // Mode none performs no page work: same DOM and pixels as an untouched capture.
         let page = browser.new_page(scenes.as_str()).await?;
-        settle_simplification_page(&page).await?;
+        let runtime = settle_simplification_page(&browser, &page).await?;
         let untouched = full_page_capture(&page).await?;
         let untouched_size = content_size(&page).await?;
         DocumentHooks::load(workspace.path(), &TestScenario::default(), &none)?
             .apply(&page)
             .await?;
-        prepare_screenshot(&page, &none, "image-simplification-none").await?;
+        prepare_screenshot(&page, &runtime, &none, "image-simplification-none").await?;
         let state = dom_state(&page).await?;
         anyhow::ensure!(
             state == json!({"hosts": 0, "sheets": 0, "flags": 0, "filters": ["grayscale(1)"]}),
@@ -2464,7 +2469,7 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
         page.close().await?;
 
         let page = browser.new_page(scenes.as_str()).await?;
-        settle_simplification_page(&page).await?;
+        let runtime = settle_simplification_page(&browser, &page).await?;
         let hooks = DocumentHooks::load(workspace.path(), &TestScenario::default(), &pixelate)?;
         hooks.apply(&page).await?;
         let state = dom_state(&page).await?;
@@ -2476,7 +2481,7 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
             content_size(&page).await? == untouched_size,
             "the filter host changed page dimensions"
         );
-        prepare_screenshot(&page, &pixelate, "image-simplification").await?;
+        prepare_screenshot(&page, &runtime, &pixelate, "image-simplification").await?;
         let flags: std::collections::BTreeMap<String, Option<String>> = evaluate_main_document(
             &page,
             "Object.fromEntries([...document.querySelectorAll('img, video, svg image')]\
@@ -2578,7 +2583,7 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
         )
         .await?;
         anyhow::ensure!(dom_state(&page).await?["hosts"] == 0);
-        prepare_screenshot(&page, &pixelate, "image-simplification-spa").await?;
+        prepare_screenshot(&page, &runtime, &pixelate, "image-simplification-spa").await?;
         let state = dom_state(&page).await?;
         anyhow::ensure!(
             state["hosts"] == 1 && state["sheets"] == 1,
@@ -2609,9 +2614,9 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
 
         // A fresh document produces identical pixels.
         let page = browser.new_page(scenes.as_str()).await?;
-        settle_simplification_page(&page).await?;
+        let runtime = settle_simplification_page(&browser, &page).await?;
         hooks.apply(&page).await?;
-        prepare_screenshot(&page, &pixelate, "image-simplification-fresh").await?;
+        prepare_screenshot(&page, &runtime, &pixelate, "image-simplification-fresh").await?;
         anyhow::ensure!(
             full_page_capture(&page).await?.buffer == first.buffer,
             "a second run produced different pixels"
@@ -2626,12 +2631,12 @@ async fn image_simplification_pixelates_only_unobscured_images_in_chromium() -> 
         };
         for (path, id) in [("csp", "csp"), ("base", "based")] {
             let page = browser.new_page(format!("{}/{path}", site.origin)).await?;
-            settle_simplification_page(&page).await?;
+            let runtime = settle_simplification_page(&browser, &page).await?;
             let original = full_page_capture(&page).await?;
             DocumentHooks::load(workspace.path(), &TestScenario::default(), &csp)?
                 .apply(&page)
                 .await?;
-            prepare_screenshot(&page, &csp, "image-simplification-csp").await?;
+            prepare_screenshot(&page, &runtime, &csp, "image-simplification-csp").await?;
             let state: Value = evaluate_main_document(
                 &page,
                 format!(
@@ -2734,12 +2739,12 @@ async fn image_simplification_keeps_misaligned_and_decorated_images_sharp_in_chr
         let page = browser
             .new_page(format!("{}/sharp-cases", site.origin))
             .await?;
-        settle_simplification_page(&page).await?;
+        let runtime = settle_simplification_page(&browser, &page).await?;
         let baseline = full_page_capture(&page).await?;
         DocumentHooks::load(workspace.path(), &TestScenario::default(), &pixelate)?
             .apply(&page)
             .await?;
-        prepare_screenshot(&page, &pixelate, "image-simplification-sharp").await?;
+        prepare_screenshot(&page, &runtime, &pixelate, "image-simplification-sharp").await?;
         let flags: std::collections::BTreeMap<String, Option<String>> = evaluate_main_document(
             &page,
             "Object.fromEntries([...document.querySelectorAll('img, video, svg image')]\

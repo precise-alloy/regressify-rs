@@ -50,8 +50,9 @@ The selector fixture verifies default/full-page pixels, independent save/final c
 
 Cover absent/empty actions with capture settling disabled, smooth scrolling, delayed or interrupted returns, non-scrolling pages, and blocked-scroll timeouts. Checkpoint coverage must verify saved pixels, inherited/overridden delay, repeated saves, invalid-name rejection before waiting, animation opt-outs, and animations started during settling. Caret coverage must check inputs, textareas, and editable content with animation freezing both on and off, unchanged focus/selection/values, and identical screenshot pixels across a blink interval.
 
-The lazy-load group includes a 61-second stop to cross Chromiumoxide's periodic
-request eviction interval. Loopback fixtures verify delayed native/picture/background
+The lazy-load and settling groups each include a 61-second wait to cross
+Chromiumoxide's periodic request eviction interval. Both use the active tab's
+timed runtime evaluation. Loopback fixtures verify delayed native/picture/background
 pixels, placeholders, growing pages, clipped/hidden slides, zero/large pauses,
 deadline failures, and no continued scrolling after failure. Also run the `lazy_load`
 filter with `--features desktop` for cascading values and editor/schema validation.

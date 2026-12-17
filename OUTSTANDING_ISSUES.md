@@ -11,6 +11,9 @@ are historical evidence, not open implementation tasks.
   Settling now rechecks current font readiness, image sources and layout boxes
   within one deadline. Failed faces and timeout conditions are separate warnings.
   A timeout alone is not evidence of a font failure.
+- Resolved: Chromiumoxide's ordinary request timeout ended a 70-second settle
+  wait after about 31 seconds. Both checkpoints and finals now use the active
+  tab's [timed evaluation](src/test/runtime.rs), as lazy loading already did.
 
 ## Dependency Update Checks (2026-12-02)
 
