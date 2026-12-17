@@ -844,11 +844,15 @@ scenarios:
 
 Every `save` checkpoint and the final capture sequence share the resolved `delay` and one `settleTimeout` budget for font/image readiness plus DOM/layout quiet. Animation freezing runs before and after settling to catch newly started animations. Capture preparation does not repeat lazy-load scrolling or move the pointer. Settling remains best-effort: a timeout or settling error is logged and capture continues.
 
-Settling rechecks fonts and image sources throughout the quiet window. An incomplete
-lazy image in a hidden subtree (for example, `display: none`, a closed `details`
-panel or `content-visibility: hidden`) does not block a capture unless it
-reappears. Offscreen images in rendered content still
-count. In the capture log, a timeout identifies pending `fonts`, `images`, or
+Settling rechecks the active tab's main document (`document.fonts` and
+`document.images`) throughout the quiet window. It does not traverse iframes
+or shadow roots to wait for their resources, even when they appear in the
+screenshot. An incomplete lazy image in a hidden subtree (for example,
+`display: none`, a closed `details` panel or `content-visibility: hidden`) does
+not block a capture unless it reappears. Offscreen images in rendered content
+still count.
+
+In the capture log, a timeout identifies pending `fonts`, `images`, or
 `stable` (DOM or layout quiet). A failed font face is reported separately:
 the browser can finish loading and still render fallback text. Neither warning
 changes the comparison threshold or marks the scenario as failed.
@@ -859,7 +863,14 @@ cannot load their missing content.
 
 Set `delay: 0` to skip the explicit delay, `settleTimeout: 0` to disable settling, or `freezeAnimations: false` when an animated intermediate state is intentional. `postInteractionWait` remains a separate wait after actions, before the final captures.
 
-Before capture, blinking text carets are hidden with `caret-color: transparent`, independently of animation freezing and settling. Focus, selection, and input values are preserved. This works under strict style CSP and follows focus into same-origin iframes and open shadow roots. Cross-origin frames and closed shadow roots may still show a caret. Re-capture affected reference/test screenshots if they already contain a visible caret; rerunning `compare` alone cannot remove caret pixels from existing PNGs.
+Before capture, Regressify applies `caret-color: transparent !important` without
+changing focus, selection, or input values. This runs independently of animation
+freezing and settling. The stylesheet works under strict style CSP and follows
+focus into same-origin iframes and open shadow roots. A more specific page rule
+such as `input { caret-color: red !important }` can still win. Cross-origin
+frames and closed shadow roots may also show a caret. Recapture affected
+reference and test screenshots; rerunning `compare` cannot remove caret pixels
+from existing PNGs.
 
 With `imageSimplification: pixelate`, preparation also flags qualifying images
 for [image simplification](#image-simplification) after the second animation

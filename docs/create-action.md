@@ -448,9 +448,9 @@ scrolling or move the pointer. `freezeAnimations: false` and `settleTimeout: 0`
 disable their respective checks; `delay: 0` skips the explicit delay.
 `postInteractionWait` runs only before final captures and is skipped when there
 are none.
-Text carets are hidden before each checkpoint even when animation freezing or
-settling is disabled; input focus, selection, and values are preserved. See
-[capture stability](commands.md#capture-stability) for frame and shadow DOM limits.
+Regressify tries to hide text carets before each checkpoint even when animation
+freezing or settling is disabled. It preserves input focus, selection, and values.
+See [capture stability](commands.md#capture-stability) for CSS, frame, and shadow DOM limits.
 With `imageSimplification: pixelate`, qualifying images are pixelated for the
 checkpoint only and restored before the next action; see
 [create a test suite](create-test-suite.md) for which images qualify.
