@@ -456,7 +456,7 @@ impl NetlifyClient {
             let body = if file.bytes == 0 {
                 let mut extra = [0];
                 ensure!(
-                    input.read(&mut extra)? == 0 && format!("{:x}", Sha1::digest([])) == digest,
+                    input.read(&mut extra)? == 0 && asset_hash(&[]) == digest,
                     "Deployment file changed after hashing"
                 );
                 transfer.verified.store(true, Ordering::Release);
@@ -564,6 +564,21 @@ impl NetlifyClient {
         }
         bail!("Netlify file upload retry budget exhausted")
     }
+}
+
+pub(super) fn asset_hash(bytes: &[u8]) -> String {
+    digest_hex(Sha1::digest(bytes))
+}
+
+// Netlify file identity uses exactly two lowercase hex digits per SHA-1 byte.
+fn digest_hex(digest: sha1::digest::Output<Sha1>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(HEX[usize::from(byte >> 4)] as char);
+        hex.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    hex
 }
 
 struct ManifestFile {
@@ -678,7 +693,7 @@ impl Manifest {
             }
             ensure!(read == bytes, "Deployment file changed while hashing");
             // Netlify requires SHA-1 for file identity, not authentication or signatures.
-            let digest = format!("{:x}", hasher.finalize());
+            let digest = digest_hex(hasher.finalize());
             manifest.files.insert(format!("/{path}"), digest.clone());
             manifest
                 .contents
@@ -844,7 +859,7 @@ fn upload_body(
                     let extra_count = input.read(&mut extra).await.inspect_err(|_| {
                         transfer.read_failed.store(true, Ordering::Release);
                     })?;
-                    if extra_count != 0 || format!("{:x}", hasher.clone().finalize()) != digest {
+                    if extra_count != 0 || digest_hex(hasher.clone().finalize()) != digest {
                         transfer.read_failed.store(true, Ordering::Release);
                         return Err(std::io::Error::other(
                             "Deployment file changed after hashing",
@@ -1392,7 +1407,7 @@ pub(crate) mod tests {
                     "POST" => {
                         creations.fetch_add(1, Ordering::SeqCst);
                         json!({"id":"deploy-123", "site_id":SITE_ID, "state":"prepared",
-                            "required":[format!("{:x}", Sha1::digest(b"hello"))]})
+                            "required":[asset_hash(b"hello")]})
                     }
                     "PUT" => {
                         assert_eq!(body, b"hello");
@@ -1494,6 +1509,10 @@ pub(crate) mod tests {
             std::fs::write(root.path().join("index.html"), "")?;
             std::fs::write(root.path().join("space % \u{00e9}.png"), "image")?;
             client(&site.origin).deploy(root.path(), &target()).await?;
+            assert_eq!(
+                files.lock().unwrap()["files"]["/index.html"],
+                "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+            );
             let records = uploads.lock().unwrap();
             assert_eq!(records.len(), if cached { 0 } else { 2 });
             if !cached {
@@ -1562,7 +1581,7 @@ pub(crate) mod tests {
         })?;
         let root = tempfile::tempdir()?;
         let path = root.path().join("index.html");
-        let digest = format!("{:x}", Sha1::digest(b"hello"));
+        let digest = asset_hash(b"hello");
         for changed in ["world", "shorter?", "x"] {
             std::fs::write(&path, "hello")?;
             let manifest = Manifest::create(root.path(), Instant::now() + Duration::from_secs(5))?;
@@ -1595,7 +1614,7 @@ pub(crate) mod tests {
         ] {
             assert!(manifest.open_file(path).is_err(), "{path}");
         }
-        let digest = format!("{:x}", Sha1::digest(b"hello"));
+        let digest = asset_hash(b"hello");
         assert_eq!(
             manifest
                 .required_files(&[digest.clone(), digest.to_uppercase()])?
@@ -1840,7 +1859,7 @@ pub(crate) mod tests {
                         ensure!(received <= expected, "Published report asset {path} is larger than staged content: {received} bytes received, {expected} expected; URL {url}");
                         hasher.update(&chunk);
                     }
-                    ensure!(received == expected && format!("{:x}", hasher.finalize()) == *digest,
+                    ensure!(received == expected && digest_hex(hasher.finalize()) == *digest,
                         "Published report asset {path} differs from staged content");
                     let completed = verified.fetch_add(1, Ordering::Relaxed) + 1;
                     if completed == 1 || completed.is_multiple_of(50) {
@@ -1997,10 +2016,7 @@ pub(crate) mod tests {
                 .strip_prefix("/api/v1/deploys/deploy-123/files/")
                 .unwrap();
             assert_eq!(file.3, std::fs::read(root.join(path))?);
-            assert_eq!(
-                manifest["files"][format!("/{path}")],
-                format!("{:x}", Sha1::digest(&file.3))
-            );
+            assert_eq!(manifest["files"][format!("/{path}")], asset_hash(&file.3));
         }
         assert!(
             records
@@ -2024,7 +2040,7 @@ pub(crate) mod tests {
                 json!({})
             } else if request.method().as_str() == "POST" {
                 json!({"id":"deploy-123", "site_id":SITE_ID, "state":"prepared",
-                    "required":[format!("{:x}", Sha1::digest(b"report"))]})
+                    "required":[asset_hash(b"report")]})
             } else if request.url().ends_with("/deploys/deploy-123") {
                 json!({"id":"deploy-123", "site_id":SITE_ID, "state":"ready",
                     "ssl_url":"https://qa-reports.netlify.app/"})

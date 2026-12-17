@@ -1290,7 +1290,7 @@ fn site_path(relative: &Path) -> String {
 fn provider_hash(provider: DeploymentProvider, bytes: &[u8], path: &str) -> String {
     use sha2::Digest;
     match provider {
-        DeploymentProvider::Netlify => format!("{:x}", <sha1::Sha1 as sha1::Digest>::digest(bytes)),
+        DeploymentProvider::Netlify => super::netlify::asset_hash(bytes),
         DeploymentProvider::CloudflareWorkers => super::cloudflare::asset_hash(bytes, path),
         DeploymentProvider::AzureSwa => format!("{:x}", sha2::Sha256::digest(bytes)),
     }
@@ -1470,7 +1470,7 @@ mod tests {
                 serde_json::json!({ "id": "deploy-1", "site_id": SITE_ID, "state": "prepared",
                     "required": required })
             } else if method == "PUT" {
-                let digest = format!("{:x}", <sha1::Sha1 as sha1::Digest>::digest(&body));
+                let digest = super::super::netlify::asset_hash(&body);
                 netlify.stored.insert(digest, body);
                 netlify.uploads.push(url);
                 serde_json::json!({})
