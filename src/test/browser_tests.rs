@@ -933,6 +933,24 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
                 .await?
                 .into_value::<bool>()?
         );
+        page.evaluate(
+            r#"(() => {
+            const frame = document.createElement('iframe');
+            frame.id = 'preview-frame';
+            frame.style.cssText = 'position:fixed;bottom:0;right:0;width:200px;height:100px';
+            frame.srcdoc = `<button onmousemove="frameElement.style.opacity='0'">Preview</button>`;
+            document.body.append(frame);
+        })()"#,
+        )
+        .await?;
+        let preview = serde_json::from_value(json!({"hover":"button","frame":"#preview-frame"}))?;
+        exec_test_action(context(), &preview).await?;
+        ensure!(
+            page.evaluate("document.querySelector('#preview-frame').style.opacity === '0'")
+                .await?
+                .into_value::<bool>()?,
+            "The hover did not trigger the frame preview"
+        );
         Ok(())
     }
     .await;

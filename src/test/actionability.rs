@@ -1204,7 +1204,10 @@ pub(super) async fn pointer_sample(
     let local = if let Some(point) = pointer
         && position.is_none()
     {
-        let (x, y) = get_frame_offset(page, &None, config).await?;
+        let (x, y) = match get_frame_offset(page, &None, config).await {
+            Ok(offset) => offset,
+            Err(error) => return Ok(PointSample::Waiting(SafeValue::Unobscured, error)),
+        };
         Some(ActionPoint {
             x: point.x - x,
             y: point.y - y,
