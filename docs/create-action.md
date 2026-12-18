@@ -898,7 +898,8 @@ This property specifies the selector for the target iframe within which the curr
 Frames wait for the configured element timeout while loading and must be
 visible; same-origin and cross-origin frames both work. An array must contain at
 least one selector. Regressify checks every parent frame boundary for overlays
-before interacting with a nested target.
+before interacting with a nested target. If a selector switches to a sibling
+iframe during pointer movement, Regressify will not redirect the press there.
 
 Example:
 

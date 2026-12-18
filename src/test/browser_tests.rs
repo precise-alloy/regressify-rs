@@ -1163,6 +1163,82 @@ async fn expanded_actions_refuse_stale_presses() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires managed Chromium; swaps iframe ownership during a trusted pointer move"]
+async fn expanded_actions_keep_the_resolved_frame_on_pointer_entry() -> Result<()> {
+    use super::{actionability::ActionabilityConfig, gestures, runtime::Runtime};
+    use crate::types::{ClickAction, Frame};
+    let (mut browser, handler, directory) =
+        launch_browser("frame-swap", Default::default()).await?;
+    let result: Result<()> = async {
+        let page = browser.new_page("about:blank").await?;
+        let runtime = Runtime::new(&browser, &page).await?;
+        page.evaluate(
+            r#"(async () => {
+            window.presses = [];
+            for (const id of ['original', 'sibling']) {
+                const frame = document.createElement('iframe');
+                frame.id = id;
+                if (id === 'original') frame.className = 'current';
+                frame.srcdoc = '<button style="width:100px;height:50px">Buy</button>';
+                const loaded = new Promise(resolve => frame.onload = resolve);
+                document.body.append(frame);
+                await loaded;
+                const button = frame.contentDocument.querySelector('button');
+                button.onmousedown = () => presses.push(id);
+                if (id === 'original') button.onmousemove = () => {
+                    frame.className = '';
+                    document.querySelector('#sibling').className = 'current';
+                };
+            }
+        })()"#,
+        )
+        .await?;
+        let target = runtime
+            .target(
+                &Some(Frame::Single("iframe.current".into())),
+                Duration::from_secs(30),
+            )
+            .await?;
+        let result = gestures::click(
+            &target,
+            &ClickAction {
+                click: "button".into(),
+                ..Default::default()
+            },
+            &ActionabilityConfig {
+                actionability_timeout_ms: 1000,
+                ..Default::default()
+            },
+        )
+        .await;
+        ensure!(
+            page.evaluate("document.querySelector('iframe.current').id === 'sibling'")
+                .await?
+                .into_value::<bool>()?
+        );
+        let presses: Vec<String> = page.evaluate("presses").await?.into_value()?;
+        ensure!(
+            presses.is_empty(),
+            "Selector swap redirected the press to {presses:?}"
+        );
+        ensure!(
+            result.is_err(),
+            "A changed frame owner must not be accepted"
+        );
+        Ok(())
+    }
+    .await;
+    browser.close().await?;
+    tokio::time::timeout(Duration::from_secs(10), browser.wait()).await??;
+    handler.await?;
+    drop(browser);
+    let cleanup = std::fs::remove_dir_all(directory);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires managed Chromium; isolated child owns fixture paths"]
 async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Result<()> {
     use super::{

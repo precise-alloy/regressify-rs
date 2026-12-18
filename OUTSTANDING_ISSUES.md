@@ -37,6 +37,11 @@ are historical evidence, not open implementation tasks.
 - Resolved: [frame focus checks](src/test/runtime.rs) could follow a sibling
   after an iframe selector changed. The cross-origin selector regression now
   checks the active frame owner's CDP ID, including after focus moves.
+- Resolved: `expanded_actions_keep_the_resolved_frame_on_pointer_entry`
+  reproduced mouse-down on a sibling that inherited the frame selector.
+  Scroll and projection now check the resolved owner in the same evaluation.
+  Focus checks no longer acquire remote object handles. Frame resolution
+  uses cancellation-safe CDP object groups.
 - Resolved: [select](src/test/test_action.rs) timed out when the page loaded
   options on focus. The same main-document and cross-origin fixture now
   verifies focus before option loading and during the change notification.
