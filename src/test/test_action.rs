@@ -1180,23 +1180,27 @@ async fn exec_test_action_inner(
             }
 
             ensure_focusable(page, select, frame, &ac).await?;
-            focus_element(page, select, frame, &ac).await?;
             let values = value.as_ref().map(|value| match value {
                 SelectValue::Single(value) => vec![value.clone()],
                 SelectValue::Multiple(values) => values.clone(),
             });
             let script = format!(
-                r#"(() => {{
+                r#"((first) => {{
                 const element = document.querySelector({selector});
                 if (!element) return {{waiting:'select element disappeared'}};
                 if (element.tagName !== 'SELECT') return {{error:'select action requires a <select> element'}};
-                if (element !== globalThis.__regressifyFocused?.deref())
-                    return {{waiting:'select element was replaced', refocus:true}};
-                if (element !== document.activeElement) return {{error:'select element lost focus'}};
                 const values = {values};
                 const label = {label};
                 if (values && values.length > 1 && !element.multiple)
                     return {{error:'Cannot select multiple values on a non-multiple <select>'}};
+                if (first || element !== globalThis.__regressifyFocused?.deref()) {{
+                    element.focus({{preventScroll:true}});
+                    if (!element.isConnected) return {{waiting:'select element was replaced'}};
+                    if (element !== document.activeElement) return {{error:'select element lost focus'}};
+                    globalThis.__regressifyFocused = new WeakRef(element);
+                    return {{waiting:'select options are loading'}};
+                }}
+                if (element !== document.activeElement) return {{error:'select element lost focus'}};
                 const options = Array.from(element.options);
                 const selected = values ? values.map(value => options.find(option => option.value === value))
                     : [options.find(option => option.label.trim() === label.trim())];
@@ -1207,52 +1211,61 @@ async fn exec_test_action_inner(
                 element.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
                 element.dispatchEvent(new Event('change', {{bubbles:true}}));
                 return {{ok:true}};
-            }})()"#,
+            }})"#,
                 selector = serde_json::to_string(select)?,
                 values = serde_json::to_string(&values)?,
                 label = serde_json::to_string(label)?
             );
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(ac.element_timeout_ms);
-            let mut waiting = "options unavailable".to_owned();
-            tokio::time::timeout_at(deadline, async {
-                loop {
-                    // Loading options can move or replace the control. Only refocus
-                    // a fresh match before selection, never replay a change event.
-                    actionability::wait_for_actionable_point(
-                        page,
-                        select,
-                        frame,
-                        None,
-                        &ac,
-                        tokio::time::Instant::now() + action_timeout(&ac),
-                        true,
-                    )
-                    .await?;
-                    let result: serde_json::Value =
-                        evaluate_action(page, script.as_str(), &ac, "selecting options").await?;
-                    if result["ok"] == true {
-                        return Ok(());
-                    }
-                    if let Some(error) = result["error"].as_str() {
-                        anyhow::bail!("{}: {}", select, error);
-                    }
-                    waiting = result["waiting"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("Invalid select result for '{select}'"))?
-                        .to_owned();
-                    if result["refocus"] == true {
-                        focus_element(page, select, frame, &ac).await?;
-                    }
-                }
-            })
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "Timed out selecting '{select}' after {}ms: {waiting}",
+            let mut first = true;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                anyhow::ensure!(
+                    !remaining.is_zero(),
+                    "Timed out selecting '{select}' after {}ms",
                     ac.element_timeout_ms
+                );
+                let result: serde_json::Value = evaluate_action_with_timeout(
+                    page,
+                    format!("{script}({first})"),
+                    remaining.min(action_timeout(&ac)),
+                    "selecting options",
                 )
-            })??;
+                .await?;
+                if result["ok"] == true {
+                    break;
+                }
+                if let Some(error) = result["error"].as_str() {
+                    anyhow::bail!("{}: {}", select, error);
+                }
+                let waiting = result["waiting"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Invalid select result for '{select}'"))?;
+                let now = tokio::time::Instant::now();
+                if now >= deadline
+                    || (!first && now + Duration::from_millis(ac.poll_interval_ms) >= deadline)
+                {
+                    tokio::time::sleep_until(deadline).await;
+                    anyhow::bail!(
+                        "Timed out selecting '{select}' after {}ms: {waiting}",
+                        ac.element_timeout_ms
+                    );
+                }
+                // Focus and option loading can move, cover or replace the select.
+                // Let the readiness check report its own unmet condition.
+                actionability::wait_for_actionable_point(
+                    page,
+                    select,
+                    frame,
+                    None,
+                    &ac,
+                    deadline.min(now + action_timeout(&ac)),
+                    true,
+                )
+                .await?;
+                first = false;
+            }
         }
 
         TestAction::Wait(wait_action @ WaitAction { wait, url, .. }) => {
