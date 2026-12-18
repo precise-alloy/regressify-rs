@@ -92,6 +92,7 @@ Quote YAML selectors that begin with `#`; unquoted, YAML reads them as comments.
   Native `select` focuses the control before waiting for options and rechecks
   it before changing the selection.
 - `scroll`: element selector to scroll into view; it does not click or focus.
+  For `body` and `html`, `offset` is relative to the current document scroll.
   Optional `position: {x, y}` sets exact `scrollLeft`/`scrollTop` on the target
   scroll container, or `offset: {x, y}` scrolls it relatively by `scrollBy`.
 - `goto`: URL. Navigates the page or frame and waits until it is interactive.

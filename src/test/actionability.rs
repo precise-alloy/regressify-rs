@@ -533,6 +533,16 @@ pub async fn scroll_into_view(
     frame: &Option<Frame>,
     config: &ActionabilityConfig,
 ) -> Result<()> {
+    scroll_target(page, selector, frame, config, false).await
+}
+
+pub(super) async fn scroll_target(
+    page: &Page,
+    selector: &str,
+    frame: &Option<Frame>,
+    config: &ActionabilityConfig,
+    preserve_root_offset: bool,
+) -> Result<()> {
     cdp_with_timeout(
         actionability_timeout(config),
         "scrolling parent frames into view",
@@ -560,7 +570,9 @@ pub async fn scroll_into_view(
             }}
             const el = doc.querySelector('{target_selector}');
             if (!el) return {{ error: 'not_found' }};
-            el.scrollIntoView(options);
+            // Centering the document changes the origin of a subsequent scrollBy.
+            if (!{preserve_root_offset} || (el !== doc.body && el !== doc.documentElement))
+                el.scrollIntoView(options);
             return {{ ok: true }};
         }})()"#
     );

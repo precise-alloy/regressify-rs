@@ -14,7 +14,7 @@ use crate::{
         actionability::{
             self, ActionabilityConfig, build_frame_document_js, ensure_actionable, ensure_exists,
             ensure_focusable, escape_js_string, focus_element, get_frame_selectors,
-            scroll_into_view, wait_for_selector,
+            wait_for_selector,
         },
         capture::{
             artifact_write_error, save_screenshot_with_target, state_path,
@@ -1136,7 +1136,14 @@ async fn exec_test_action_inner(
         }) => {
             // Only wait for existence, no interactability needed for scroll
             ensure_exists(page, scroll, frame, &ac).await?;
-            scroll_into_view(page, scroll, frame, &ac).await?;
+            actionability::scroll_target(
+                page,
+                scroll,
+                frame,
+                &ac,
+                position.is_some() || offset.is_some(),
+            )
+            .await?;
             if position.is_some() || offset.is_some() {
                 exec_scroll_container(page, scroll, *position, *offset, frame, &ac).await?;
             }
@@ -1748,12 +1755,9 @@ async fn exec_scroll_container(
             const target = isRoot ? (d.scrollingElement || d.documentElement) : el;
             if (options.position) {{
                 target.scrollTo({{ left: options.position.x, top: options.position.y, behavior: 'instant' }});
-                target.scrollLeft = options.position.x;
-                target.scrollTop = options.position.y;
             }} else if (options.offset) {{
                 target.scrollBy({{ left: options.offset.x, top: options.offset.y, behavior: 'instant' }});
             }}
-            el.dispatchEvent(new Event('scroll', {{ bubbles: isRoot }}));
             return {{ ok: true }};
         }})()"#,
         doc = doc,

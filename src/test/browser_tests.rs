@@ -2071,6 +2071,21 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             }
             ensure!(target.evaluate("document.querySelector('#replace').value === 'a'").await?.into_value::<bool>()?,
                 "Typing continued on a replacement node with the same selector");
+            target.evaluate(r#"(() => {
+                document.body.style.height = '400vh';
+                window.scrollTo(0, 150);
+                window.document.addEventListener('scroll', e => {
+                    if (!e.isTrusted) document.body.dataset.syntheticScroll = 'yes';
+                });
+            })()"#).await?;
+            for root in ["body", "html"] {
+                let action = serde_json::from_value(serde_json::json!({"scroll":root, "offset":{"x":0,"y":75}, "frame":frame}))?;
+                exec_test_action(context(), &action).await?;
+            }
+            let y: f64 = target.evaluate("scrollY").await?.into_value()?;
+            ensure!(y == 300.0, "Root scroll offsets must accumulate from the original position, got {y}");
+            ensure!(target.evaluate("!document.body.dataset.syntheticScroll").await?.into_value::<bool>()?,
+                "Scroll emitted a duplicate synthetic event");
         }
         let action: TestAction = serde_json::from_value(serde_json::json!({"click":"#next"}))?;
         exec_test_action(context(), &action).await?;

@@ -25,6 +25,10 @@ are historical evidence, not open implementation tasks.
 - Resolved: [select](src/test/test_action.rs) timed out when the page loaded
   options on focus. The same main-document and cross-origin fixture now
   verifies focus before option loading and during the change notification.
+- Resolved: [scroll](src/test/test_action.rs) centered the document before
+  applying relative offsets to `body` and `html` and emitted an extra synthetic
+  scroll event. Chromium now advances from the current scroll position and
+  delivers its own events in the main document and frames.
 
 ## First-run guidance (2026-12-17)
 
