@@ -510,7 +510,8 @@ select
 
 Select an option inside a native `select` element. Regressify focuses the
 control before waiting for options, so the page can populate them on focus.
-The control must remain focused and actionable when the option is selected.
+If the page replaces the control while loading options, Regressify focuses
+the new match and checks it again before selecting.
 
 Example:
 

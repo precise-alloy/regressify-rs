@@ -1780,6 +1780,13 @@ fn interaction_page(request: Request) {
                 setTimeout(() => choice.add(new Option('Ready', 'ready')), 150);
             }, {once:true});
             choice.onchange = () => choice.dataset.focused = String(document.activeElement === choice);
+            </script><select id="region"><option>Loading</option></select>
+            <script>
+            document.querySelector('#region').onfocus = function () {
+                setTimeout(() => {
+                    this.outerHTML = '<select id="region"><option>Pick</option><option>West</option></select>';
+                }, 50);
+            };
             </script><input id="other" value="unchanged">
             <input id="redirect" oninput="document.querySelector('#other').focus()">
             <input id="clipboard" onpaste="document.querySelector('#other').focus()">
@@ -2039,6 +2046,7 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         for frame in [None, Some(Frame::Single("iframe".into()))] {
             for action in [
                 serde_json::json!({"select":"#choice", "value":"ready", "frame":frame}),
+                serde_json::json!({"select":"#region", "label":"West", "frame":frame}),
                 serde_json::json!({"input":"#typed", "value":"Ab+c", "append":true, "frame":frame}),
             ] {
                 let action: TestAction = serde_json::from_value(action)?;
@@ -2047,6 +2055,8 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             let target = runtime.target(&frame, Duration::from_secs(30)).await?;
             ensure!(target.evaluate("document.querySelector('#choice').dataset.focused === 'true'").await?.into_value::<bool>()?,
                 "Selection did not focus the native control before changing it");
+            ensure!(target.evaluate("document.querySelector('#region').value === 'West'").await?.into_value::<bool>()?,
+                "Selection did not follow a replaced native select");
             let expected_url = if frame.is_some() {
                 format!("{}/", inner.origin.replace("127.0.0.1", "localhost"))
             } else {
