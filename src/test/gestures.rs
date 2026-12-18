@@ -17,7 +17,7 @@ use crate::types::{
 };
 
 use super::{
-    actionability::{self, ActionabilityConfig, cdp_with_timeout},
+    actionability::{self, ActionabilityConfig, PointSample, cdp_with_timeout},
     cdp::{Client, Event},
     keyboard::{key_event, parse_press_key},
     runtime::Target,
@@ -221,7 +221,7 @@ async fn point(
     let info = if prepare {
         actionability::ensure_actionable_at(target, selector, &None, position, config).await?
     } else {
-        actionability::current_actionable_point(target, selector, position, config).await?
+        actionability::current_actionable_point(target, selector, position, None, config).await?
     };
     Ok(info.position())
 }
@@ -277,6 +277,11 @@ fn path_point(start: ActionPoint, end: ActionPoint, step: u64, steps: u64) -> Ac
     }
 }
 
+pub(super) enum Approach {
+    Hover(i64),
+    BeforeInput(i64),
+}
+
 /// Mouse entry can open an overlay or move its own target. Only retry the
 /// approach; replaying a press could activate a control twice.
 pub(super) async fn move_to(
@@ -285,10 +290,13 @@ pub(super) async fn move_to(
     selector: &str,
     position: Option<ActionPoint>,
     mut point: ActionPoint,
-    modifiers: i64,
+    approach: Approach,
     config: &ActionabilityConfig,
 ) -> Result<ActionPoint> {
     let deadline = tokio::time::Instant::now() + guard.timeout;
+    let modifiers = match approach {
+        Approach::Hover(mask) | Approach::BeforeInput(mask) => mask,
+    };
     loop {
         ensure!(
             tokio::time::Instant::now() < deadline,
@@ -304,15 +312,28 @@ pub(super) async fn move_to(
         tokio::time::timeout_at(deadline, guard.send(command))
             .await
             .map_err(|_| anyhow!("Timed out moving pointer to '{selector}'"))??;
-        let current = actionability::wait_for_actionable_point(
-            target, selector, &None, position, config, deadline,
+        // Hover can itself replace or cover the trigger. A following press
+        // still needs a live hit, but not a motionless hover animation.
+        let sample = tokio::time::timeout_at(
+            deadline,
+            actionability::pointer_sample(target, selector, position, Some(point), config),
+        )
+        .await
+        .map_err(|_| anyhow!("Timed out checking pointer target '{selector}'"))??;
+        match sample {
+            PointSample::Ready(info)
+                if info.position().x == point.x && info.position().y == point.y =>
+            {
+                return Ok(point);
+            }
+            PointSample::Waiting(..) if matches!(approach, Approach::Hover(_)) => return Ok(point),
+            _ => {}
+        }
+        point = actionability::wait_for_actionable_point(
+            target, selector, &None, position, config, deadline, false,
         )
         .await?
         .position();
-        if current.x == point.x && current.y == point.y {
-            return Ok(point);
-        }
-        point = current;
     }
 }
 
@@ -363,7 +384,7 @@ pub(super) async fn click(
             &action.click,
             action.position,
             point,
-            modifiers,
+            Approach::BeforeInput(modifiers),
             config,
         )
         .await?;
@@ -373,6 +394,7 @@ pub(super) async fn click(
                     target,
                     &action.click,
                     action.position,
+                    Some(point),
                     config,
                 )
                 .await?
@@ -406,7 +428,7 @@ pub(super) async fn hover(
             &action.hover,
             action.position,
             point,
-            modifiers,
+            Approach::Hover(modifiers),
             config,
         )
         .await?;
@@ -431,7 +453,7 @@ pub(super) async fn wheel(
             &action.wheel,
             action.position,
             point,
-            modifiers,
+            Approach::BeforeInput(modifiers),
             config,
         )
         .await?;
@@ -505,7 +527,7 @@ pub(super) async fn drag(
             &action.drag,
             action.position,
             start,
-            modifiers,
+            Approach::BeforeInput(modifiers),
             config,
         )
         .await?;

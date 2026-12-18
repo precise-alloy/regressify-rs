@@ -672,10 +672,15 @@ fn obscured_script_at(
     position: Option<crate::types::ActionPoint>,
 ) -> String {
     let element_js = build_element_js(selector, &get_frame_selectors(frame));
-    element_hit(&element_js, frame, position)
+    element_hit(&element_js, frame, position, None)
 }
 
-fn element_hit(element_js: &str, frame: &Option<Frame>, position: Option<ActionPoint>) -> String {
+fn element_hit(
+    element_js: &str,
+    frame: &Option<Frame>,
+    position: Option<ActionPoint>,
+    pointer: Option<ActionPoint>,
+) -> String {
     let frame_selectors = get_frame_selectors(frame);
     let doc_js = if let Some(frames) = &frame_selectors {
         build_frame_document_js(frames)
@@ -688,23 +693,26 @@ fn element_hit(element_js: &str, frame: &Option<Frame>, position: Option<ActionP
             if (!el) return {{ error: 'not_found' }};
             const rect = el.getBoundingClientRect();
             const position = {position};
+            const pointer = {pointer};
             if (position && (position.x < 0 || position.y < 0 || position.x >= rect.width || position.y >= rect.height))
                 return {{ error: 'position_outside_element' }};
             const cx = rect.x + (position ? position.x : rect.width / 2);
             const cy = rect.y + (position ? position.y : rect.height / 2);
+            const hit = top => {{
+                for (let current = top; current; current = current.parentElement || current.getRootNode?.()?.host || null) {{
+                    if (current === el || el.contains?.(current)) return true;
+                }}
+                return false;
+            }};
+            const point = (x, y) => ({{ ok: true, center_x: x, center_y: y, width: rect.width, height: rect.height }});
+            // A pulsing button may change size while the original hit remains valid.
+            if (pointer && !position && pointer.x >= rect.x && pointer.x < rect.right
+                && pointer.y >= rect.y && pointer.y < rect.bottom
+                && hit({doc_js}.elementFromPoint(pointer.x, pointer.y)))
+                return point(pointer.x, pointer.y);
             const topEl = {doc_js}.elementFromPoint(cx, cy);
             if (!topEl) return {{ error: 'no_element_at_point' }};
-            for (let current = topEl; current; current = current.parentElement || current.getRootNode?.()?.host || null) {{
-                if (current === el || el.contains?.(current)) {{
-                    return {{
-                        ok: true,
-                        center_x: cx,
-                        center_y: cy,
-                        width: rect.width,
-                        height: rect.height
-                    }};
-                }}
-            }}
+            if (hit(topEl)) return point(cx, cy);
             // Element is obscured — report what's covering it
             const tag = topEl.tagName.toLowerCase();
             const id = topEl.id ? '#' + topEl.id : '';
@@ -714,6 +722,7 @@ fn element_hit(element_js: &str, frame: &Option<Frame>, position: Option<ActionP
             return {{ error: 'obscured', by: tag + id + cls }};
         }})({element_js})"#,
         position = serde_json::json!(position),
+        pointer = serde_json::json!(pointer),
     )
 }
 
@@ -896,7 +905,7 @@ async fn check_frame_not_obscured(
     center_x: f64,
     center_y: f64,
     config: &ActionabilityConfig,
-) -> Result<(f64, f64)> {
+) -> Result<Option<(f64, f64)>> {
     let projected = cdp_with_timeout(
         actionability_timeout(config),
         "checking whether iframe chain is obscured",
@@ -1087,7 +1096,7 @@ pub(super) async fn ensure_actionable_at(
     .await?;
 
     let deadline = tokio::time::Instant::now() + actionability_timeout(config);
-    wait_for_actionable_point(page, selector, frame, position, config, deadline).await
+    wait_for_actionable_point(page, selector, frame, position, config, deadline, true).await
 }
 
 /// Resolve the selector once per sample. A scroll handler, overlay or re-render can
@@ -1096,6 +1105,7 @@ fn actionability_script(
     selector: &str,
     frame: &Option<Frame>,
     position: Option<ActionPoint>,
+    pointer: Option<ActionPoint>,
 ) -> String {
     format!(
         r#"((target) => {{
@@ -1107,12 +1117,12 @@ fn actionability_script(
         }})({})"#,
         element_visibility("target"),
         element_enabled("target"),
-        element_hit("target", frame, position),
+        element_hit("target", frame, position, pointer),
         build_element_js(selector, &get_frame_selectors(frame)),
     )
 }
 
-enum PointSample {
+pub(super) enum PointSample {
     Ready(ActionablePoint),
     Waiting(SafeValue, anyhow::Error),
 }
@@ -1142,6 +1152,9 @@ async fn sample_point(
     }
     let local = match parse_hit(selector, &val) {
         Ok(local) => local,
+        Err(error) if val["error"] == "no_element_at_point" => {
+            return Ok(PointSample::Waiting(SafeValue::Scroll, error));
+        }
         Err(error) if val.get("error").is_some() => {
             return Ok(PointSample::Waiting(SafeValue::Unobscured, error));
         }
@@ -1149,7 +1162,13 @@ async fn sample_point(
     };
     let viewport =
         match check_frame_not_obscured(page, frame, local.center_x, local.center_y, config).await {
-            Ok(viewport) => viewport,
+            Ok(Some(viewport)) => viewport,
+            Ok(None) => {
+                return Ok(PointSample::Waiting(
+                    SafeValue::Scroll,
+                    anyhow!("Frame containing '{selector}' is obscured by viewport clipping"),
+                ));
+            }
             Err(error) => return Ok(PointSample::Waiting(SafeValue::Unobscured, error)),
         };
     Ok(PointSample::Ready(ActionablePoint {
@@ -1164,13 +1183,35 @@ pub(super) async fn current_actionable_point(
     page: &Page,
     selector: &str,
     position: Option<ActionPoint>,
+    pointer: Option<ActionPoint>,
     config: &ActionabilityConfig,
 ) -> Result<ActionablePoint> {
-    let script = actionability_script(selector, &None, position);
-    match sample_point(page, selector, &None, &script, config).await? {
+    match pointer_sample(page, selector, position, pointer, config).await? {
         PointSample::Ready(point) => Ok(point),
         PointSample::Waiting(_, error) => Err(error),
     }
+}
+
+pub(super) async fn pointer_sample(
+    page: &Page,
+    selector: &str,
+    position: Option<ActionPoint>,
+    pointer: Option<ActionPoint>,
+    config: &ActionabilityConfig,
+) -> Result<PointSample> {
+    let local = if let Some(point) = pointer
+        && position.is_none()
+    {
+        let (x, y) = get_frame_offset(page, &None, config).await?;
+        Some(ActionPoint {
+            x: point.x - x,
+            y: point.y - y,
+        })
+    } else {
+        None
+    };
+    let script = actionability_script(selector, &None, position, local);
+    sample_point(page, selector, &None, &script, config).await
 }
 
 pub(super) async fn wait_for_actionable_point(
@@ -1180,9 +1221,10 @@ pub(super) async fn wait_for_actionable_point(
     position: Option<ActionPoint>,
     config: &ActionabilityConfig,
     deadline: tokio::time::Instant,
+    recenter: bool,
 ) -> Result<ActionablePoint> {
-    let script = actionability_script(selector, frame, position);
-    let timeout = actionability_timeout(config);
+    let script = actionability_script(selector, frame, position, None);
+    let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     let poll = Duration::from_millis(config.poll_interval_ms).min(timeout / 3);
     let mut previous = None;
     let mut attempts = 0;
@@ -1205,6 +1247,11 @@ pub(super) async fn wait_for_actionable_point(
                     previous = None;
                     condition = unmet;
                     last_error = Some(error);
+                    // Lazy content can push a previously centered target offscreen.
+                    // Never scroll under an approaching pointer or during a drag.
+                    if recenter && matches!(unmet, SafeValue::Scroll) {
+                        scroll_into_view(page, selector, frame, config).await?;
+                    }
                 }
             }
             tokio::time::sleep(poll).await;
