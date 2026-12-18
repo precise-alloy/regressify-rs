@@ -260,8 +260,9 @@ hover
 :::::
 
 Hover an element. The pointer follows a target that moves out from under
-it. A hover-triggered overlay or replacement preview can cover the original
-target after entry; only a further interaction requires a fresh, uncovered hit.
+it. Regressify checks the target again after pressing modifiers. A preview
+can cover or replace the trigger after pointer entry, but an overlay that
+prevents entry does not count as a successful hover.
 
 Lazy-load scrolling finishes with stable scroll offsets at the top before actions begin. It is not repeated afterward, so it does not reset the hover state before the final screenshot.
 

@@ -288,6 +288,37 @@ fn same_pointer_point(a: ActionPoint, b: ActionPoint) -> bool {
     (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6
 }
 
+/// Remember actual entry in the isolated world. A post-move miss alone cannot
+/// distinguish a hover preview from a pointer that hit an unrelated overlay.
+async fn watch_hover(
+    target: &Target,
+    selector: &str,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let script = format!(
+        r#"(() => {{
+        const element = document.querySelector({});
+        if (!element) throw new Error('Hover target disappeared');
+        const probe = globalThis.__regressifyHover = {{ entered: false }};
+        const options = {{capture:true, once:true, signal:AbortSignal.timeout({})}};
+        const observe = event => {{
+            if (event.isTrusted && event.composedPath().includes(element)) probe.entered = true;
+        }};
+        window.addEventListener('pointerover', observe, options);
+        window.addEventListener('pointermove', observe, options);
+    }})()"#,
+        serde_json::to_string(selector)?,
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128)
+    );
+    tokio::time::timeout_at(deadline, target.evaluate(script))
+        .await
+        .map_err(|_| anyhow!("Timed out observing hover on '{selector}'"))??;
+    Ok(())
+}
+
 /// Mouse entry can open an overlay or move its own target. Only retry the
 /// approach; replaying a press could activate a control twice.
 pub(super) async fn move_to(
@@ -303,11 +334,22 @@ pub(super) async fn move_to(
     let modifiers = match approach {
         Approach::Hover(mask) | Approach::BeforeInput(mask) => mask,
     };
+    // A keydown handler can move the target or cover it before the first move.
+    if modifiers != 0 {
+        point = actionability::wait_for_actionable_point(
+            target, selector, &None, position, config, deadline,
+        )
+        .await?
+        .position();
+    }
     loop {
         ensure!(
             tokio::time::Instant::now() < deadline,
             "Element '{selector}' kept moving under the pointer"
         );
+        if matches!(approach, Approach::Hover(_)) {
+            watch_hover(target, selector, deadline).await?;
+        }
         let command = DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseMoved)
             .x(point.x)
@@ -326,15 +368,25 @@ pub(super) async fn move_to(
         )
         .await
         .map_err(|_| anyhow!("Timed out checking pointer target '{selector}'"))??;
-        match sample {
-            PointSample::Ready(info) if same_pointer_point(info.position(), point) => {
-                return Ok(point);
+        let reached = match &sample {
+            PointSample::Ready(info) => same_pointer_point(info.position(), point),
+            PointSample::Waiting(..) => matches!(approach, Approach::Hover(_)),
+        };
+        if reached {
+            if matches!(approach, Approach::Hover(_)) {
+                let entered = tokio::time::timeout_at(
+                    deadline,
+                    target.evaluate("globalThis.__regressifyHover?.entered === true"),
+                )
+                .await
+                .map_err(|_| anyhow!("Timed out verifying hover on '{selector}'"))??
+                .into_value::<bool>()?;
+                ensure!(entered, "Pointer did not enter '{selector}'");
             }
-            PointSample::Waiting(..) if matches!(approach, Approach::Hover(_)) => return Ok(point),
-            _ => {}
+            return Ok(point);
         }
         point = actionability::wait_for_actionable_point(
-            target, selector, &None, position, config, deadline, false,
+            target, selector, &None, position, config, deadline,
         )
         .await?
         .position();
