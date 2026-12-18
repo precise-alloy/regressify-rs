@@ -983,7 +983,7 @@ impl Target {
         !self.parents.is_empty()
     }
 
-    async fn project_point(
+    pub(super) async fn project_point(
         &self,
         mut horizontal: f64,
         mut vertical: f64,

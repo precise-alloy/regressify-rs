@@ -3,6 +3,16 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Browser action reliability (2026-12-18)
+
+- Resolved: [actionability](src/test/actionability.rs) checked stability before
+  scrolling. In Chromium a scroll handler hid and moved a button, but the
+  transparent button still won the hit test and received an early click.
+  Consecutive post-scroll samples now check visibility, the enabled state
+  (including disabled button ancestors), geometry and frame coverage together.
+  See `expanded_actions_wait_for_post_scroll_readiness` in the
+  [browser fixtures](src/test/browser_tests.rs).
+
 ## First-run guidance (2026-12-17)
 
 - Resolved: the [README](README.md#install) described the macOS/Linux script as

@@ -20,7 +20,11 @@ extra:
 
 Each scenario can have zero, one or multiple actions. Each action must be one of the following types.
 
-Interactive actions wait for the target element to exist, be visible, become stable, scroll into view, and not be covered by another element before interacting. Form controls must also be enabled. These checks intentionally make actions fail when a real user could not perform them.
+Interactive actions wait for a visible target and scroll it into view. After
+scrolling, the target must stay visible, enabled and uncovered at the requested
+point across consecutive checks with stable geometry. This includes movement
+and overlays in parent frames. An icon inside a disabled button must wait for
+the button to become enabled, too.
 
 Prefer standard CSS selectors that identify the intended element on both
 reference and test pages. Use a stable ID, test attribute, or component class;

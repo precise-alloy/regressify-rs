@@ -705,6 +705,74 @@ fn site_closes_connections_whose_worker_exited() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires managed Chromium; exercises layout changes during real input"]
+async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
+    use super::{actionability::ActionabilityConfig, gestures, runtime::Runtime};
+    use crate::types::{ClickAction, HoverAction};
+    let (mut browser, handler, directory) = launch_browser(
+        "post-scroll",
+        LaunchOptions {
+            viewport: Some((900, 600)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let result: Result<()> = async {
+        let page = browser.new_page("about:blank").await?;
+        let runtime = Runtime::new(&browser, &page).await?;
+        let target = runtime.target(&None, Duration::from_secs(30)).await?;
+        page.evaluate(r#"(() => {
+            document.body.innerHTML = `<div style="height:200vh"></div>
+                <button id="buy">Buy</button><div style="height:100vh"></div>`;
+            const buy = document.querySelector('#buy');
+            document.onclick = e => {
+                document.body.dataset.clicked = `${e.target.id}:${e.isTrusted}:${buy.dataset.ready}`;
+            };
+            window.addEventListener('scroll', () => {
+                // A transparent element still wins elementFromPoint.
+                buy.style.opacity = 0;
+                setTimeout(() => {
+                    buy.style.opacity = 1;
+                    let step = 0;
+                    const move = setInterval(() => {
+                        buy.style.transform = `translateX(${++step * 10}px)`;
+                        if (step === 8) {
+                            clearInterval(move);
+                            buy.dataset.ready = 'yes';
+                        }
+                    }, 25);
+                }, 300);
+            }, {once:true});
+        })()"#).await?;
+        gestures::click(&target, &ClickAction { click: "#buy".into(), ..Default::default() }, &ActionabilityConfig::default()).await?;
+        let clicked: String = target.evaluate("document.body.dataset.clicked ?? 'no click'").await?.into_value()?;
+        ensure!(clicked == "buy:true:yes", "Expected one trusted click on the settled button, got {clicked}");
+
+        page.evaluate(r#"(() => {
+            document.body.innerHTML = `<button disabled><span id="icon">Save</span></button>`;
+            document.onmousemove = e => document.body.dataset.moved = e.target.id;
+        })()"#).await?;
+        let short = ActionabilityConfig { actionability_timeout_ms: 500, ..Default::default() };
+        let hover = HoverAction { hover: "#icon".into(), ..Default::default() };
+        let error = gestures::hover(&target, &hover, &short).await.expect_err("disabled button child");
+        ensure!(error.to_string().contains("disabled"), "Unexpected error: {error}");
+        target.evaluate("document.querySelector('button').disabled = false").await?;
+        gestures::hover(&target, &hover, &short).await?;
+        let hovered: String = target.evaluate("document.body.dataset.moved ?? 'no move'").await?.into_value()?;
+        ensure!(hovered == "icon", "Expected hover on icon, got {hovered}");
+        Ok(())
+    }.await;
+    browser.close().await?;
+    tokio::time::timeout(Duration::from_secs(10), browser.wait()).await??;
+    handler.await?;
+    drop(browser);
+    let cleanup = std::fs::remove_dir_all(directory);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires managed Chromium; isolated child owns fixture paths"]
 async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Result<()> {
     use super::{

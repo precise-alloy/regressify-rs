@@ -221,25 +221,9 @@ async fn point(
     let info = if prepare {
         actionability::ensure_actionable_at(target, selector, &None, position, config).await?
     } else {
-        actionability::check_enabled(target, selector, &None, config).await?;
-        actionability::check_not_obscured_at(target, selector, &None, position, config).await?
+        actionability::current_actionable_point(target, selector, position, config).await?
     };
-    cdp_with_timeout(
-        Duration::from_millis(config.actionability_timeout_ms),
-        "checking gesture frame coverage",
-        target.check_frame_coverage(info.center_x, info.center_y),
-    )
-    .await?;
-    let offset = cdp_with_timeout(
-        Duration::from_millis(config.actionability_timeout_ms),
-        "projecting gesture coordinates",
-        target.frame_offset(),
-    )
-    .await?;
-    Ok(ActionPoint {
-        x: info.center_x + offset.0,
-        y: info.center_y + offset.1,
-    })
+    Ok(info.position())
 }
 
 async fn offset_end(
