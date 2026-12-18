@@ -35,11 +35,11 @@ Verified: 2026-12-18
   `selector_saves_and_final_captures_match_pixels_and_inventory` regression in
   [scenario tests](../../src/test/test_scenario.rs) verifies 13 local-browser cases,
   including pixels, filtering, invalid targets, scoped placeholders, and scroll.
-- The [browser fixtures](../../src/test/browser_tests.rs) cover mobile-only
-  clicks, post-scroll and mouse-entry shifts (`expanded_actions_`) and focus
-  redirection. [Targeted keys](../../src/test/keyboard.rs) check the isolated
-  world's weak reference to the original active node: a replacement can match
-  the same selector. `key` intentionally follows the page's focus instead.
+- The [browser fixtures](../../src/test/browser_tests.rs) cover mobile clicks,
+  shifts and iframe selector swaps. [Frame projection](../../src/test/runtime.rs)
+  and focus check the CDP owner bound in the isolated world, not just a selector.
+  [Targeted keys](../../src/test/keyboard.rs) check the original focused node;
+  `key` follows current focus. The selector fixture covers cancelled chooser and object cleanup.
 - [Initial navigation](../../src/test/runtime.rs) uses a bounded 60000 ms default,
   matching the legacy Node/VS Code runner. Omitted or zero
   `engineOptions.gotoParameters.timeout` uses that default; positive values
