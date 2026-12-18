@@ -3,10 +3,13 @@ use std::{future::Future, time::Duration};
 use super::runtime::Target as Page;
 use anyhow::{Result, anyhow};
 
-use crate::types::Frame;
+use crate::{
+    diagnostics::record::SafeValue,
+    types::{ActionPoint, Frame},
+};
 
 /// Information about an actionable element's position.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ElementInfo {
     /// X coordinate of element center relative to its document (frame or main).
     pub center_x: f64,
@@ -429,9 +432,12 @@ pub async fn wait_for_visible(
 pub(super) fn visibility_script(selector: &str, frame: &Option<Frame>) -> String {
     let frame_selectors = get_frame_selectors(frame);
     let element_js = build_element_js(selector, &frame_selectors);
+    element_visibility(&element_js)
+}
+
+fn element_visibility(element_js: &str) -> String {
     format!(
-        r#"(() => {{
-            const el = {element_js};
+        r#"((el) => {{
             if (!el) return {{ visible: false, reason: 'not_found' }};
             const rect = el.getBoundingClientRect();
             const view = el.ownerDocument.defaultView;
@@ -450,7 +456,7 @@ pub(super) fn visibility_script(selector: &str, frame: &Option<Frame>) -> String
                     return {{ visible: false, reason: 'zero_opacity' }};
             }}
             return {{ visible: true }};
-        }})()"#
+        }})({element_js})"#
     )
 }
 
@@ -600,14 +606,14 @@ pub(super) async fn check_not_obscured_at(
     position: Option<crate::types::ActionPoint>,
     config: &ActionabilityConfig,
 ) -> Result<ElementInfo> {
-    let script = match position {
-        None => obscured_script(selector, frame),
-        Some(_) => obscured_script_at(selector, frame, position),
-    };
+    let script = obscured_script_at(selector, frame, position);
 
     let operation = format!("checking whether element '{}' is obscured", selector);
     let val = evaluate_value(page, script, actionability_timeout(config), &operation).await?;
+    parse_hit(selector, &val)
+}
 
+fn parse_hit(selector: &str, val: &serde_json::Value) -> Result<ElementInfo> {
     if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Ok(ElementInfo {
             center_x: required_finite_coordinate(&val, "center_x", "Obscured check")?,
@@ -648,17 +654,17 @@ pub(super) async fn check_not_obscured_at(
     }
 }
 
-fn obscured_script(selector: &str, frame: &Option<Frame>) -> String {
-    obscured_script_at(selector, frame, None)
-}
-
 fn obscured_script_at(
     selector: &str,
     frame: &Option<Frame>,
     position: Option<crate::types::ActionPoint>,
 ) -> String {
+    let element_js = build_element_js(selector, &get_frame_selectors(frame));
+    element_hit(&element_js, frame, position)
+}
+
+fn element_hit(element_js: &str, frame: &Option<Frame>, position: Option<ActionPoint>) -> String {
     let frame_selectors = get_frame_selectors(frame);
-    let element_js = build_element_js(selector, &frame_selectors);
     let doc_js = if let Some(frames) = &frame_selectors {
         build_frame_document_js(frames)
     } else {
@@ -666,8 +672,7 @@ fn obscured_script_at(
     };
 
     format!(
-        r#"(() => {{
-            const el = {element_js};
+        r#"((el) => {{
             if (!el) return {{ error: 'not_found' }};
             const rect = el.getBoundingClientRect();
             const position = {position};
@@ -682,7 +687,9 @@ fn obscured_script_at(
                     return {{
                         ok: true,
                         center_x: cx,
-                        center_y: cy
+                        center_y: cy,
+                        width: rect.width,
+                        height: rect.height
                     }};
                 }}
             }}
@@ -693,7 +700,7 @@ fn obscured_script_at(
                 ? '.' + topEl.className.trim().split(/\s+/).join('.')
                 : '';
             return {{ error: 'obscured', by: tag + id + cls }};
-        }})()"#,
+        }})({element_js})"#,
         position = serde_json::json!(position),
     )
 }
@@ -708,7 +715,10 @@ pub async fn check_enabled(
     let script = enabled_script(selector, frame);
     let operation = format!("checking whether element '{}' is enabled", selector);
     let val = evaluate_value(page, script, actionability_timeout(config), &operation).await?;
+    parse_enabled(selector, &val)
+}
 
+fn parse_enabled(selector: &str, val: &serde_json::Value) -> Result<()> {
     if val
         .get("disabled")
         .and_then(|value| value.as_bool())
@@ -732,18 +742,26 @@ pub async fn check_enabled(
 pub(super) fn enabled_script(selector: &str, frame: &Option<Frame>) -> String {
     let frame_selectors = get_frame_selectors(frame);
     let element_js = build_element_js(selector, &frame_selectors);
+    element_enabled(&element_js)
+}
+
+fn element_enabled(element_js: &str) -> String {
     format!(
-        r#"(() => {{
-            const el = {element_js};
+        r#"((el) => {{
             if (!el) return {{ error: 'not_found' }};
+            let ariaDisabled = null;
             for (let current = el; current; current = current.parentElement || current.getRootNode?.()?.host || null) {{
                 if (current.inert === true || current.hasAttribute?.('inert'))
                     return {{ disabled: true, reason: 'inert' }};
+                // A nested icon can win the hit test even when its button cannot be activated.
+                if (current.matches?.('button:disabled'))
+                    return {{ disabled: true, reason: 'disabled' }};
+                ariaDisabled ??= current.getAttribute?.('aria-disabled');
             }}
-            const disabled = el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
+            const disabled = el.matches(':disabled') || ariaDisabled === 'true';
             if (disabled) return {{ disabled: true, reason: 'disabled' }};
             return {{ disabled: false }};
-        }})()"#
+        }})({element_js})"#
     )
 }
 
@@ -866,16 +884,16 @@ async fn check_frame_not_obscured(
     center_x: f64,
     center_y: f64,
     config: &ActionabilityConfig,
-) -> Result<()> {
-    cdp_with_timeout(
+) -> Result<(f64, f64)> {
+    let projected = cdp_with_timeout(
         actionability_timeout(config),
         "checking whether iframe chain is obscured",
-        page.check_frame_coverage(center_x, center_y),
+        page.project_point(center_x, center_y, true),
     )
     .await?;
     let frame_selectors = match get_frame_selectors(frame) {
         Some(s) if !s.is_empty() => s,
-        _ => return Ok(()),
+        _ => return Ok(projected),
     };
 
     let script = frame_coverage_script(&frame_selectors, center_x, center_y);
@@ -887,7 +905,8 @@ async fn check_frame_not_obscured(
     )
     .await?;
 
-    parse_frame_coverage_result(&frame_selectors, &val)
+    parse_frame_coverage_result(&frame_selectors, &val)?;
+    Ok(projected)
 }
 
 fn parse_frame_coverage_result(
@@ -1003,8 +1022,7 @@ fn frame_coverage_script(frame_selectors: &[String], center_x: f64, center_y: f6
     )
 }
 
-/// Full actionability check: wait for element to exist, be visible, stable,
-/// scroll into view, verify not obscured, and check enabled.
+/// Full actionability check, including stable, unobscured geometry after scrolling.
 /// Returns element center coordinates (relative to its document context).
 pub async fn ensure_actionable(
     page: &Page,
@@ -1012,26 +1030,36 @@ pub async fn ensure_actionable(
     frame: &Option<Frame>,
     config: &ActionabilityConfig,
 ) -> Result<ElementInfo> {
-    ensure_actionable_at(page, selector, frame, None, config).await
+    Ok(ensure_actionable_at(page, selector, frame, None, config)
+        .await?
+        .local)
+}
+
+#[derive(PartialEq)]
+pub(super) struct ActionablePoint {
+    local: ElementInfo,
+    viewport: (f64, f64),
+    width: f64,
+    height: f64,
+}
+
+impl ActionablePoint {
+    pub(super) fn position(&self) -> ActionPoint {
+        ActionPoint {
+            x: self.viewport.0,
+            y: self.viewport.1,
+        }
+    }
 }
 
 pub(super) async fn ensure_actionable_at(
     page: &Page,
     selector: &str,
     frame: &Option<Frame>,
-    position: Option<crate::types::ActionPoint>,
+    position: Option<ActionPoint>,
     config: &ActionabilityConfig,
-) -> Result<ElementInfo> {
-    use crate::diagnostics::record::SafeValue;
-    // 1. Wait for element to exist
-    diagnostic_condition(
-        SafeValue::Exists,
-        selector,
-        wait_for_attached_selector(page, selector, frame, config),
-    )
-    .await?;
-
-    // 2. Wait for element to be visible
+) -> Result<ActionablePoint> {
+    ensure_exists(page, selector, frame, config).await?;
     diagnostic_condition(
         SafeValue::Visible,
         selector,
@@ -1039,15 +1067,6 @@ pub(super) async fn ensure_actionable_at(
     )
     .await?;
 
-    // 3. Wait for element to be stable
-    diagnostic_condition(
-        SafeValue::Stable,
-        selector,
-        wait_for_stable(page, selector, frame, config),
-    )
-    .await?;
-
-    // 4. Scroll element into viewport
     diagnostic_condition(
         SafeValue::Scroll,
         selector,
@@ -1055,39 +1074,142 @@ pub(super) async fn ensure_actionable_at(
     )
     .await?;
 
-    // 5. Check element is not obscured (also returns position info)
-    let started = std::time::Instant::now();
-    let mut condition = SafeValue::Unobscured;
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let result = async {
-            condition = SafeValue::Unobscured;
-            let info = check_not_obscured_at(page, selector, frame, position, config).await?;
-            check_frame_not_obscured(page, frame, info.center_x, info.center_y, config).await?;
-            condition = SafeValue::Enabled;
-            check_enabled(page, selector, frame, config).await?;
-            Ok(info)
-        }
-        .await;
-        match result {
-            Ok(info) => return Ok(info),
-            Err(error) if started.elapsed() >= actionability_timeout(config) => {
-                use crate::diagnostics::{record::*, runtime as diagnostics};
-                diagnostics::event(
-                    Stage::ActionsFrames,
-                    DiagnosticEvent::Waiting,
-                    Severity::Error,
-                    [
-                        (Field::Condition, FieldValue::Kind(condition)),
-                        (Field::RetryAttempt, FieldValue::Number(attempts)),
-                    ],
-                );
-                return Err(error);
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(config.poll_interval_ms)).await,
-        }
+    wait_for_actionable_point(page, selector, frame, position, config).await
+}
+
+/// Resolve the selector once per sample. A scroll handler, overlay or re-render can
+/// invalidate any earlier check, including geometry in a parent frame.
+fn actionability_script(
+    selector: &str,
+    frame: &Option<Frame>,
+    position: Option<ActionPoint>,
+) -> String {
+    format!(
+        r#"((target) => {{
+            const visibility = {};
+            if (!visibility.visible) return visibility;
+            const enabled = {};
+            if (enabled.disabled) return enabled;
+            return {};
+        }})({})"#,
+        element_visibility("target"),
+        element_enabled("target"),
+        element_hit("target", frame, position),
+        build_element_js(selector, &get_frame_selectors(frame)),
+    )
+}
+
+enum PointSample {
+    Ready(ActionablePoint),
+    Waiting(SafeValue, anyhow::Error),
+}
+
+async fn sample_point(
+    page: &Page,
+    selector: &str,
+    frame: &Option<Frame>,
+    script: &str,
+    config: &ActionabilityConfig,
+) -> Result<PointSample> {
+    let operation = format!("checking actionability of element '{selector}'");
+    let val = evaluate_value(page, script, actionability_timeout(config), &operation).await?;
+    if val["visible"] == false {
+        return Ok(PointSample::Waiting(
+            SafeValue::Visible,
+            anyhow!(
+                "Element '{selector}' is not visible (reason: {})",
+                val["reason"]
+            ),
+        ));
     }
+    if val["disabled"] == true
+        && let Err(error) = parse_enabled(selector, &val)
+    {
+        return Ok(PointSample::Waiting(SafeValue::Enabled, error));
+    }
+    let local = match parse_hit(selector, &val) {
+        Ok(local) => local,
+        Err(error) if val.get("error").is_some() => {
+            return Ok(PointSample::Waiting(SafeValue::Unobscured, error));
+        }
+        Err(error) => return Err(error),
+    };
+    let viewport =
+        match check_frame_not_obscured(page, frame, local.center_x, local.center_y, config).await {
+            Ok(viewport) => viewport,
+            Err(error) => return Ok(PointSample::Waiting(SafeValue::Unobscured, error)),
+        };
+    Ok(PointSample::Ready(ActionablePoint {
+        local,
+        viewport,
+        width: required_finite_coordinate(&val, "width", &operation)?,
+        height: required_finite_coordinate(&val, "height", &operation)?,
+    }))
+}
+
+pub(super) async fn current_actionable_point(
+    page: &Page,
+    selector: &str,
+    position: Option<ActionPoint>,
+    config: &ActionabilityConfig,
+) -> Result<ActionablePoint> {
+    let script = actionability_script(selector, &None, position);
+    match sample_point(page, selector, &None, &script, config).await? {
+        PointSample::Ready(point) => Ok(point),
+        PointSample::Waiting(_, error) => Err(error),
+    }
+}
+
+pub(super) async fn wait_for_actionable_point(
+    page: &Page,
+    selector: &str,
+    frame: &Option<Frame>,
+    position: Option<ActionPoint>,
+    config: &ActionabilityConfig,
+) -> Result<ActionablePoint> {
+    let script = actionability_script(selector, frame, position);
+    let timeout = actionability_timeout(config);
+    let poll = Duration::from_millis(config.poll_interval_ms).min(timeout / 3);
+    let mut previous = None;
+    let mut attempts = 0;
+    let mut condition = SafeValue::Stable;
+    let mut last_error = None;
+    let result = tokio::time::timeout(timeout, async {
+        loop {
+            attempts += 1;
+            match sample_point(page, selector, frame, &script, config).await? {
+                PointSample::Ready(point) if previous.as_ref() == Some(&point) => return Ok(point),
+                PointSample::Ready(point) => {
+                    previous = Some(point);
+                    condition = SafeValue::Stable;
+                    last_error = Some(anyhow!(
+                        "Element '{selector}' is not stable after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                PointSample::Waiting(unmet, error) => {
+                    previous = None;
+                    condition = unmet;
+                    last_error = Some(error);
+                }
+            }
+            tokio::time::sleep(poll).await;
+        }
+    })
+    .await;
+    result.map_err(|_| {
+        use crate::diagnostics::{record::*, runtime as diagnostics};
+        diagnostics::event(
+            Stage::ActionsFrames,
+            DiagnosticEvent::Waiting,
+            Severity::Error,
+            [
+                (Field::Condition, FieldValue::Kind(condition)),
+                (Field::RetryAttempt, FieldValue::Number(attempts)),
+            ],
+        );
+        last_error.unwrap_or_else(|| anyhow!("Timed out checking actionability of '{selector}'"))
+    })?
 }
 
 pub(crate) async fn diagnostic_condition<Output>(
@@ -1788,7 +1910,7 @@ if (result.error !== 'frame_inert' || result.frame !== '#embedded')
 
         let temp = tempfile::tempdir().unwrap();
         let script_path = temp.path().join("shadow-dom-actionability.js");
-        let obscured = obscured_script("#host", &None);
+        let obscured = obscured_script_at("#host", &None, None);
         let focus = focus_element_script("#host", &None);
         let visible = visibility_script("#shadow-child", &None);
         let enabled = enabled_script("#shadow-child", &None);
