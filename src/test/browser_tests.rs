@@ -737,6 +737,8 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
                 buy.style.opacity = 0;
                 setTimeout(() => {
                     buy.style.opacity = 1;
+                    buy.style.position = 'relative';
+                    buy.style.top = '110vh';
                     let step = 0;
                     const move = setInterval(() => {
                         buy.style.transform = `translateX(${++step * 10}px)`;
@@ -825,9 +827,15 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
                 button,input {position:absolute; left:100px; width:90px; height:40px;}
                 #move {top:60px} #hover {top:130px} #box {top:200px}
                 #block {top:270px} #twice {top:340px}
+                #pulse {top:410px} #pulse:hover {animation:pulse 1.5s linear infinite}
+                @keyframes pulse {from {width:90px} to {width:135px}}
+                #preview,#overlay {top:480px} #overlay {display:none}
+                #resize {top:60px; left:600px}
                 </style><button id="move">Move</button><button id="hover">Hover</button>
                 <input type="checkbox" id="box"><button id="block">Block</button>
-                <button id="twice">Twice</button>`;
+                <button id="twice">Twice</button><button id="pulse">Pulse</button>
+                <button id="preview">Preview</button><button id="overlay">Overlay</button>
+                <button id="resize">Resize</button>`;
             const byId = id => document.getElementById(id);
             window.presses = [];
             document.onmousedown = e => presses.push([e.target.id, e.isTrusted, e.shiftKey]);
@@ -838,6 +846,9 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
             }
             byId('block').onmousemove = () => byId('block').disabled = true;
             byId('twice').onclick = () => byId('twice').remove();
+            byId('preview').onmouseenter = () => byId('overlay').style.display = 'block';
+            byId('resize').onclick = e => e.target.style.width = '95px';
+            byId('resize').ondblclick = e => document.body.dataset.double = String(e.isTrusted);
         })()"#,
         )
         .await?;
@@ -901,6 +912,26 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
                 ]),
             "Unexpected press, replay or held modifier: {}",
             presses().await?
+        );
+        for value in [json!({"hover":"#preview"}), json!({"click":"#pulse"})] {
+            let ctx = ActionExecutionContext {
+                config: &short,
+                ..context()
+            };
+            exec_test_action(ctx, &serde_json::from_value(value)?).await?;
+        }
+        ensure!(
+            page.evaluate("presses.at(-1)[0] === 'pulse'")
+                .await?
+                .into_value::<bool>()?,
+            "A hover animation should not prevent a click at the same point"
+        );
+        let resize = serde_json::from_value(json!({"click":"#resize", "clickCount":2}))?;
+        exec_test_action(context(), &resize).await?;
+        ensure!(
+            page.evaluate("document.body.dataset.double === 'true'")
+                .await?
+                .into_value::<bool>()?
         );
         Ok(())
     }

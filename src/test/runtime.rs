@@ -984,13 +984,16 @@ impl Target {
     }
 
     pub async fn frame_offset(&self) -> Result<(f64, f64)> {
-        self.project_point(0.0, 0.0, false).await
+        self.project_point(0.0, 0.0, false)
+            .await?
+            .ok_or_else(|| anyhow!("Missing frame offset"))
     }
 
     pub async fn check_frame_coverage(&self, horizontal: f64, vertical: f64) -> Result<()> {
         self.project_point(horizontal, vertical, true)
-            .await
+            .await?
             .map(|_| ())
+            .ok_or_else(|| anyhow!("Frame is obscured by viewport clipping"))
     }
 
     pub fn has_frames(&self) -> bool {
@@ -1002,7 +1005,7 @@ impl Target {
         mut horizontal: f64,
         mut vertical: f64,
         check: bool,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<Option<(f64, f64)>> {
         for (realm, selector) in self.parents.iter().rev() {
             let expression = format!(
                 r#"(() => {{
@@ -1022,6 +1025,7 @@ impl Target {
                 const vertical = rectangle.top + frame.clientTop + {vertical};
                 if ({check}) {{
                     const covering = document.elementFromPoint(horizontal, vertical);
+                    if (!covering) return {{clipped:true}};
                     let inside = false;
                     for (let current = covering; current; current = current.parentElement || current.getRootNode?.()?.host || null) {{
                         if (current === frame || frame.contains?.(current)) {{
@@ -1030,13 +1034,16 @@ impl Target {
                         }}
                     }}
                     if (!inside)
-                        throw new Error('Frame ' + {selector} + ' is obscured by ' + (covering ? covering.tagName + '#' + covering.id : 'viewport clipping'));
+                        throw new Error('Frame ' + {selector} + ' is obscured by ' + covering.tagName + '#' + covering.id);
                 }}
                 return {{horizontal, vertical}};
             }})()"#,
                 selector = serde_json::to_string(selector)?
             );
             let result = self.runtime.evaluate(realm, &expression, true).await?;
+            if result["value"]["clipped"] == true {
+                return Ok(None);
+            }
             horizontal = result["value"]["horizontal"]
                 .as_f64()
                 .ok_or_else(|| anyhow!("Invalid frame horizontal offset"))?;
@@ -1044,7 +1051,7 @@ impl Target {
                 .as_f64()
                 .ok_or_else(|| anyhow!("Invalid frame vertical offset"))?;
         }
-        Ok((horizontal, vertical))
+        Ok(Some((horizontal, vertical)))
     }
 }
 

@@ -258,9 +258,9 @@ hover
 
 :::::
 
-Hover an element. If the element moves on pointer entry, the pointer follows
-its requested point. If the point stays covered or keeps moving, the action
-fails within `actionabilityTimeout`.
+Hover an element. The pointer follows a target that moves out from under
+it. A hover-triggered overlay or replacement preview can cover the original
+target after entry; only a further interaction requires a fresh, uncovered hit.
 
 Lazy-load scrolling finishes with stable scroll offsets at the top before actions begin. It is not repeated afterward, so it does not reset the hover state before the final screenshot.
 
