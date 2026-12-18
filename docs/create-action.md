@@ -685,8 +685,10 @@ actions:
 element in the same document) or `offset: {x, y}` (signed CSS pixels).
 Supply exactly one destination form. Optional `position` and `toPosition`
 pick points inside the source and destination; `toPosition` requires `to`.
-Both endpoints must be visible together after preparation. Cross-document
-drags and automatic scrolling during a drag are not supported.
+Both endpoints must be visible together after preparation. Regressify checks
+the destination before sending modifiers or moving the pointer, then rechecks
+both endpoints before pressing. Cross-document drags and automatic scrolling
+during a drag are not supported.
 
 `mode` defaults to `auto`: native draggable elements use HTML5 drag/drop,
 including their real `DataTransfer`; other widgets use pointer events.

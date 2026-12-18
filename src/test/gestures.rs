@@ -424,6 +424,26 @@ pub(super) async fn press_and_release(
     Ok(())
 }
 
+/// A state read or endpoint lookup after pointer entry can invalidate the hit.
+/// Refuse a stale press rather than redirecting it to the selector's new center.
+pub(super) async fn verify_pointer_hit(
+    target: &Target,
+    selector: &str,
+    position: Option<ActionPoint>,
+    point: ActionPoint,
+    config: &ActionabilityConfig,
+) -> Result<()> {
+    let current =
+        actionability::current_actionable_point(target, selector, position, Some(point), config)
+            .await?
+            .position();
+    ensure!(
+        same_pointer_point(current, point),
+        "Element '{selector}' moved before mouse-down"
+    );
+    Ok(())
+}
+
 pub(super) async fn click(
     target: &Target,
     action: &ClickAction,
@@ -446,20 +466,7 @@ pub(super) async fn click(
         .await?;
         for count in 1..=action.click_count.unwrap_or(1) {
             if count > 1 {
-                let current = actionability::current_actionable_point(
-                    target,
-                    &action.click,
-                    action.position,
-                    Some(point),
-                    config,
-                )
-                .await?
-                .position();
-                ensure!(
-                    same_pointer_point(current, point),
-                    "Element '{}' moved during multi-click",
-                    action.click
-                );
+                verify_pointer_hit(target, &action.click, action.position, point, config).await?;
             }
             press_and_release(&mut guard, point, button, count.into(), modifiers).await?;
         }
@@ -552,6 +559,26 @@ fn intercepted(event: Event, session: &str) -> Result<Option<DragData>> {
     ))
 }
 
+async fn drag_endpoint(
+    target: &Target,
+    action: &DragAction,
+    start: ActionPoint,
+    config: &ActionabilityConfig,
+) -> Result<ActionPoint> {
+    let end = match (&action.to, action.offset) {
+        (Some(to), None) => point(target, to, action.to_position, false, config)
+            .await
+            .context("Both drag endpoints must be visible together")?,
+        (None, Some(offset)) => offset_end(target, start, offset, config).await?,
+        _ => anyhow::bail!("drag requires exactly one of to or offset"),
+    };
+    ensure!(
+        start.x != end.x || start.y != end.y,
+        "Drag endpoints must differ"
+    );
+    Ok(end)
+}
+
 pub(super) async fn drag(
     target: &Target,
     action: &DragAction,
@@ -561,6 +588,8 @@ pub(super) async fn drag(
         point(target, to, action.to_position, true, config).await?;
     }
     let start = point(target, &action.drag, action.position, true, config).await?;
+    // Reject impossible destinations before modifier or move events reach the page.
+    drag_endpoint(target, action, start, config).await?;
     let native = match action.mode.unwrap_or_default() {
         DragMode::Pointer => false,
         DragMode::Html5 => true,
@@ -587,17 +616,8 @@ pub(super) async fn drag(
             config,
         )
         .await?;
-        let end = match (&action.to, action.offset) {
-            (Some(to), None) => point(target, to, action.to_position, false, config)
-                .await
-                .context("Both drag endpoints must be visible together")?,
-            (None, Some(offset)) => offset_end(target, start, offset, config).await?,
-            _ => anyhow::bail!("drag requires exactly one of to or offset"),
-        };
-        ensure!(
-            start.x != end.x || start.y != end.y,
-            "Drag endpoints must differ"
-        );
+        let end = drag_endpoint(target, action, start, config).await?;
+        verify_pointer_hit(target, &action.drag, action.position, start, config).await?;
         let release = mouse(
             DispatchMouseEventType::MouseReleased,
             end,
