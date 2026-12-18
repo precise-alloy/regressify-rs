@@ -40,7 +40,9 @@ are historical evidence, not open implementation tasks.
 - Resolved: [scroll](src/test/test_action.rs) centered the document before
   applying relative offsets to `body` and `html` and emitted an extra synthetic
   scroll event. Chromium now advances from the current scroll position and
-  delivers its own events in the main document and frames.
+  delivers its own events in the main document and frames. The optional event
+  wait uses a Rust deadline so a throttled page timer cannot turn an
+  acknowledged scroll into a failed action.
 
 ## First-run guidance (2026-12-17)
 

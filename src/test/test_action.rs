@@ -1774,13 +1774,14 @@ async fn exec_scroll_container(
         .map(|selectors| build_frame_document_js(selectors))
         .unwrap_or_else(|| "document".to_string());
     let sel_escaped = escape_js_string(selector);
+    let event_budget_ms = (config.actionability_timeout_ms / 2).min(500);
     let options = serde_json::json!({
         "position": position,
         "offset": offset,
-        "eventBudget": (config.actionability_timeout_ms / 2).min(500),
+        "eventBudget": event_budget_ms,
     });
     let script = format!(
-        r#"(async () => {{
+        r#"(() => {{
             const d = {doc};
             const el = d.querySelector('{sel}');
             if (!el) return {{ error: 'not_found' }};
@@ -1794,24 +1795,21 @@ async fn exec_scroll_container(
                 target.scrollBy({{ left: options.offset.x, top: options.offset.y, behavior: 'instant' }});
             }}
             if (left === target.scrollLeft && top === target.scrollTop) return {{ok:true}};
-            // Chromium queues scroll events for the next rendering update.
-            // Background documents can throttle updates, so bound the listener.
             const source = isRoot ? el.ownerDocument : el;
-            return await new Promise(resolve => {{
-                const finish = observed => {{
-                    clearTimeout(timer);
-                    source.removeEventListener('scroll', onScroll);
-                    resolve({{ok:true, observed}});
-                }};
-                const onScroll = event => {{ if (event.isTrusted) finish(true); }};
-                const timer = setTimeout(() => finish(false), options.eventBudget);
-                source.addEventListener('scroll', onScroll);
-            }});
+            const state = globalThis.__regressifyScroll = {{observed:false}};
+            const onScroll = event => {{
+                if (!event.isTrusted) return;
+                state.observed = true;
+                source.removeEventListener('scroll', onScroll);
+            }};
+            source.addEventListener('scroll', onScroll, {{signal:AbortSignal.timeout(options.eventBudget)}});
+            return {{ok:true, changed:true}};
         }})()"#,
         doc = doc,
         sel = sel_escaped,
         options = options,
     );
+    let deadline = tokio::time::Instant::now() + action_timeout(config);
     let result: serde_json::Value =
         evaluate_action(page, script, config, "scrolling target container").await?;
     anyhow::ensure!(
@@ -1819,10 +1817,30 @@ async fn exec_scroll_container(
         "Element '{}' disappeared before scroll position could be updated",
         selector
     );
-    if result["observed"] == false {
-        crate::progress::scenario_log!(
-            "WARNING: scroll position changed but the browser did not deliver a scroll event within the wait budget"
-        );
+    if result["changed"] == true {
+        // The scroll has been acknowledged. Bound only the optional event
+        // observation in Rust: background tabs may throttle JavaScript timers.
+        let until =
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(event_budget_ms));
+        match tokio::time::timeout_at(until, async {
+            loop {
+                if page
+                    .evaluate("globalThis.__regressifyScroll?.observed === true")
+                    .await?
+                    .into_value::<bool>()?
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => crate::progress::scenario_log!(
+                "WARNING: scroll position changed but the browser did not deliver a scroll event within the wait budget"
+            ),
+        }
     }
     Ok(())
 }
