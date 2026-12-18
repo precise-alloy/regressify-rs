@@ -628,8 +628,8 @@ pub(super) async fn check_not_obscured_at(
 fn parse_hit(selector: &str, val: &serde_json::Value) -> Result<ElementInfo> {
     if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Ok(ElementInfo {
-            center_x: required_finite_coordinate(&val, "center_x", "Obscured check")?,
-            center_y: required_finite_coordinate(&val, "center_y", "Obscured check")?,
+            center_x: required_finite_coordinate(val, "center_x", "Obscured check")?,
+            center_y: required_finite_coordinate(val, "center_y", "Obscured check")?,
         });
     }
 
