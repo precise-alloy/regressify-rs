@@ -11,6 +11,7 @@ use chromiumoxide::{
 };
 use serde_json::{Value, json};
 
+use crate::diagnostics::record::SafeValue;
 use crate::types::{
     ActionPoint, ClickAction, DragAction, DragMode, DropFilesAction, HoverAction, PinchAction,
     PointerButton, PointerModifier, WaitAction, WaitState, WheelAction,
@@ -368,12 +369,15 @@ pub(super) async fn move_to(
         )
         .await
         .map_err(|_| anyhow!("Timed out checking pointer target '{selector}'"))??;
-        let reached = match &sample {
-            PointSample::Ready(info) => same_pointer_point(info.position(), point),
-            PointSample::Waiting(..) => matches!(approach, Approach::Hover(_)),
-        };
-        if reached {
-            if matches!(approach, Approach::Hover(_)) {
+        match sample {
+            PointSample::Ready(info) if same_pointer_point(info.position(), point) => {
+                return Ok(point);
+            }
+            // Only a covered or vanished preview needs evidence of entry. Page
+            // listeners can block the probe even when the live hit is valid.
+            PointSample::Waiting(SafeValue::Unobscured | SafeValue::Visible, _)
+                if matches!(approach, Approach::Hover(_)) =>
+            {
                 let entered = tokio::time::timeout_at(
                     deadline,
                     target.evaluate("globalThis.__regressifyHover?.entered === true"),
@@ -382,8 +386,9 @@ pub(super) async fn move_to(
                 .map_err(|_| anyhow!("Timed out verifying hover on '{selector}'"))??
                 .into_value::<bool>()?;
                 ensure!(entered, "Pointer did not enter '{selector}'");
+                return Ok(point);
             }
-            return Ok(point);
+            _ => {}
         }
         point = actionability::wait_for_actionable_point(
             target, selector, &None, position, config, deadline,
@@ -989,7 +994,6 @@ pub(super) async fn wait_condition(
     action: &WaitAction,
     config: &ActionabilityConfig,
 ) -> Result<()> {
-    use crate::diagnostics::record::SafeValue;
     let state = action.state.unwrap_or_default();
     let condition = match state {
         WaitState::Visible => {

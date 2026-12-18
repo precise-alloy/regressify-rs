@@ -769,6 +769,18 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
             "Click did not follow a target displaced out of view during pointer entry");
 
         page.evaluate(r#"(() => {
+            window.scrollTo(0, 0);
+            document.body.innerHTML = `<div style="height:300vh"></div>
+                <button id="jump" style="position:absolute;top:80px;left:250px">Jump</button>`;
+            const jump = document.querySelector('#jump');
+            jump.addEventListener('mousemove', () => { jump.style.top = '150vh'; }, {once:true});
+        })()"#).await?;
+        let jumping = HoverAction { hover: "#jump".into(), ..Default::default() };
+        gestures::hover(&target, &jumping, &ActionabilityConfig::default()).await?;
+        ensure!(page.evaluate("scrollY > 0 && !!document.querySelector('#jump:hover')").await?.into_value::<bool>()?,
+            "Hover returned before following the target back into view");
+
+        page.evaluate(r#"(() => {
             document.body.innerHTML = `<button disabled><span id="icon">Save</span></button>`;
             document.onmousemove = e => document.body.dataset.moved = e.target.id;
         })()"#).await?;
@@ -1013,6 +1025,37 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
                 .await?
                 .into_value::<bool>()?,
             "The hover did not trigger the frame preview"
+        );
+        page.evaluate(
+            r#"(() => {
+            for (const type of ['pointerover', 'pointermove']) {
+                window.addEventListener(type, event => {
+                    if (event.target.id === 'move') document.body.dataset.blocked = 'yes';
+                    event.stopImmediatePropagation();
+                }, true);
+            }
+        })()"#,
+        )
+        .await?;
+        let live = serde_json::from_value(json!({"hover":"#move"}))?;
+        exec_test_action(context(), &live).await?;
+        ensure!(
+            page.evaluate(
+                "document.body.dataset.blocked === 'yes' && !!document.querySelector('#move:hover')"
+            )
+            .await?
+            .into_value::<bool>()?,
+            "A verified live hover should not require propagation to the entry observer"
+        );
+        page.evaluate("document.querySelector('#overlay').style.display = 'none'")
+            .await?;
+        let covered = serde_json::from_value(json!({"hover":"#preview"}))?;
+        let error = exec_test_action(context(), &covered)
+            .await
+            .expect_err("unverified preview");
+        ensure!(
+            error.to_string().contains("Pointer did not enter"),
+            "Unexpected preview failure: {error}"
         );
         Ok(())
     }
