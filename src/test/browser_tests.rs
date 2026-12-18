@@ -883,6 +883,9 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
             json!({"click":"#move","position":{"x":12,"y":10},"modifiers":["Shift"]}),
         )?;
         exec_test_action(context(), &action).await?;
+        // A second move to the exact point already under the cursor is still a hover.
+        let repeat = serde_json::from_value(json!({"hover":"#move","position":{"x":12,"y":10}}))?;
+        exec_test_action(context(), &repeat).await?;
         let presses = || async {
             Ok::<_, anyhow::Error>(
                 page.evaluate("window.presses")
