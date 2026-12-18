@@ -1291,15 +1291,39 @@ fn focus_element_script(selector: &str, frame: &Option<Frame>) -> String {
             const element = {element_js};
             if (!element) return {{ error: 'not_found' }};
             element.focus({{ preventScroll: true }});
-            for (let current = targetDocument.activeElement; current; current = current.parentElement || current.getRootNode?.()?.host || null) {{
-                if (current === element) return {{ ok: true }};
-            }}
             const active = targetDocument.activeElement;
+            // Only shadow hosts may delegate focus. Keep the actual recipient in
+            // this isolated world without retaining a detached input or its value.
+            for (let current = active; current; current = current.getRootNode?.()?.host) {{
+                if (current === element) {{
+                    globalThis.__regressifyFocused = new WeakRef(active);
+                    return {{ ok: true }};
+                }}
+            }}
             const tag = active ? active.tagName.toLowerCase() : 'none';
             const id = active && active.id ? '#' + active.id : '';
             return {{ error: 'not_focusable', active: tag + id }};
         }})()"#
     )
+}
+
+pub(super) async fn verify_focus(
+    page: &Page,
+    selector: &str,
+    config: &ActionabilityConfig,
+) -> Result<()> {
+    let value = evaluate_value(
+        page,
+        "document.hasFocus() && document.activeElement === globalThis.__regressifyFocused?.deref()",
+        actionability_timeout(config),
+        "checking keyboard focus",
+    )
+    .await?;
+    anyhow::ensure!(
+        value == true,
+        "Element '{selector}' lost focus before keyboard input"
+    );
+    Ok(())
 }
 
 fn parse_focus_result(selector: &str, value: &serde_json::Value) -> Result<()> {

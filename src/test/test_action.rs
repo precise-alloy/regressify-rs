@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use super::keyboard::{dispatch_key_stroke, insert_text, parse_press_key, type_text};
+use super::keyboard::{clear_text, dispatch_key_stroke, insert_text, parse_press_key, type_text};
 use super::runtime::Target as Page;
 use anyhow::{Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::dom::SetFileInputFilesParams;
@@ -891,7 +891,7 @@ async fn exec_test_action_inner(
                     "The selected frame must already own keyboard focus"
                 );
             }
-            dispatch_key_stroke(page, &parse_press_key(&action.key)?, &ac).await?;
+            dispatch_key_stroke(page, &parse_press_key(&action.key)?, None, &ac).await?;
         }
         TestAction::Tap(action) => {
             super::gestures::touch(page, &action.tap, action.position, None, 0, &ac).await?
@@ -1057,20 +1057,11 @@ async fn exec_test_action_inner(
                     focus_element(page, input, frame, &ac).await?;
 
                     if !append_mode {
-                        dispatch_key_stroke(page, &parse_press_key("ControlOrMeta+A")?, &ac)
-                            .await?;
-                        dispatch_key_stroke(page, &parse_press_key("Backspace")?, &ac).await?;
+                        clear_text(page, input, &ac).await?;
                     }
-                    type_text(page, value, typing_delay.unwrap_or(0), &ac).await?;
+                    type_text(page, input, value, typing_delay.unwrap_or(0), &ac).await?;
                     if matches!(target, TextInputTarget::Native) {
-                        let script = format!(
-                            "(() => {{ const element = {doc}.querySelector('{sel}'); element.dispatchEvent(new Event('change', {{bubbles:true}})); }})()",
-                            doc = doc,
-                            sel = sel_escaped
-                        );
-                        let _: serde_json::Value =
-                            evaluate_action(page, script, &ac, "dispatching input change event")
-                                .await?;
+                        notify_text_change(page, &ac).await?;
                     }
                 }
             } else if let Some(file) = file {
@@ -1134,7 +1125,7 @@ async fn exec_test_action_inner(
             focus_element(page, press, frame, &ac).await?;
 
             let keystroke = parse_press_key(key)?;
-            dispatch_key_stroke(page, &keystroke, &ac).await?;
+            dispatch_key_stroke(page, &keystroke, Some(press), &ac).await?;
         }
 
         TestAction::Scroll(ScrollAction {
@@ -1301,6 +1292,23 @@ where
     }
 }
 
+async fn notify_text_change(page: &Page, config: &ActionabilityConfig) -> Result<()> {
+    // A final keystroke can blur or replace the field. Chromium handles blur;
+    // never send the old field's notification to a new match for the selector.
+    let _: serde_json::Value = evaluate_action(
+        page,
+        r#"(() => {
+            const element = globalThis.__regressifyFocused?.deref();
+            if (element && document.activeElement === element)
+                element.dispatchEvent(new Event('change', {bubbles:true}));
+        })()"#,
+        config,
+        "dispatching input change event",
+    )
+    .await?;
+    Ok(())
+}
+
 async fn set_native_input_value(
     page: &Page,
     doc: &str,
@@ -1314,6 +1322,8 @@ async fn set_native_input_value(
         r#"(() => {{
             const el = {doc}.querySelector('{sel}');
             if (!el) return {{ error: 'not_found' }};
+            if (el !== globalThis.__regressifyFocused?.deref() || el !== document.activeElement)
+                return {{ error: 'lost_focus' }};
             const val = {value_json};
             if (el.type === 'color') {{
                 if (!/^#[0-9a-fA-F]{{6}}$/.test(val)) return {{ error: 'invalid_value', inputType: el.type }};
@@ -1683,23 +1693,11 @@ async fn exec_paste_action(
         return Ok(());
     }
     if !action.append.unwrap_or(false) {
-        dispatch_key_stroke(page, &parse_press_key("ControlOrMeta+A")?, config).await?;
-        dispatch_key_stroke(page, &parse_press_key("Backspace")?, config).await?;
+        clear_text(page, &action.paste, config).await?;
     }
-    insert_text(page, &action.value, config).await?;
+    insert_text(page, &action.paste, &action.value, config).await?;
     if result.get("kind").and_then(|field| field.as_str()) == Some("native") {
-        let change_script = format!(
-            "(() => {{ const element = {doc}.querySelector('{sel}'); if (element) element.dispatchEvent(new Event('change', {{bubbles:true}})); }})()",
-            doc = doc,
-            sel = sel_escaped
-        );
-        let _: serde_json::Value = evaluate_action(
-            page,
-            change_script,
-            config,
-            "dispatching paste change event",
-        )
-        .await?;
+        notify_text_change(page, config).await?;
     }
     Ok(())
 }

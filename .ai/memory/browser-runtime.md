@@ -1,6 +1,6 @@
 # Browser Runtime
 
-Verified: 2026-12-17
+Verified: 2026-12-18
 
 - [Script hooks](../../src/test/hooks.rs) run entirely in Chromium: document-start
   `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` after readiness and
@@ -35,10 +35,11 @@ Verified: 2026-12-17
   `selector_saves_and_final_captures_match_pixels_and_inventory` regression in
   [scenario tests](../../src/test/test_scenario.rs) verifies 13 local-browser cases,
   including pixels, filtering, invalid targets, scoped placeholders, and scroll.
-- The [responsive browser fixture](../../src/test/browser_tests.rs)
-  `responsive_hamburger_menu_mobile_only_click_and_save` verifies observed
-  interaction order, a mobile-only DOM menu/checkpoint, both final images, and
-  no desktop dispatch of the menu selector in its completed action journal.
+- The [browser fixtures](../../src/test/browser_tests.rs) cover mobile-only
+  clicks, post-scroll and mouse-entry shifts (`expanded_actions_`) and focus
+  redirection. [Targeted keys](../../src/test/keyboard.rs) check the isolated
+  world's weak reference to the original active node: a replacement can match
+  the same selector. `key` intentionally follows the page's focus instead.
 - [Initial navigation](../../src/test/runtime.rs) uses a bounded 60000 ms default,
   matching the legacy Node/VS Code runner. Omitted or zero
   `engineOptions.gotoParameters.timeout` uses that default; positive values

@@ -17,6 +17,11 @@ are historical evidence, not open implementation tasks.
   recheck the target after movement without replaying presses. The
   `expanded_actions_` fixtures cover moving targets, disabled-on-entry
   controls, multi-click removal and cross-origin file choosers.
+- Resolved: a paste handler could shift focus and cause a different field to be
+  cleared and overwritten. [Targeted keys](src/test/keyboard.rs) now verify
+  the original focused node before editing, including after page handlers,
+  typing delays and modifier presses. Reproduced with synthetic fields in
+  `action_keyboard_selection_and_navigation_work_in_frames`.
 
 ## First-run guidance (2026-12-17)
 
