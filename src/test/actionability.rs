@@ -1324,9 +1324,16 @@ pub(super) async fn verify_focus(
     selector: &str,
     config: &ActionabilityConfig,
 ) -> Result<()> {
+    // CDP targets the selected page, even when another tab or OS window is
+    // foreground. Only a child frame has to establish routing within that page.
+    let script = if page.has_frames() {
+        "document.hasFocus() && document.activeElement === globalThis.__regressifyFocused?.deref()"
+    } else {
+        "document.activeElement === globalThis.__regressifyFocused?.deref()"
+    };
     let value = evaluate_value(
         page,
-        "document.hasFocus() && document.activeElement === globalThis.__regressifyFocused?.deref()",
+        script,
         actionability_timeout(config),
         "checking keyboard focus",
     )

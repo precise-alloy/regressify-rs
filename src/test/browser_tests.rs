@@ -2029,6 +2029,13 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         let scenario = TestScenario { url: outer.origin.clone(), ..Default::default() };
         let config = ResolvedConfig::default();
         let context = || ActionExecutionContext { page: &page, runtime: &runtime, storage: &storage, test_suite: &suite, scenario: &scenario, config: &config, url_replacements: &[], viewport_label: None, log_prefix: "fixture" };
+        let foreground = browser.new_page("about:blank").await?;
+        foreground.bring_to_front().await?;
+        let background_input = serde_json::from_value(serde_json::json!({"input":"#other","value":"x"}))?;
+        exec_test_action(context(), &background_input).await?;
+        ensure!(page.evaluate("document.querySelector('#other').value === 'x'").await?.into_value::<bool>()?);
+        page.bring_to_front().await?;
+        page.evaluate("document.querySelector('#other').value = 'unchanged'").await?;
         for frame in [None, Some(Frame::Single("iframe".into()))] {
             for action in [
                 serde_json::json!({"select":"#choice", "value":"ready", "frame":frame}),

@@ -179,9 +179,9 @@ pub(super) async fn dispatch_key_stroke(
                 modifiers |= bit;
                 guard.send(key_event(&modifier, modifiers, true)?).await?;
             }
-            if let Some(selector) = selector {
-                verify_focus(target, selector, config).await?;
-            }
+        }
+        if let Some(selector) = selector {
+            verify_focus(target, selector, config).await?;
         }
         let release = key_event(
             stroke,
