@@ -490,7 +490,9 @@ scroll
 Scroll to an element.
 For `body` and `html`, `offset` scrolls the document relative to its current
 position without first centering the page. Use `position` for an absolute
-scroll. Chromium emits the scroll event when the position changes.
+scroll. When the position changes, Regressify briefly waits for Chromium's
+native scroll event. If the page delays it, the action warns rather than
+dispatching a synthetic event. Use a selector wait for asynchronous content.
 
 Example:
 

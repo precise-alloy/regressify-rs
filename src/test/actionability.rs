@@ -571,8 +571,9 @@ pub(super) async fn scroll_target(
             const el = doc.querySelector('{target_selector}');
             if (!el) return {{ error: 'not_found' }};
             // Centering the document changes the origin of a subsequent scrollBy.
-            if (!{preserve_root_offset} || (el !== doc.body && el !== doc.documentElement))
-                el.scrollIntoView(options);
+            if ({preserve_root_offset} && (el === doc.body || el === doc.documentElement))
+                return {{ ok: true, skipped: true }};
+            el.scrollIntoView(options);
             return {{ ok: true }};
         }})()"#
     );
@@ -595,8 +596,9 @@ pub(super) async fn scroll_target(
             frame_selector
         ));
     }
-    // Brief wait for scroll to settle
-    tokio::time::sleep(Duration::from_millis(50).min(actionability_timeout(config))).await;
+    if value["skipped"] != true {
+        tokio::time::sleep(Duration::from_millis(50).min(actionability_timeout(config))).await;
+    }
     Ok(())
 }
 

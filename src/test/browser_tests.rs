@@ -2153,11 +2153,14 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
                 window.scrollTo(0, 150);
                 window.document.addEventListener('scroll', e => {
                     if (!e.isTrusted) document.body.dataset.syntheticScroll = 'yes';
+                    else document.body.dataset.observedY = String(scrollY);
                 });
             })()"#).await?;
-            for root in ["body", "html"] {
+            for (root, expected) in [("body", 225), ("html", 300)] {
                 let action = serde_json::from_value(serde_json::json!({"scroll":root, "offset":{"x":0,"y":75}, "frame":frame}))?;
                 exec_test_action(context(), &action).await?;
+                ensure!(target.evaluate(format!("document.body.dataset.observedY === '{expected}'")).await?.into_value::<bool>()?,
+                    "Scroll returned before page listeners observed position {expected}");
             }
             let y: f64 = target.evaluate("scrollY").await?.into_value()?;
             ensure!(y == 300.0, "Root scroll offsets must accumulate from the original position, got {y}");
