@@ -1000,6 +1000,22 @@ impl Target {
         !self.parents.is_empty()
     }
 
+    /// CDP input is routed by the selected tab's focus chain, not by OS
+    /// foreground status (`document.hasFocus()` is false in a background tab).
+    pub(super) async fn frame_owns_focus(&self) -> Result<bool> {
+        for (realm, selector) in &self.parents {
+            let expression = format!(
+                "document.activeElement !== null && document.activeElement === document.querySelector({})",
+                serde_json::to_string(selector)?
+            );
+            let result = self.runtime.evaluate(realm, &expression, true).await?;
+            if !serde_json::from_value::<bool>(result["value"].clone())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn project_point(
         &self,
         mut horizontal: f64,
