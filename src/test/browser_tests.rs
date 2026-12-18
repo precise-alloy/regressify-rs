@@ -2081,6 +2081,23 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         child.evaluate("document.querySelector('#other').value = 'unchanged'").await?;
         page.bring_to_front().await?;
         page.evaluate("document.querySelector('#other').value = 'unchanged'").await?;
+        let invalid = serde_json::from_value(serde_json::json!({"select":"#other","value":"bad"}))?;
+        let error = exec_test_action(context(), &invalid).await.expect_err("non-select target");
+        ensure!(error.to_string().contains("requires a <select>"));
+        ensure!(page.evaluate("document.activeElement.id !== 'other'").await?.into_value::<bool>()?,
+            "Wrong select target received focus");
+        page.evaluate(r#"(() => {
+            const select = document.createElement('select');
+            select.id = 'blocked';
+            select.add(new Option('Option', 'ok'));
+            select.onfocus = () => select.setAttribute('aria-disabled', 'true');
+            document.body.append(select);
+        })()"#).await?;
+        let blocked = serde_json::from_value(serde_json::json!({"select":"#blocked", "value":"ok"}))?;
+        let short = ResolvedConfig { element_timeout_ms: 700, ..Default::default() };
+        let error = exec_test_action(ActionExecutionContext {config:&short, ..context()}, &blocked)
+            .await.expect_err("select disabled by focus handler");
+        ensure!(error.to_string().contains("disabled"), "Lost select readiness reason: {error}");
         for frame in [None, Some(Frame::Single("iframe".into()))] {
             for action in [
                 serde_json::json!({"select":"#choice", "value":"ready", "frame":frame}),
