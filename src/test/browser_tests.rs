@@ -781,6 +781,18 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
             "Hover returned before following the target back into view");
 
         page.evaluate(r#"(() => {
+            document.body.innerHTML = `<div id="panel" style="height:80px;overflow:auto;position:relative">
+                <div style="height:400px"><button id="clipped" style="position:relative;left:80px">More</button></div>
+                </div>`;
+            const button = document.querySelector('#clipped');
+            button.addEventListener('mousemove', () => { button.style.top = '220px'; }, {once:true});
+        })()"#).await?;
+        let clipped = HoverAction { hover: "#clipped".into(), ..Default::default() };
+        gestures::hover(&target, &clipped, &ActionabilityConfig::default()).await?;
+        ensure!(page.evaluate("document.querySelector('#panel').scrollTop > 0 && !!document.querySelector('#clipped:hover')").await?.into_value::<bool>()?,
+            "Hover accepted a target clipped by its scroll container");
+
+        page.evaluate(r#"(() => {
             document.body.innerHTML = `<button disabled><span id="icon">Save</span></button>`;
             document.onmousemove = e => document.body.dataset.moved = e.target.id;
         })()"#).await?;

@@ -260,7 +260,8 @@ hover
 :::::
 
 Hover an element. Regressify rechecks the target after pressing modifiers
-and scrolls it back into view if pointer entry moves it offscreen. A direct
+and scrolls it back into view if pointer entry moves it offscreen or outside
+an overflow container's visible area. A direct
 hit counts even if the page stops pointer events from propagating. If a
 preview covers or replaces the trigger, Regressify needs evidence that the
 pointer entered it first.

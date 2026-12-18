@@ -23,7 +23,8 @@ are historical evidence, not open implementation tasks.
 - Resolved: [hover](src/test/gestures.rs) could accept a target that moved
   offscreen after entry or reject a live hit when page listeners stopped
   event propagation. The `expanded_actions_` fixtures reproduce both cases.
-  Clipped targets are reacquired; only covered or replaced previews require
+  Clipped targets, including those displaced inside a scroll container,
+  are reacquired; only covered or replaced previews require
   evidence of entry.
 - Resolved: `expanded_actions_refuse_stale_presses` reproduced an invalid
   drag sending modifier and movement events, and stale mouse-downs after
