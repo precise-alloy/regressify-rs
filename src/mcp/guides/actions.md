@@ -90,7 +90,8 @@ Quote YAML selectors that begin with `#`; unquoted, YAML reads them as comments.
   comboboxes (`role="combobox"` or `<button>` triggers), use `click` on the
   trigger, `wait` for the option, and `click` the option.
   Native `select` focuses the control before waiting for options and rechecks
-  it before changing the selection.
+  it before changing the selection. Replacement controls share the remaining
+  `elementTimeout` for options.
 - `scroll`: element selector to scroll into view; it does not click or focus.
   For `body` and `html`, `offset` is relative to the current document scroll.
   Optional `position: {x, y}` sets exact `scrollLeft`/`scrollTop` on the target
@@ -147,7 +148,8 @@ Quote YAML selectors that begin with `#`; unquoted, YAML reads them as comments.
 
 Finding an element uses `elementTimeout`; visibility, stability, coverage, and
 enabled checks use `actionabilityTimeout`. After scrolling, consecutive checks
-must agree on the target geometry and viewport point while the target is
+must differ by less than one CSS pixel per dimension or coordinate, including
+the projected viewport point, while the target is
 visible, enabled and uncovered, including through parent frames. A disabled
 button also blocks interaction with its children. Pointer actions recheck after
 mouse movement and can follow a shifted target before pressing; they never

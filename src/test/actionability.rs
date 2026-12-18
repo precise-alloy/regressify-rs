@@ -1058,7 +1058,6 @@ pub async fn ensure_actionable(
         .local)
 }
 
-#[derive(PartialEq)]
 pub(super) struct ActionablePoint {
     local: ElementInfo,
     viewport: (f64, f64),
@@ -1067,6 +1066,17 @@ pub(super) struct ActionablePoint {
 }
 
 impl ActionablePoint {
+    fn stable_with(&self, previous: &Self) -> bool {
+        // As in wait_for_stable, tolerate layout jitter below one CSS pixel.
+        // Both observations have independently passed all hit and coverage checks.
+        (self.local.center_x - previous.local.center_x).abs() < 1.0
+            && (self.local.center_y - previous.local.center_y).abs() < 1.0
+            && (self.viewport.0 - previous.viewport.0).abs() < 1.0
+            && (self.viewport.1 - previous.viewport.1).abs() < 1.0
+            && (self.width - previous.width).abs() < 1.0
+            && (self.height - previous.height).abs() < 1.0
+    }
+
     pub(super) fn position(&self) -> ActionPoint {
         ActionPoint {
             x: self.viewport.0,
@@ -1239,8 +1249,13 @@ pub(super) async fn wait_for_actionable_point(
         loop {
             attempts += 1;
             match sample_point(page, selector, frame, &script, config).await? {
-                PointSample::Ready(point) if previous.as_ref() == Some(&point) => return Ok(point),
                 PointSample::Ready(point) => {
+                    if previous
+                        .as_ref()
+                        .is_some_and(|prior| point.stable_with(prior))
+                    {
+                        return Ok(point);
+                    }
                     previous = Some(point);
                     condition = SafeValue::Stable;
                     last_error = Some(anyhow!(
