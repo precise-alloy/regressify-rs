@@ -23,6 +23,9 @@ are historical evidence, not open implementation tasks.
   the original focused node before editing, including after page handlers,
   typing delays and modifier presses. Reproduced with synthetic fields in
   `action_keyboard_selection_and_navigation_work_in_frames`.
+- Resolved: [frame focus checks](src/test/runtime.rs) could follow a sibling
+  after an iframe selector changed. The cross-origin selector regression now
+  checks the active frame owner's CDP ID, including after focus moves.
 - Resolved: [select](src/test/test_action.rs) timed out when the page loaded
   options on focus. The same main-document and cross-origin fixture now
   verifies focus before option loading and during the change notification.

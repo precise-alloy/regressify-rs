@@ -1406,17 +1406,19 @@ pub(super) async fn verify_focus(
     selector: &str,
     config: &ActionabilityConfig,
 ) -> Result<()> {
-    let focused =
-        cdp_with_timeout(
-            actionability_timeout(config),
-            "checking keyboard focus",
-            async {
-                Ok::<_, anyhow::Error>(page.frame_owns_focus().await? && page.evaluate(
-                "document.activeElement === globalThis.__regressifyFocused?.deref()"
-            ).await?.into_value::<bool>()?)
-            },
-        )
-        .await?;
+    let focused = cdp_with_timeout(
+        actionability_timeout(config),
+        "checking keyboard focus",
+        async {
+            if !page.frame_owns_focus().await? {
+                return Ok(false);
+            }
+            page.evaluate("document.activeElement === globalThis.__regressifyFocused?.deref()")
+                .await?
+                .into_value::<bool>()
+        },
+    )
+    .await?;
     anyhow::ensure!(
         focused,
         "Element '{selector}' lost focus before keyboard input"
