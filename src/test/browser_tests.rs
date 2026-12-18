@@ -1510,6 +1510,7 @@ target.onclick = async () => {
     const state = { path, menuExists: !!document.getElementById('menu-toggle') };
     await fetch('/observed?viewport=' + (mobile ? 'mobile' : 'desktop') + '&state=' + encodeURIComponent(JSON.stringify(state)));
     document.body.style.background = 'rgb(14, 160, 80)';
+    document.body.dataset.ready = 'yes';
 };
 </script></body></html>"#).with_header(Header::from_bytes("Content-Type", "text/html").unwrap()));
     })?;
@@ -1528,7 +1529,8 @@ target.onclick = async () => {
             { "click": "#menu-toggle", "viewportNames": "mobile" },
             { "save": "menu-open", "viewportNames": ["mobile"] },
             { "click": "#products-menu" },
-            { "click": "#target" }
+            { "click": "#target" },
+            { "wait": "body[data-ready=yes]" }
         ]
     }] });
     std::fs::write(
