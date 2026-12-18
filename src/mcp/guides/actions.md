@@ -89,6 +89,8 @@ Quote YAML selectors that begin with `#`; unquoted, YAML reads them as comments.
   Multiple values require a multiple-select element. For custom dropdowns or
   comboboxes (`role="combobox"` or `<button>` triggers), use `click` on the
   trigger, `wait` for the option, and `click` the option.
+  Native `select` focuses the control before waiting for options and rechecks
+  it before changing the selection.
 - `scroll`: element selector to scroll into view; it does not click or focus.
   Optional `position: {x, y}` sets exact `scrollLeft`/`scrollTop` on the target
   scroll container, or `offset: {x, y}` scrolls it relatively by `scrollBy`.

@@ -1773,7 +1773,11 @@ fn interaction_page(request: Request) {
             const typed = document.querySelector('#typed');
             const keys = [];
             typed.addEventListener('keydown', event => { keys.push(event.key); typed.dataset.keys = JSON.stringify(keys); typed.dataset.trusted = String(event.isTrusted); });
-            setTimeout(() => document.querySelector('#choice').add(new Option('Ready', 'ready')), 600);
+            const choice = document.querySelector('#choice');
+            choice.addEventListener('focus', () => {
+                setTimeout(() => choice.add(new Option('Ready', 'ready')), 150);
+            }, {once:true});
+            choice.onchange = () => choice.dataset.focused = String(document.activeElement === choice);
             </script><input id="other" value="unchanged">
             <input id="redirect" oninput="document.querySelector('#other').focus()">
             <input id="clipboard" onpaste="document.querySelector('#other').focus()">
@@ -2032,6 +2036,8 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
                 exec_test_action(context(), &action).await?;
             }
             let target = runtime.target(&frame, Duration::from_secs(30)).await?;
+            ensure!(target.evaluate("document.querySelector('#choice').dataset.focused === 'true'").await?.into_value::<bool>()?,
+                "Selection did not focus the native control before changing it");
             let expected_url = if frame.is_some() {
                 format!("{}/", inner.origin.replace("127.0.0.1", "localhost"))
             } else {
