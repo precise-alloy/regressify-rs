@@ -2268,6 +2268,25 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         let error = exec_test_action(ActionExecutionContext {config:&short, ..context()}, &blocked)
             .await.expect_err("select disabled by focus handler");
         ensure!(error.to_string().contains("disabled"), "Lost select readiness reason: {error}");
+        let main = runtime.target(&None, Duration::from_secs(30)).await?;
+        // Model a throttled renderer with no observable scroll event. The
+        // position is applied synchronously, but a JS fallback timer runs late.
+        main.evaluate(r#"(() => {
+            const scroller = document.createElement('div');
+            scroller.id = 'slow-scroll';
+            scroller.style.cssText = 'height:20px;overflow:auto';
+            scroller.innerHTML = '<div style="height:400px"></div>';
+            document.body.append(scroller);
+            scroller.addEventListener('scroll', e => e.stopImmediatePropagation());
+            window.realTimer = window.setTimeout;
+            window.setTimeout = callback => window.realTimer(callback, 2000);
+        })()"#).await?;
+        let scroll = serde_json::from_value(serde_json::json!({"scroll":"#slow-scroll","offset":{"x":0,"y":40}}))?;
+        let scroll_config = ResolvedConfig { actionability_timeout_ms: 500, ..Default::default() };
+        exec_test_action(ActionExecutionContext {config:&scroll_config, ..context()}, &scroll).await?;
+        main.evaluate("(() => { window.setTimeout = window.realTimer; })()").await?;
+        ensure!(main.evaluate("document.querySelector('#slow-scroll').scrollTop === 40").await?.into_value::<bool>()?,
+            "Delayed scroll notification lost or replayed the scroll");
         page.evaluate(r#"(() => {
             const select = document.createElement('select');
             select.id = 'delayed-region';
