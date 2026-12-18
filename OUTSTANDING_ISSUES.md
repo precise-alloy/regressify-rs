@@ -12,6 +12,11 @@ are historical evidence, not open implementation tasks.
   (including disabled button ancestors), geometry and frame coverage together.
   See `expanded_actions_wait_for_post_scroll_readiness` in the
   [browser fixtures](src/test/browser_tests.rs).
+- Resolved: a `mousemove` handler moved a button and the following trusted
+  mouse press hit the background. [Pointer actions](src/test/gestures.rs)
+  recheck the target after movement without replaying presses. The
+  `expanded_actions_` fixtures cover moving targets, disabled-on-entry
+  controls, multi-click removal and cross-origin file choosers.
 
 ## First-run guidance (2026-12-17)
 

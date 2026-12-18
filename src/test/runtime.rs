@@ -745,6 +745,20 @@ impl Target {
         vertical: f64,
         config: &super::actionability::ActionabilityConfig,
     ) -> Result<()> {
+        self.choose_files_with(
+            files,
+            config,
+            super::actionability::cdp_click(self, horizontal, vertical, config),
+        )
+        .await
+    }
+
+    pub(super) async fn choose_files_with(
+        &self,
+        files: Vec<String>,
+        config: &super::actionability::ActionabilityConfig,
+        click: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
         let (session, _) = self.runtime.context(&self.realm).await?;
         let mut events = self.runtime.client.subscribe();
         let sessions = if session == self.runtime.main_session {
@@ -763,7 +777,7 @@ impl Target {
                 .await?;
         }
         let result = async {
-            super::actionability::cdp_click(self, horizontal, vertical, config).await?;
+            click.await?;
             let event =
                 tokio::time::timeout(Duration::from_millis(config.element_timeout_ms), async {
                     loop {

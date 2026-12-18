@@ -168,6 +168,9 @@ and `ControlOrMeta`. Modifiers are held for the complete click sequence and
 released afterwards, including failures. `position: {x: 10, y: 10}` selects
 CSS pixels from the element's top-left border box instead of its center.
 The requested point, not just the center, must be inside the element and uncovered.
+If pointer entry moves the target, Regressify follows it before pressing.
+It never retries a press. A double or triple click stops if the next press
+would miss the requested point.
 
 > Important:
 >
@@ -255,7 +258,9 @@ hover
 
 :::::
 
-Hover an element.
+Hover an element. If the element moves on pointer entry, the pointer follows
+its requested point. If the point stays covered or keeps moving, the action
+fails within `actionabilityTimeout`.
 
 Lazy-load scrolling finishes with stable scroll offsets at the top before actions begin. It is not repeated afterward, so it does not reset the hover state before the final screenshot.
 

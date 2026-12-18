@@ -146,7 +146,9 @@ Finding an element uses `elementTimeout`; visibility, stability, coverage, and
 enabled checks use `actionabilityTimeout`. After scrolling, consecutive checks
 must agree on the target geometry and viewport point while the target is
 visible, enabled and uncovered, including through parent frames. A disabled
-button also blocks interaction with its children. `hide`, `remove`, and `scroll` only
+button also blocks interaction with its children. Pointer actions recheck after
+mouse movement and can follow a shifted target before pressing; they never
+retry a press. `hide`, `remove`, and `scroll` only
 wait for the element to exist, but fail when it never appears. A pseudo-element
 alone (such as `.badge::after`) cannot satisfy an element lookup. Use
 `hideSelectors` or `removeSelectors` for elements that may be absent. Action
