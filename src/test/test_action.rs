@@ -490,7 +490,7 @@ async fn set_checked(
     checked: bool,
     config: &ActionabilityConfig,
 ) -> Result<()> {
-    use super::gestures::{Approach, InputGuard, move_to, press_and_release};
+    use super::gestures::{Approach, InputGuard, move_to, press_and_release, verify_pointer_hit};
     let action = if checked { "check" } else { "uncheck" };
     let point = actionability::ensure_actionable_at(page, selector, &None, None, config)
         .await?
@@ -525,6 +525,7 @@ async fn set_checked(
     .await?;
     // The page may have toggled the control in a pointer-enter handler.
     if needs_click().await? {
+        verify_pointer_hit(page, selector, None, point, config).await?;
         let result = press_and_release(&mut guard, point, Default::default(), 1, 0).await;
         guard.finish(result).await?;
         wait_for_checked_state(page, selector, &None, checked, config, action).await?;
@@ -1085,22 +1086,20 @@ async fn exec_test_action_inner(
                 if use_file_chooser.unwrap_or(false) {
                     use super::gestures::{Approach, InputGuard, move_to, press_and_release};
                     let mut guard = InputGuard::new(page, &ac);
-                    let point = move_to(
-                        &guard,
-                        page,
-                        input,
-                        None,
-                        point,
-                        Approach::BeforeInput(0),
-                        &ac,
-                    )
-                    .await?;
                     let result = page
-                        .choose_files_with(
-                            file_paths,
-                            &ac,
-                            press_and_release(&mut guard, point, Default::default(), 1, 0),
-                        )
+                        .choose_files_with(file_paths, &ac, async {
+                            let point = move_to(
+                                &guard,
+                                page,
+                                input,
+                                None,
+                                point,
+                                Approach::BeforeInput(0),
+                                &ac,
+                            )
+                            .await?;
+                            press_and_release(&mut guard, point, Default::default(), 1, 0).await
+                        })
                         .await;
                     guard.finish(result).await?;
                 } else {

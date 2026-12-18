@@ -1025,6 +1025,98 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
 }
 
 #[tokio::test]
+#[ignore = "requires managed Chromium; moves targets between CDP observations"]
+async fn expanded_actions_refuse_stale_presses() -> Result<()> {
+    use super::{
+        runtime::Runtime,
+        storage_state::StorageState,
+        test_action::{ActionExecutionContext, exec_test_action},
+    };
+    use crate::{
+        config::ResolvedConfig,
+        types::{TestScenario, TestSuite},
+    };
+    use serde_json::json;
+    let site = Site::new(interaction_page)?;
+    let (mut browser, handler, directory) = launch_browser(
+        "stale-press",
+        LaunchOptions {
+            viewport: Some((900, 600)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let result: Result<()> = async {
+        let page = browser.new_page(site.origin.as_str()).await?;
+        let runtime = Runtime::new(&browser, &page).await?;
+        let storage = StorageState::install(&browser, &page, None, &site.origin).await?;
+        let config = ResolvedConfig { actionability_timeout_ms: 1000, ..Default::default() };
+        let suite = TestSuite::default();
+        let scenario = TestScenario { url: site.origin.clone(), ..Default::default() };
+        let context = || ActionExecutionContext { page: &page, runtime: &runtime, storage: &storage,
+            test_suite: &suite, scenario: &scenario, config: &config, url_replacements: &[],
+            viewport_label: None, log_prefix: "stale-press" };
+        let target = runtime.target(&None, Duration::from_secs(30)).await?;
+        // Force changes precisely at the otherwise timing-sensitive observation
+        // boundaries. The pointer, key and activation events are real CDP input.
+        target.evaluate(r#"(() => {
+            document.body.innerHTML = `<style>button,input {width:80px;height:40px;margin:15px}</style>
+                <button id="from">From</button><button id="to">To</button>
+                <input type="checkbox" id="box"><input type="checkbox" id="auto">`;
+            window.presses = [];
+            window.approach = [];
+            window.addEventListener('mousedown', e => presses.push(e.target.id));
+            window.addEventListener('keydown', e => approach.push(e.key));
+            const source = document.querySelector('#from');
+            const dest = document.querySelector('#to');
+            const box = document.querySelector('#box');
+            const auto = document.querySelector('#auto');
+            source.addEventListener('mousemove', () => approach.push('move'));
+            const rect = dest.getBoundingClientRect.bind(dest);
+            dest.getBoundingClientRect = () => {
+                if (approach.includes('move')) source.style.transform = 'translateY(150px)';
+                return rect();
+            };
+            const read = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').get;
+            box.addEventListener('mousemove', () => {
+                Object.defineProperty(box, 'checked', {get() {
+                    box.style.transform = 'translateY(150px)';
+                    return read.call(box);
+                }});
+            }, {once:true});
+            auto.addEventListener('mousemove', () => { auto.checked = true; });
+        })()"#).await?;
+        let invalid = serde_json::from_value(json!({"drag":"#from","offset":{"x":5000,"y":0},"modifiers":["Shift"]}))?;
+        let error = exec_test_action(context(), &invalid).await.expect_err("offscreen drag");
+        ensure!(error.to_string().contains("outside"), "Unexpected drag failure: {error}");
+        let approach: Vec<String> = target.evaluate("approach.splice(0)").await?.into_value()?;
+        let drag = serde_json::from_value(json!({"drag":"#from","to":"#to","mode":"pointer"}))?;
+        let drag_result = exec_test_action(context(), &drag).await;
+        let check = serde_json::from_value(json!({"check":"#box"}))?;
+        let check_result = exec_test_action(context(), &check).await;
+        let auto = serde_json::from_value(json!({"check":"#auto"}))?;
+        exec_test_action(context(), &auto).await?;
+        let presses: Vec<String> = target.evaluate("presses").await?.into_value()?;
+        ensure!(approach.is_empty() && presses.is_empty(),
+            "Invalid drag produced approach events {approach:?}; stale mouse downs: {presses:?}");
+        for result in [drag_result, check_result] {
+            let error = result.expect_err("target moved before mouse-down");
+            ensure!(error.to_string().contains("moved"), "Unexpected refusal: {error}");
+        }
+        ensure!(target.evaluate("document.querySelector('#auto').checked").await?.into_value::<bool>()?);
+        Ok(())
+    }.await;
+    browser.close().await?;
+    tokio::time::timeout(Duration::from_secs(10), browser.wait()).await??;
+    handler.await?;
+    drop(browser);
+    let cleanup = std::fs::remove_dir_all(directory);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires managed Chromium; isolated child owns fixture paths"]
 async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Result<()> {
     use super::{

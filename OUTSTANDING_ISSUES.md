@@ -20,6 +20,10 @@ are historical evidence, not open implementation tasks.
   controls, multi-click removal and cross-origin file choosers. Hover now
   distinguishes a modifier-triggered overlay from a preview shown after a
   trusted pointer event reached the target.
+- Resolved: `expanded_actions_refuse_stale_presses` reproduced an invalid
+  drag sending modifier and movement events, and stale mouse-downs after
+  reading a drag endpoint or checkbox state. Both paths now revalidate the
+  hit before pressing. File chooser interception precedes the final approach.
 - Resolved: a paste handler could shift focus and cause a different field to be
   cleared and overwritten. [Targeted keys](src/test/keyboard.rs) now verify
   the original focused node before editing, including after page handlers,
