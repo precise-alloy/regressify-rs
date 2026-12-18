@@ -1255,10 +1255,8 @@ async fn exec_test_action_inner(
                 // Focus and option loading can move, cover or replace the select.
                 // Reacquisition shares the option deadline. Individual CDP
                 // operations still use the shorter actionability timeout.
-                actionability::wait_for_actionable_point(
-                    page, select, frame, None, &ac, deadline, true,
-                )
-                .await?;
+                actionability::wait_for_actionable_point(page, select, frame, None, &ac, deadline)
+                    .await?;
                 first = false;
             }
         }

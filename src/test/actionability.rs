@@ -1108,7 +1108,7 @@ pub(super) async fn ensure_actionable_at(
     .await?;
 
     let deadline = tokio::time::Instant::now() + actionability_timeout(config);
-    wait_for_actionable_point(page, selector, frame, position, config, deadline, true).await
+    wait_for_actionable_point(page, selector, frame, position, config, deadline).await
 }
 
 /// Resolve the selector once per sample. A scroll handler, overlay or re-render can
@@ -1236,7 +1236,6 @@ pub(super) async fn wait_for_actionable_point(
     position: Option<ActionPoint>,
     config: &ActionabilityConfig,
     deadline: tokio::time::Instant,
-    recenter: bool,
 ) -> Result<ActionablePoint> {
     let script = actionability_script(selector, frame, position, None);
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1268,8 +1267,8 @@ pub(super) async fn wait_for_actionable_point(
                     condition = unmet;
                     last_error = Some(error);
                     // Lazy content can push a previously centered target offscreen.
-                    // Never scroll under an approaching pointer or during a drag.
-                    if recenter && matches!(unmet, SafeValue::Scroll) {
+                    // Recenter only before activation, never during a held gesture.
+                    if matches!(unmet, SafeValue::Scroll) {
                         scroll_into_view(page, selector, frame, config).await?;
                     }
                 }

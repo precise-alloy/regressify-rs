@@ -727,7 +727,7 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
         let target = runtime.target(&None, Duration::from_secs(30)).await?;
         page.evaluate(r#"(() => {
             document.body.innerHTML = `<div style="height:200vh"></div>
-                <button id="buy">Buy</button><div style="height:100vh"></div>`;
+                <button id="buy">Buy</button><div style="height:300vh"></div>`;
             const buy = document.querySelector('#buy');
             document.onclick = e => {
                 document.body.dataset.clicked = `${e.target.id}:${e.isTrusted}:${buy.dataset.ready}`;
@@ -750,9 +750,23 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
                 }, 300);
             }, {once:true});
         })()"#).await?;
-        gestures::click(&target, &ClickAction { click: "#buy".into(), ..Default::default() }, &ActionabilityConfig::default()).await?;
+        if let Err(error) = gestures::click(&target, &ClickAction { click: "#buy".into(), ..Default::default() }, &ActionabilityConfig::default()).await {
+            let state: serde_json::Value = target.evaluate("({y:scrollY, height:innerHeight, max:document.scrollingElement.scrollHeight, rect:document.querySelector('#buy').getBoundingClientRect().toJSON()})").await?.into_value()?;
+            return Err(error.context(format!("Post-scroll fixture geometry: {state}")));
+        }
         let clicked: String = target.evaluate("document.body.dataset.clicked ?? 'no click'").await?.into_value()?;
         ensure!(clicked == "buy:true:yes", "Expected one trusted click on the settled button, got {clicked}");
+
+        page.evaluate(r#"(() => {
+            const buy = document.querySelector('#buy');
+            buy.addEventListener('mousemove', () => {
+                buy.style.top = '220vh';
+                buy.onclick = () => document.body.dataset.followed = 'yes';
+            }, {once:true});
+        })()"#).await?;
+        gestures::click(&target, &ClickAction { click: "#buy".into(), ..Default::default() }, &ActionabilityConfig::default()).await?;
+        ensure!(target.evaluate("document.body.dataset.followed === 'yes'").await?.into_value::<bool>()?,
+            "Click did not follow a target displaced out of view during pointer entry");
 
         page.evaluate(r#"(() => {
             document.body.innerHTML = `<button disabled><span id="icon">Save</span></button>`;
@@ -946,6 +960,39 @@ async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<
                 .await?
                 .into_value::<bool>()?
         );
+        page.evaluate(
+            r#"(() => {
+            const cover = document.createElement('div');
+            cover.style.cssText = 'position:fixed;inset:0;z-index:10;display:none';
+            cover.onmousemove = () => document.body.dataset.hitCover = 'yes';
+            document.body.append(cover);
+            window.onkeydown = e => {
+                if (e.key === 'Shift') cover.style.display = 'block';
+            };
+            window.onkeyup = () => cover.style.display = 'none';
+        })()"#,
+        )
+        .await?;
+        let hover = serde_json::from_value(json!({"hover":"#hover","modifiers":["Shift"]}))?;
+        let ctx = ActionExecutionContext {
+            config: &short,
+            ..context()
+        };
+        let error = exec_test_action(ctx, &hover)
+            .await
+            .expect_err("modifier covered hover target");
+        ensure!(
+            error.to_string().contains("obscured"),
+            "Unexpected hover error: {error}"
+        );
+        ensure!(
+            page.evaluate("!document.body.dataset.hitCover")
+                .await?
+                .into_value::<bool>()?,
+            "The pointer moved onto a modifier-triggered overlay"
+        );
+        page.evaluate("window.onkeydown = window.onkeyup = null")
+            .await?;
         page.evaluate(
             r#"(() => {
             const frame = document.createElement('iframe');
