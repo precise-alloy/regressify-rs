@@ -1819,6 +1819,8 @@ fn interaction_page(request: Request) {
                 }, 50);
             };
             </script><input id="other" value="unchanged">
+            <input id="early" onfocus="queueMicrotask(() => document.querySelector('#other').focus())"
+                onpaste="event.preventDefault(); document.body.dataset.misdirected = 'yes'">
             <input id="redirect" oninput="document.querySelector('#other').focus()">
             <input id="clipboard" onpaste="document.querySelector('#other').focus()">
             <input id="shortcut" onkeydown="if (event.key === 'Shift') document.querySelector('#other').focus()">
@@ -2072,6 +2074,11 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         let background_input = serde_json::from_value(serde_json::json!({"input":"#other","value":"x"}))?;
         exec_test_action(context(), &background_input).await?;
         ensure!(page.evaluate("document.querySelector('#other').value === 'x'").await?.into_value::<bool>()?);
+        let child_input = serde_json::from_value(serde_json::json!({"input":"#other","value":"z","frame":"iframe"}))?;
+        exec_test_action(context(), &child_input).await?;
+        let child = runtime.target(&Some(Frame::Single("iframe".into())), Duration::from_secs(30)).await?;
+        ensure!(child.evaluate("document.querySelector('#other').value === 'z'").await?.into_value::<bool>()?);
+        child.evaluate("document.querySelector('#other').value = 'unchanged'").await?;
         page.bring_to_front().await?;
         page.evaluate("document.querySelector('#other').value = 'unchanged'").await?;
         for frame in [None, Some(Frame::Single("iframe".into()))] {
@@ -2107,6 +2114,7 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             let value: String = target.evaluate("document.querySelector('#typed').value").await?.into_value()?;
             anyhow::ensure!(value == "+", "keyboard shortcut or literal plus failed: {value}");
             for value in [
+                serde_json::json!({"paste":"#early","value":"sample","frame":frame}),
                 serde_json::json!({"paste":"#clipboard","value":"sample","frame":frame}),
                 serde_json::json!({"input":"#redirect","value":"ab","typingDelay":10,"append":true,"frame":frame}),
                 serde_json::json!({"input":"#replace","value":"ab","append":true,"frame":frame}),
@@ -2114,6 +2122,8 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             ] {
                 let action = serde_json::from_value(value)?;
                 let result = exec_test_action(context(), &action).await;
+                ensure!(target.evaluate("!document.body.dataset.misdirected").await?.into_value::<bool>()?,
+                    "A focus handler redirected the paste event");
                 ensure!(target.evaluate("document.querySelector('#other').value === 'unchanged'").await?.into_value::<bool>()?,
                     "A focus change redirected editing to a different input");
                 let error = result.expect_err("focus loss must stop targeted editing");

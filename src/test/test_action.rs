@@ -888,11 +888,10 @@ async fn exec_test_action_inner(
         }
         TestAction::Key(action) => {
             if page.has_frames() {
-                let focused: bool = evaluate_action(
-                    page,
-                    "document.hasFocus()",
-                    &ac,
+                let focused = actionability::cdp_with_timeout(
+                    action_timeout(&ac),
                     "checking keyboard frame focus",
+                    page.frame_owns_focus(),
                 )
                 .await?;
                 anyhow::ensure!(
@@ -1442,11 +1441,10 @@ async fn exec_blur_action(
 ) -> Result<()> {
     let trimmed = blur.trim();
     if page.has_frames() {
-        let focused: bool = evaluate_action(
-            page,
-            "document.hasFocus()",
-            config,
+        let focused = actionability::cdp_with_timeout(
+            action_timeout(config),
             "checking frame focus before blur",
+            page.frame_owns_focus(),
         )
         .await?;
         anyhow::ensure!(
@@ -1677,6 +1675,7 @@ async fn exec_paste_action(
 ) -> Result<()> {
     ensure_focusable(page, &action.paste, frame, config).await?;
     focus_element(page, &action.paste, frame, config).await?;
+    actionability::verify_focus(page, &action.paste, config).await?;
     let frame_selectors = get_frame_selectors(frame);
     let doc = frame_selectors
         .as_ref()
@@ -1689,6 +1688,10 @@ async fn exec_paste_action(
             const d = {doc};
             const el = d.querySelector('{sel}');
             if (!el) return {{ error: 'not_found' }};
+            const original = globalThis.__regressifyFocused?.deref();
+            let recipient = original;
+            while (recipient && recipient !== el) recipient = recipient.getRootNode().host;
+            if (!recipient || d.activeElement !== original) return {{ error: 'lost_focus' }};
             const tag = el.tagName;
             const blockedTypes = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']);
             const native = (tag === 'INPUT' && !blockedTypes.has(el.type)) || tag === 'TEXTAREA';

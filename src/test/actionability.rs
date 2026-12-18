@@ -1334,7 +1334,22 @@ pub async fn focus_element(
     let script = focus_element_script(selector, frame);
     let operation = format!("focusing element '{}'", selector);
     let value = evaluate_value(page, script, actionability_timeout(config), &operation).await?;
-    parse_focus_result(selector, &value)
+    parse_focus_result(selector, &value)?;
+    if page.has_frames() {
+        // A cross-process focus handoff can reach the parent after focus() returns.
+        cdp_with_timeout(
+            actionability_timeout(config),
+            "waiting for frame focus",
+            async {
+                while !page.frame_owns_focus().await? {
+                    tokio::time::sleep(Duration::from_millis(config.poll_interval_ms)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn focus_element_script(selector: &str, frame: &Option<Frame>) -> String {
@@ -1371,22 +1386,19 @@ pub(super) async fn verify_focus(
     selector: &str,
     config: &ActionabilityConfig,
 ) -> Result<()> {
-    // CDP targets the selected page, even when another tab or OS window is
-    // foreground. Only a child frame has to establish routing within that page.
-    let script = if page.has_frames() {
-        "document.hasFocus() && document.activeElement === globalThis.__regressifyFocused?.deref()"
-    } else {
-        "document.activeElement === globalThis.__regressifyFocused?.deref()"
-    };
-    let value = evaluate_value(
-        page,
-        script,
-        actionability_timeout(config),
-        "checking keyboard focus",
-    )
-    .await?;
+    let focused =
+        cdp_with_timeout(
+            actionability_timeout(config),
+            "checking keyboard focus",
+            async {
+                Ok::<_, anyhow::Error>(page.frame_owns_focus().await? && page.evaluate(
+                "document.activeElement === globalThis.__regressifyFocused?.deref()"
+            ).await?.into_value::<bool>()?)
+            },
+        )
+        .await?;
     anyhow::ensure!(
-        value == true,
+        focused,
         "Element '{selector}' lost focus before keyboard input"
     );
     Ok(())
