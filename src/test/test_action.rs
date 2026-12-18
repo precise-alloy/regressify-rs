@@ -1156,6 +1156,7 @@ async fn exec_test_action_inner(
             }
 
             ensure_focusable(page, select, frame, &ac).await?;
+            focus_element(page, select, frame, &ac).await?;
             let values = value.as_ref().map(|value| match value {
                 SelectValue::Single(value) => vec![value.clone()],
                 SelectValue::Multiple(values) => values.clone(),
@@ -1163,7 +1164,8 @@ async fn exec_test_action_inner(
             let script = format!(
                 r#"(() => {{
                 const element = document.querySelector({selector});
-                if (!element) return {{waiting:'select element disappeared'}};
+                if (!element || element !== document.activeElement || element !== globalThis.__regressifyFocused?.deref())
+                    return {{error:'select element lost focus'}};
                 if (element.tagName !== 'SELECT') return {{error:'select action requires a <select> element'}};
                 const values = {values};
                 const label = {label};
@@ -1173,10 +1175,10 @@ async fn exec_test_action_inner(
                 const selected = values ? values.map(value => options.find(option => option.value === value))
                     : [options.find(option => option.label.trim() === label.trim())];
                 if (selected.some(option => !option)) return {{waiting:'requested option not found'}};
-                if (element.disabled || selected.some(option => option.disabled || option.closest('optgroup')?.disabled))
+                if (element.matches(':disabled') || selected.some(option => option.matches(':disabled')))
                     return {{waiting:'requested option is disabled'}};
                 for (const option of options) option.selected = selected.includes(option);
-                element.dispatchEvent(new Event('input', {{bubbles:true}}));
+                element.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
                 element.dispatchEvent(new Event('change', {{bubbles:true}}));
                 return {{ok:true}};
             }})()"#,
@@ -1184,25 +1186,41 @@ async fn exec_test_action_inner(
                 values = serde_json::to_string(&values)?,
                 label = serde_json::to_string(label)?
             );
-            let started = std::time::Instant::now();
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(ac.element_timeout_ms);
+            let mut waiting = "options unavailable".to_string();
             loop {
-                let result: serde_json::Value =
-                    evaluate_action(page, script.as_str(), &ac, "selecting options").await?;
+                // Loading the options on focus can also cover or move the control.
+                let readiness = actionability::wait_for_actionable_point(
+                    page,
+                    select,
+                    frame,
+                    None,
+                    &ac,
+                    tokio::time::Instant::now() + action_timeout(&ac),
+                );
+                let attempt = async {
+                    readiness.await?;
+                    evaluate_action(page, script.as_str(), &ac, "selecting options").await
+                };
+                let result: serde_json::Value = tokio::time::timeout_at(deadline, attempt)
+                    .await
+                    .map_err(|_| {
+                    anyhow!(
+                        "Timed out selecting '{select}' after {}ms: {waiting}",
+                        ac.element_timeout_ms
+                    )
+                })??;
                 if result["ok"] == true {
                     break;
                 }
                 if let Some(error) = result["error"].as_str() {
                     anyhow::bail!("{}: {}", select, error);
                 }
-                if started.elapsed() >= Duration::from_millis(ac.element_timeout_ms) {
-                    anyhow::bail!(
-                        "Timed out selecting '{}' after {}ms: {}",
-                        select,
-                        ac.element_timeout_ms,
-                        result["waiting"].as_str().unwrap_or("options unavailable")
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(ac.poll_interval_ms)).await;
+                waiting = result["waiting"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Invalid select result for '{select}'"))?
+                    .to_owned();
             }
         }
 
