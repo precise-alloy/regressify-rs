@@ -1114,7 +1114,7 @@ pub(super) async fn ensure_actionable_at(
 /// Resolve the selector once per sample. A scroll handler, overlay or re-render can
 /// invalidate any earlier check, including geometry in a parent frame.
 fn actionability_script(
-    selector: &str,
+    element_js: &str,
     frame: &Option<Frame>,
     position: Option<ActionPoint>,
     pointer: Option<ActionPoint>,
@@ -1130,7 +1130,7 @@ fn actionability_script(
         element_visibility("target"),
         element_enabled("target"),
         element_hit("target", frame, position, pointer),
-        build_element_js(selector, &get_frame_selectors(frame)),
+        element_js,
     )
 }
 
@@ -1148,6 +1148,16 @@ async fn sample_point(
 ) -> Result<PointSample> {
     let operation = format!("checking actionability of element '{selector}'");
     let val = evaluate_value(page, script, actionability_timeout(config), &operation).await?;
+    project_sample(page, selector, frame, &val, config).await
+}
+
+async fn project_sample(
+    page: &Page,
+    selector: &str,
+    frame: &Option<Frame>,
+    val: &serde_json::Value,
+    config: &ActionabilityConfig,
+) -> Result<PointSample> {
     if val["visible"] == false {
         return Ok(PointSample::Waiting(
             SafeValue::Visible,
@@ -1158,11 +1168,11 @@ async fn sample_point(
         ));
     }
     if val["disabled"] == true
-        && let Err(error) = parse_enabled(selector, &val)
+        && let Err(error) = parse_enabled(selector, val)
     {
         return Ok(PointSample::Waiting(SafeValue::Enabled, error));
     }
-    let local = match parse_hit(selector, &val) {
+    let local = match parse_hit(selector, val) {
         Ok(local) => local,
         Err(error) if val["error"] == "no_element_at_point" => {
             return Ok(PointSample::Waiting(SafeValue::Scroll, error));
@@ -1186,8 +1196,8 @@ async fn sample_point(
     Ok(PointSample::Ready(ActionablePoint {
         local,
         viewport,
-        width: required_finite_coordinate(&val, "width", &operation)?,
-        height: required_finite_coordinate(&val, "height", &operation)?,
+        width: required_finite_coordinate(val, "width", "Hit test")?,
+        height: required_finite_coordinate(val, "height", "Hit test")?,
     }))
 }
 
@@ -1225,8 +1235,49 @@ pub(super) async fn pointer_sample(
     } else {
         None
     };
-    let script = actionability_script(selector, &None, position, local);
+    let script = actionability_script(&build_element_js(selector, &None), &None, position, local);
     sample_point(page, selector, &None, &script, config).await
+}
+
+/// Read the current native control and hit-test that exact node in one renderer
+/// turn. A new match at identical coordinates is not evidence about its state.
+pub(super) async fn checkable_hit(
+    page: &Page,
+    selector: &str,
+    pointer: ActionPoint,
+    config: &ActionabilityConfig,
+) -> Result<(ActionPoint, String, bool)> {
+    let (x, y) = get_frame_offset(page, &None, config).await?;
+    let local = ActionPoint {
+        x: pointer.x - x,
+        y: pointer.y - y,
+    };
+    let script = format!(
+        r#"((el) => {{
+        if (!(el instanceof HTMLInputElement)) throw new Error('Expected a native checkbox or radio');
+        const checked = el.checked;
+        if (!el.isConnected) throw new Error('Checkable control was replaced before mouse-down');
+        return {{hit: {}, type: el.type, checked}};
+    }})({})"#,
+        actionability_script("el", &None, None, Some(local)),
+        build_element_js(selector, &None),
+    );
+    let val = evaluate_value(
+        page,
+        script,
+        actionability_timeout(config),
+        "checking control at pointer",
+    )
+    .await?;
+    let point = match project_sample(page, selector, &None, &val["hit"], config).await? {
+        PointSample::Ready(info) => info.position(),
+        PointSample::Waiting(_, error) => return Err(error),
+    };
+    Ok((
+        point,
+        serde_json::from_value(val["type"].clone())?,
+        serde_json::from_value(val["checked"].clone())?,
+    ))
 }
 
 pub(super) async fn wait_for_actionable_point(
@@ -1237,7 +1288,8 @@ pub(super) async fn wait_for_actionable_point(
     config: &ActionabilityConfig,
     deadline: tokio::time::Instant,
 ) -> Result<ActionablePoint> {
-    let script = actionability_script(selector, frame, position, None);
+    let element = build_element_js(selector, &get_frame_selectors(frame));
+    let script = actionability_script(&element, frame, position, None);
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     let poll = Duration::from_millis(config.poll_interval_ms).min(timeout / 3);
     let mut previous = None;

@@ -429,7 +429,7 @@ pub(super) async fn press_and_release(
     Ok(())
 }
 
-/// A state read or endpoint lookup after pointer entry can invalidate the hit.
+/// A preceding click or endpoint lookup after pointer entry can invalidate the hit.
 /// Refuse a stale press rather than redirecting it to the selector's new center.
 pub(super) async fn verify_pointer_hit(
     target: &Target,
@@ -442,6 +442,14 @@ pub(super) async fn verify_pointer_hit(
         actionability::current_actionable_point(target, selector, position, Some(point), config)
             .await?
             .position();
+    verify_same_point(selector, current, point)
+}
+
+pub(super) fn verify_same_point(
+    selector: &str,
+    current: ActionPoint,
+    point: ActionPoint,
+) -> Result<()> {
     ensure!(
         same_pointer_point(current, point),
         "Element '{selector}' moved before mouse-down"

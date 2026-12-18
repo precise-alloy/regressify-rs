@@ -490,26 +490,18 @@ async fn set_checked(
     checked: bool,
     config: &ActionabilityConfig,
 ) -> Result<()> {
-    use super::gestures::{Approach, InputGuard, move_to, press_and_release, verify_pointer_hit};
+    use super::gestures::{Approach, InputGuard, move_to, press_and_release, verify_same_point};
     let action = if checked { "check" } else { "uncheck" };
     let point = actionability::ensure_actionable_at(page, selector, &None, None, config)
         .await?
         .position();
     let script = checked_state_script(selector, &None);
-    let needs_click = || async {
-        let state: serde_json::Value = evaluate_action(
-            page,
-            script.as_str(),
-            config,
-            "reading checkable control state",
-        )
-        .await?;
-        let kind = state["type"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing checkable control '{selector}'"))?;
-        checkable_click_required(action, kind, state["checked"] == true)
-    };
-    if !needs_click().await? {
+    let state: serde_json::Value =
+        evaluate_action(page, script, config, "reading checkable control state").await?;
+    let kind = state["type"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Missing checkable control '{selector}'"))?;
+    if !checkable_click_required(action, kind, state["checked"] == true)? {
         return Ok(());
     }
     let mut guard = InputGuard::new(page, config);
@@ -524,8 +516,10 @@ async fn set_checked(
     )
     .await?;
     // The page may have toggled the control in a pointer-enter handler.
-    if needs_click().await? {
-        verify_pointer_hit(page, selector, None, point, config).await?;
+    let (current, kind, is_checked) =
+        actionability::checkable_hit(page, selector, point, config).await?;
+    if checkable_click_required(action, &kind, is_checked)? {
+        verify_same_point(selector, current, point)?;
         let result = press_and_release(&mut guard, point, Default::default(), 1, 0).await;
         guard.finish(result).await?;
         wait_for_checked_state(page, selector, &None, checked, config, action).await?;

@@ -28,7 +28,10 @@ are historical evidence, not open implementation tasks.
 - Resolved: `expanded_actions_refuse_stale_presses` reproduced an invalid
   drag sending modifier and movement events, and stale mouse-downs after
   reading a drag endpoint or checkbox state. Both paths now revalidate the
-  hit before pressing. File chooser interception precedes the final approach.
+  hit before pressing. The same fixture reproduced a button replacing the
+  checkbox at identical coordinates. Check and uncheck now read state and
+  test the hit on the same native control in one evaluation. File chooser
+  interception precedes the final approach.
 - Resolved: a paste handler could shift focus and cause a different field to be
   cleared and overwritten. [Targeted keys](src/test/keyboard.rs) now verify
   the original focused node before editing, including after page handlers,

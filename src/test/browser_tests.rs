@@ -1117,10 +1117,12 @@ async fn expanded_actions_refuse_stale_presses() -> Result<()> {
             const dest = document.querySelector('#to');
             const box = document.querySelector('#box');
             const auto = document.querySelector('#auto');
-            source.addEventListener('mousemove', () => approach.push('move'));
+            window.addEventListener('mousemove', () => approach.push('move'));
+            let overSource = false;
+            source.addEventListener('mousemove', () => { overSource = true; });
             const rect = dest.getBoundingClientRect.bind(dest);
             dest.getBoundingClientRect = () => {
-                if (approach.includes('move')) source.style.transform = 'translateY(150px)';
+                if (overSource) source.style.transform = 'translateY(150px)';
                 return rect();
             };
             const read = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').get;
@@ -1150,6 +1152,31 @@ async fn expanded_actions_refuse_stale_presses() -> Result<()> {
             ensure!(error.to_string().contains("moved"), "Unexpected refusal: {error}");
         }
         ensure!(target.evaluate("document.querySelector('#auto').checked").await?.into_value::<bool>()?);
+        for action in ["check", "uncheck"] {
+            target.evaluate(format!(r#"(() => {{
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.id = 'swap';
+                box.style.cssText = 'position:fixed;top:80px;left:80px;margin:0;width:60px;height:40px';
+                box.checked = {};
+                document.body.replaceChildren(box);
+                box.addEventListener('mousemove', () => {{
+                    const checked = box.checked;
+                    Object.defineProperty(box, 'checked', {{get() {{
+                        const button = document.createElement('button');
+                        button.id = box.id;
+                        button.style.cssText = box.style.cssText;
+                        box.replaceWith(button);
+                        return checked;
+                    }}}});
+                }}, {{once:true}});
+            }})()"#, action == "uncheck")).await?;
+            let change = serde_json::from_value(json!({(action):"#swap"}))?;
+            let result = exec_test_action(context(), &change).await;
+            ensure!(target.evaluate("!!document.querySelector('button#swap') && presses.length === 0").await?.into_value::<bool>()?,
+                "{action} pressed a replacement control at the same point");
+            ensure!(result.is_err(), "Expected {action} to refuse the replacement");
+        }
         Ok(())
     }.await;
     browser.close().await?;
