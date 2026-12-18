@@ -677,6 +677,25 @@ fn obscured_script_at(
     element_hit(&element_js, frame, position, None)
 }
 
+/// A preview paints over a hit; an overflow clip removes it from the hit stack.
+/// Check the requested point, not just whether part of the target is visible.
+pub(super) const POINT_CLIPPED: &str = r#"((el, x, y) => {
+    if (el.getRootNode().elementsFromPoint(x, y).includes(el)) return false;
+    const parent = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
+    for (let ancestor = parent(el); ancestor; ancestor = parent(ancestor)) {
+        const style = getComputedStyle(ancestor);
+        if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+        const box = ancestor.getBoundingClientRect();
+        const scaleX = ancestor.offsetWidth ? box.width / ancestor.offsetWidth : 1;
+        const scaleY = ancestor.offsetHeight ? box.height / ancestor.offsetHeight : 1;
+        const left = box.left + ancestor.clientLeft * scaleX;
+        const top = box.top + ancestor.clientTop * scaleY;
+        if (style.overflowX !== 'visible' && (x < left || x >= left + ancestor.clientWidth * scaleX)) return true;
+        if (style.overflowY !== 'visible' && (y < top || y >= top + ancestor.clientHeight * scaleY)) return true;
+    }
+    return false;
+})"#;
+
 fn element_hit(
     element_js: &str,
     frame: &Option<Frame>,
@@ -715,6 +734,7 @@ fn element_hit(
             const topEl = {doc_js}.elementFromPoint(cx, cy);
             if (!topEl) return {{ error: 'no_element_at_point' }};
             if (hit(topEl)) return point(cx, cy);
+            if ({POINT_CLIPPED}(el, cx, cy)) return {{ error: 'overflow_clipped' }};
             // Element is obscured — report what's covering it
             const tag = topEl.tagName.toLowerCase();
             const id = topEl.id ? '#' + topEl.id : '';
@@ -1176,6 +1196,12 @@ async fn project_sample(
         Ok(local) => local,
         Err(error) if val["error"] == "no_element_at_point" => {
             return Ok(PointSample::Waiting(SafeValue::Scroll, error));
+        }
+        Err(_) if val["error"] == "overflow_clipped" => {
+            return Ok(PointSample::Waiting(
+                SafeValue::Scroll,
+                anyhow!("Element '{selector}' is clipped by an overflow container"),
+            ));
         }
         Err(error) if val.get("error").is_some() => {
             return Ok(PointSample::Waiting(SafeValue::Unobscured, error));

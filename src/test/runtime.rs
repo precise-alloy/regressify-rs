@@ -1145,12 +1145,14 @@ impl Target {
                             break;
                         }}
                     }}
+                    if (!inside && {clipped}(frame, horizontal, vertical)) return {{clipped:true}};
                     if (!inside)
                         throw new Error('Frame ' + {selector} + ' is obscured by ' + covering.tagName + '#' + covering.id);
                 }}
                 return {{horizontal, vertical}};
             }})()"#,
                 selector = serde_json::to_string(selector)?,
+                clipped = super::actionability::POINT_CLIPPED,
                 owner = frame_owner_script(selector, &child.frame)?
             );
             let result = self.runtime.evaluate(realm, &expression).await?;
