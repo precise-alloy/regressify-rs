@@ -46,6 +46,64 @@ struct Realm {
     frame: String,
 }
 
+/// Register cleanup before sending an enabling command. A cancelled CDP wait
+/// does not cancel the command that Chromium may already be processing.
+struct SessionCleanup {
+    client: Client,
+    session: String,
+    method: &'static str,
+    params: Option<Value>,
+}
+
+impl SessionCleanup {
+    fn new(client: &Client, session: &str, method: &'static str, params: Value) -> Self {
+        Self {
+            client: client.clone(),
+            session: session.to_owned(),
+            method,
+            params: Some(params),
+        }
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        if let Some(params) = &self.params {
+            self.client
+                .call(Some(&self.session), self.method, params.clone())
+                .await?;
+            self.params = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        let Some(params) = self.params.take() else {
+            return;
+        };
+        let client = self.client.clone();
+        let session = self.session.clone();
+        let method = self.method;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if client
+                    .call_with_timeout(Some(&session), method, params, Duration::from_secs(3))
+                    .await
+                    .is_err()
+                {
+                    crate::progress::scenario_log!(
+                        "WARNING: cancelled browser operation could not complete {method}"
+                    );
+                }
+            });
+        } else {
+            crate::progress::scenario_log!(
+                "WARNING: browser cleanup requires a runtime for {method}"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Runtime {
     client: Client,
@@ -342,7 +400,16 @@ impl Runtime {
         Ok(result)
     }
 
-    async fn evaluate(&self, realm: &Realm, expression: &str, by_value: bool) -> Result<Value> {
+    async fn evaluate(&self, realm: &Realm, expression: &str) -> Result<Value> {
+        Ok(self.evaluate_scoped(realm, expression, true).await?.0)
+    }
+
+    async fn evaluate_scoped(
+        &self,
+        realm: &Realm,
+        expression: &str,
+        by_value: bool,
+    ) -> Result<(Value, Option<SessionCleanup>)> {
         let mut retries = 2;
         loop {
             match self.evaluate_in_context(realm, expression, by_value).await {
@@ -366,7 +433,7 @@ impl Runtime {
         realm: &Realm,
         expression: &str,
         by_value: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<SessionCleanup>)> {
         let (session, context) = self.context(realm).await?;
         let key = (session.clone(), context);
         let installed = self.cache.lock().await.installed.contains(&key);
@@ -424,19 +491,28 @@ impl Runtime {
             "((document) => ({}))(globalThis.__regressifyDocument)",
             expression
         );
+        let mut params = json!({
+            "contextId": context, "expression": expression, "returnByValue": by_value,
+            "awaitPromise": true, "userGesture": true
+        });
+        // Name the group before evaluation so even cancellation before the
+        // objectId response can release wrappers on the originating session.
+        let group = (!by_value).then(|| {
+            let name = uuid::Uuid::new_v4().to_string();
+            params["objectGroup"] = json!(name);
+            SessionCleanup::new(
+                &self.client,
+                &session,
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup": name}),
+            )
+        });
         let result = self
             .client
-            .call(
-                Some(&session),
-                "Runtime.evaluate",
-                json!({
-                    "contextId": context, "expression": expression, "returnByValue": by_value,
-                    "awaitPromise": true, "userGesture": true
-                }),
-            )
+            .call(Some(&session), "Runtime.evaluate", params)
             .await?;
         check_evaluation(&result)?;
-        Ok(result["result"].clone())
+        Ok((result["result"].clone(), group))
     }
 
     pub async fn target(&self, frame: &Option<Frame>, timeout: Duration) -> Result<Target> {
@@ -445,28 +521,18 @@ impl Runtime {
             .map_err(|_| anyhow!("Frame resolution exceeded {}ms", timeout.as_millis()))?
     }
 
-    async fn describe_element(
+    async fn remote_element(
         &self,
         realm: &Realm,
         expression: &str,
-    ) -> Result<Option<(String, Value)>> {
-        let element = self.evaluate(realm, expression, false).await?;
-        let Some(object) = element["objectId"].as_str() else {
-            return Ok(None);
-        };
-        let (session, _) = self.context(realm).await?;
-        let params = json!({"objectId": object});
-        let described = self
-            .client
-            .call(Some(&session), "DOM.describeNode", params.clone())
-            .await;
-        let released = self
-            .client
-            .call(Some(&session), "Runtime.releaseObject", params)
-            .await;
-        let mut described = described?;
-        released?;
-        Ok(Some((session, described["node"].take())))
+    ) -> Result<Option<(SessionCleanup, String)>> {
+        let (element, group) = self.evaluate_scoped(realm, expression, false).await?;
+        let guard = group.ok_or_else(|| anyhow!("Missing browser object group"))?;
+        if let Some(object) = element["objectId"].as_str() {
+            return Ok(Some((guard, object.to_owned())));
+        }
+        guard.finish().await?;
+        Ok(None)
     }
 
     async fn resolve_target(&self, frame: &Option<Frame>, timeout: Duration) -> Result<Target> {
@@ -488,20 +554,39 @@ impl Runtime {
                     "document.querySelector({})",
                     serde_json::to_string(selector)?
                 );
-                let Some((session, node)) = self.describe_element(&realm, &expression).await?
-                else {
+                let Some((guard, object)) = self.remote_element(&realm, &expression).await? else {
                     pending = Some(selector);
                     break;
                 };
+                let session = guard.session.clone();
+                let described = self
+                    .client
+                    .call(
+                        Some(&session),
+                        "DOM.describeNode",
+                        json!({"objectId":object}),
+                    )
+                    .await?;
+                let node = &described["node"];
                 anyhow::ensure!(
                     node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME",
                     "Frame selector '{}' must identify an iframe",
                     selector
                 );
-                let Some(child) = owned_frame_id(&node) else {
+                let Some(child) = owned_frame_id(node) else {
+                    guard.finish().await?;
                     pending = Some(selector);
                     break;
                 };
+                // Bind the ID to the very object CDP described, not a second
+                // selector lookup. Weak keys do not retain detached frame nodes.
+                let bound = self.client.call(Some(&session), "Runtime.callFunctionOn", json!({
+                    "objectId": object,
+                    "functionDeclaration": "function(id) { (globalThis.__regressifyFrameOwners ??= new WeakMap()).set(this, {id, window:this.contentWindow}); }",
+                    "arguments": [{"value": child}], "returnByValue": true
+                })).await?;
+                check_evaluation(&bound)?;
+                guard.finish().await?;
                 parents.push((realm.clone(), selector.clone()));
                 realm = Realm {
                     session,
@@ -628,10 +713,7 @@ impl Target {
             Evaluation::Expression(expression) => expression.expression,
             Evaluation::Function(function) => format!("({})()", function.function_declaration),
         };
-        let result = self
-            .runtime
-            .evaluate(&self.realm, &expression, true)
-            .await?;
+        let result = self.runtime.evaluate(&self.realm, &expression).await?;
         Ok(Evaluated(
             result.get("value").cloned().unwrap_or(Value::Null),
         ))
@@ -707,42 +789,32 @@ impl Target {
     }
 
     pub async fn find_element(&self, selector: &str) -> Result<Element> {
-        let result = self
+        let (guard, object) = self
             .runtime
-            .evaluate(
+            .remote_element(
                 &self.realm,
                 &format!(
                     "document.querySelector({})",
                     serde_json::to_string(selector)?
                 ),
-                false,
             )
-            .await?;
-        let object = result["objectId"]
-            .as_str()
+            .await?
             .ok_or_else(|| anyhow!("Element '{}' is missing", selector))?;
-        let (session, _) = self.runtime.context(&self.realm).await?;
+        let session = &guard.session;
         self.runtime
             .client
-            .call(Some(&session), "DOM.getDocument", json!({}))
+            .call(Some(session), "DOM.getDocument", json!({}))
             .await?;
         let node = self
             .runtime
             .client
             .call(
-                Some(&session),
+                Some(session),
                 "DOM.requestNode",
                 json!({"objectId": object}),
             )
             .await?;
-        self.runtime
-            .client
-            .call(
-                Some(&session),
-                "Runtime.releaseObject",
-                json!({"objectId": object}),
-            )
-            .await?;
+        guard.finish().await?;
         Ok(Element {
             node_id: serde_json::from_value(node["nodeId"].clone())?,
         })
@@ -987,10 +1059,24 @@ impl Target {
     }
 
     pub async fn scroll_frames(&self) -> Result<()> {
-        for (realm, selector) in &self.parents {
-            self.runtime.evaluate(realm, &format!("(() => {{ const element = document.querySelector({}); if (!element) throw new Error('Frame disappeared'); element.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}}); }})()", serde_json::to_string(selector)?), true).await?;
+        for ((parent, selector), child) in self.frame_chain() {
+            let script = format!(
+                "(() => {{ const frame = {}; frame.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}}); }})()",
+                frame_owner_script(selector, &child.frame)?
+            );
+            self.runtime.evaluate(parent, &script).await?;
         }
         Ok(())
+    }
+
+    fn frame_chain(&self) -> impl DoubleEndedIterator<Item = (&(Realm, String), &Realm)> {
+        self.parents.iter().enumerate().map(|(index, parent)| {
+            let child = self
+                .parents
+                .get(index + 1)
+                .map_or(&self.realm, |(realm, _)| realm);
+            (parent, child)
+        })
     }
 
     pub async fn frame_offset(&self) -> Result<(f64, f64)> {
@@ -1015,19 +1101,14 @@ impl Target {
     pub(super) async fn frame_owns_focus(&self) -> Result<bool> {
         // A sibling can acquire both the original CSS class and focus. Compare
         // each active frame owner's CDP ID with the path resolved for this action.
-        let mut child = &self.realm;
-        for (parent, _) in self.parents.iter().rev() {
-            let Some((_, node)) = self
-                .runtime
-                .describe_element(parent, "document.activeElement")
-                .await?
-            else {
-                return Ok(false);
-            };
-            if owned_frame_id(&node) != Some(child.frame.as_str()) {
+        for ((parent, _), child) in self.frame_chain().rev() {
+            let expression = format!(
+                "((el, owner) => owner?.id === {} && owner.window === el.contentWindow)(document.activeElement, globalThis.__regressifyFrameOwners?.get(document.activeElement))",
+                serde_json::to_string(&child.frame)?
+            );
+            if self.runtime.evaluate(parent, &expression).await?["value"] != true {
                 return Ok(false);
             }
-            child = parent;
         }
         Ok(true)
     }
@@ -1038,11 +1119,10 @@ impl Target {
         mut vertical: f64,
         check: bool,
     ) -> Result<Option<(f64, f64)>> {
-        for (realm, selector) in self.parents.iter().rev() {
+        for ((realm, selector), child) in self.frame_chain().rev() {
             let expression = format!(
                 r#"(() => {{
-                const frame = document.querySelector({selector});
-                if (!frame) throw new Error('Frame disappeared');
+                const frame = {owner};
                 const rectangle = frame.getBoundingClientRect();
                 for (let ancestor = frame; ancestor; ancestor = ancestor.parentElement || ancestor.getRootNode?.()?.host || null) {{
                     const style = getComputedStyle(ancestor);
@@ -1070,9 +1150,10 @@ impl Target {
                 }}
                 return {{horizontal, vertical}};
             }})()"#,
-                selector = serde_json::to_string(selector)?
+                selector = serde_json::to_string(selector)?,
+                owner = frame_owner_script(selector, &child.frame)?
             );
-            let result = self.runtime.evaluate(realm, &expression, true).await?;
+            let result = self.runtime.evaluate(realm, &expression).await?;
             if result["value"]["clipped"] == true {
                 return Ok(None);
             }
@@ -1085,6 +1166,21 @@ impl Target {
         }
         Ok(Some((horizontal, vertical)))
     }
+}
+
+fn frame_owner_script(selector: &str, child: &str) -> Result<String> {
+    Ok(format!(
+        r#"(() => {{
+        const frame = document.querySelector({});
+        if (!frame) throw new Error('Frame disappeared');
+        const owner = globalThis.__regressifyFrameOwners?.get(frame);
+        if (owner?.id !== {} || owner.window !== frame.contentWindow)
+            throw new Error('Frame selector no longer identifies the resolved frame');
+        return frame;
+    }})()"#,
+        serde_json::to_string(selector)?,
+        serde_json::to_string(child)?
+    ))
 }
 
 fn navigation_timeout(options: &crate::types::GotoParameters) -> Duration {
@@ -1507,6 +1603,24 @@ mod tests {
             let page = browser.new_page(outer.origin.as_str()).await?;
             let runtime = Runtime::new(&browser, &page).await?;
             let root = runtime.target(&None, Duration::from_secs(30)).await?;
+            let (group, object) = runtime.remote_element(&root.realm, "document.body").await?
+                .ok_or_else(|| anyhow!("Missing frame owner fixture document"))?;
+            let session = group.session.clone();
+            let describe = || runtime.client.call(Some(&session), "DOM.describeNode", json!({"objectId":object}));
+            describe().await?;
+            // Drop the operation between obtaining a handle and normal release.
+            let interrupted = async move {
+                std::future::pending::<()>().await;
+                group.finish().await
+            };
+            anyhow::ensure!(tokio::time::timeout(Duration::from_millis(10), interrupted).await.is_err());
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Err(error) = describe().await { return error; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await?;
+            anyhow::ensure!(error.to_string().contains("Could not find object"), "Unexpected object lookup failure: {error}");
             for selector in ["text=Shadow button", "button:has-text('Shadow')", "xpath=//button[@id='outside']", "css=#host >> text=Shadow button"] {
                 let found: bool = root.evaluate(format!("!!document.querySelector({})", serde_json::to_string(selector)?)).await?.into_value()?;
                 anyhow::ensure!(found, "selector not resolved: {selector}");
