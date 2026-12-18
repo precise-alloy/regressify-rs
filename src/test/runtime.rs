@@ -445,6 +445,30 @@ impl Runtime {
             .map_err(|_| anyhow!("Frame resolution exceeded {}ms", timeout.as_millis()))?
     }
 
+    async fn describe_element(
+        &self,
+        realm: &Realm,
+        expression: &str,
+    ) -> Result<Option<(String, Value)>> {
+        let element = self.evaluate(realm, expression, false).await?;
+        let Some(object) = element["objectId"].as_str() else {
+            return Ok(None);
+        };
+        let (session, _) = self.context(realm).await?;
+        let params = json!({"objectId": object});
+        let described = self
+            .client
+            .call(Some(&session), "DOM.describeNode", params.clone())
+            .await;
+        let released = self
+            .client
+            .call(Some(&session), "Runtime.releaseObject", params)
+            .await;
+        let mut described = described?;
+        released?;
+        Ok(Some((session, described["node"].take())))
+    }
+
     async fn resolve_target(&self, frame: &Option<Frame>, timeout: Duration) -> Result<Target> {
         let selectors = match frame {
             Some(Frame::Single(selector)) => vec![selector.clone()],
@@ -464,37 +488,17 @@ impl Runtime {
                     "document.querySelector({})",
                     serde_json::to_string(selector)?
                 );
-                let element = self.evaluate(&realm, &expression, false).await?;
-                let Some(object) = element["objectId"].as_str() else {
+                let Some((session, node)) = self.describe_element(&realm, &expression).await?
+                else {
                     pending = Some(selector);
                     break;
                 };
-                let (session, _) = self.context(&realm).await?;
-                let described = self
-                    .client
-                    .call(
-                        Some(&session),
-                        "DOM.describeNode",
-                        json!({"objectId": object}),
-                    )
-                    .await?;
-                self.client
-                    .call(
-                        Some(&session),
-                        "Runtime.releaseObject",
-                        json!({"objectId": object}),
-                    )
-                    .await?;
-                let node = &described["node"];
                 anyhow::ensure!(
                     node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME",
                     "Frame selector '{}' must identify an iframe",
                     selector
                 );
-                let child = node["frameId"]
-                    .as_str()
-                    .or_else(|| node["contentDocument"]["frameId"].as_str());
-                let Some(child) = child else {
+                let Some(child) = owned_frame_id(&node) else {
                     pending = Some(selector);
                     break;
                 };
@@ -521,6 +525,12 @@ impl Runtime {
             });
         }
     }
+}
+
+fn owned_frame_id(node: &Value) -> Option<&str> {
+    node["frameId"]
+        .as_str()
+        .or_else(|| node["contentDocument"]["frameId"].as_str())
 }
 
 fn frame_url(tree: &Value, frame_id: &str) -> Option<String> {
@@ -1003,15 +1013,21 @@ impl Target {
     /// CDP input is routed by the selected tab's focus chain, not by OS
     /// foreground status (`document.hasFocus()` is false in a background tab).
     pub(super) async fn frame_owns_focus(&self) -> Result<bool> {
-        for (realm, selector) in &self.parents {
-            let expression = format!(
-                "document.activeElement !== null && document.activeElement === document.querySelector({})",
-                serde_json::to_string(selector)?
-            );
-            let result = self.runtime.evaluate(realm, &expression, true).await?;
-            if !serde_json::from_value::<bool>(result["value"].clone())? {
+        // A sibling can acquire both the original CSS class and focus. Compare
+        // each active frame owner's CDP ID with the path resolved for this action.
+        let mut child = &self.realm;
+        for (parent, _) in self.parents.iter().rev() {
+            let Some((_, node)) = self
+                .runtime
+                .describe_element(parent, "document.activeElement")
+                .await?
+            else {
+                return Ok(false);
+            };
+            if owned_frame_id(&node) != Some(child.frame.as_str()) {
                 return Ok(false);
             }
+            child = parent;
         }
         Ok(true)
     }
@@ -1507,6 +1523,18 @@ mod tests {
             super::super::actionability::cdp_click(&frame, offset.0 + position.center_x, offset.1 + position.center_y, &config).await?;
             let clicked: String = frame.evaluate("document.body.dataset.clicked").await?.into_value()?;
             anyhow::ensure!(clicked == "yes", "cross-origin CDP click missed its element");
+            root.evaluate("document.querySelector('iframe').className = 'current'").await?;
+            let original = runtime.target(&Some(Frame::Single("iframe.current".into())), Duration::from_secs(30)).await?;
+            root.evaluate(r#"(() => {
+                document.querySelector('iframe').className = '';
+                const sibling = document.createElement('iframe');
+                sibling.className = 'current';
+                document.body.append(sibling);
+            })()"#).await?;
+            anyhow::ensure!(original.frame_owns_focus().await?, "Changing the selector must not change the resolved frame");
+            root.evaluate("document.querySelector('iframe.current').contentWindow.focus()").await?;
+            anyhow::ensure!(!original.frame_owns_focus().await?, "Focus followed a sibling that inherited the selector");
+            root.evaluate("document.querySelector('iframe.current').remove()").await?;
             let upload = tempfile::NamedTempFile::new()?;
             let files = vec![upload.path().to_string_lossy().to_string()];
             let element = frame.find_element("#upload").await?;
