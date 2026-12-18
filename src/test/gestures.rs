@@ -282,6 +282,12 @@ pub(super) enum Approach {
     BeforeInput(i64),
 }
 
+// Subtracting the combined frame offset and adding each fractional offset
+// back separately can round a verified hit to an adjacent floating-point value.
+fn same_pointer_point(a: ActionPoint, b: ActionPoint) -> bool {
+    (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6
+}
+
 /// Mouse entry can open an overlay or move its own target. Only retry the
 /// approach; replaying a press could activate a control twice.
 pub(super) async fn move_to(
@@ -321,9 +327,7 @@ pub(super) async fn move_to(
         .await
         .map_err(|_| anyhow!("Timed out checking pointer target '{selector}'"))??;
         match sample {
-            PointSample::Ready(info)
-                if info.position().x == point.x && info.position().y == point.y =>
-            {
+            PointSample::Ready(info) if same_pointer_point(info.position(), point) => {
                 return Ok(point);
             }
             PointSample::Waiting(..) if matches!(approach, Approach::Hover(_)) => return Ok(point),
@@ -400,7 +404,7 @@ pub(super) async fn click(
                 .await?
                 .position();
                 ensure!(
-                    current.x == point.x && current.y == point.y,
+                    same_pointer_point(current, point),
                     "Element '{}' moved during multi-click",
                     action.click
                 );
@@ -989,6 +993,27 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(drag.params["data"]["items"], json!([]));
+    }
+
+    #[test]
+    fn projected_hits_tolerate_roundoff_but_not_subpixel_movement() {
+        let point = ActionPoint {
+            x: 0.6 + 0.1 + 0.1,
+            y: 42.0,
+        };
+        let local = point.x - (0.1 + 0.1);
+        let projected = ActionPoint {
+            x: local + 0.1 + 0.1,
+            ..point
+        };
+        assert!(same_pointer_point(point, projected));
+        assert!(!same_pointer_point(
+            point,
+            ActionPoint {
+                y: point.y + 0.01,
+                ..projected
+            }
+        ));
     }
 
     #[test]
