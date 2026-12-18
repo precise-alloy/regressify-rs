@@ -286,6 +286,9 @@ Text is typed one character at a time with native keyboard events for mapped
 keys, including inside frames. Unicode characters without a keyboard mapping
 use Chromium text insertion. Browser edit constraints and `beforeinput`
 handlers are honored. A native input receives a final `change` event.
+If a handler moves focus or replaces the field, Regressify stops rather
+than sending remaining keystrokes or paste text to another control. Use
+`key` when the page should choose the next recipient, such as after Tab.
 
 Set exactly one of `value` and `file`. Upload `file` paths are relative to
 `visual_tests/`, must stay inside it, and must exist. These rules are checked

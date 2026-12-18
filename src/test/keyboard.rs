@@ -7,7 +7,7 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use serde::Deserialize;
 
 use super::{
-    actionability::{ActionabilityConfig, cdp_with_timeout},
+    actionability::{ActionabilityConfig, cdp_with_timeout, verify_focus},
     runtime::Target,
 };
 
@@ -162,6 +162,7 @@ pub(super) fn key_event(
 pub(super) async fn dispatch_key_stroke(
     target: &Target,
     stroke: &KeyStroke,
+    selector: Option<&str>,
     config: &ActionabilityConfig,
 ) -> Result<()> {
     let mut guard = super::gestures::InputGuard::new(target, config);
@@ -170,10 +171,16 @@ pub(super) async fn dispatch_key_stroke(
         for name in ["Alt", "Control", "Meta", "Shift"] {
             let bit = modifier_bit(name).unwrap_or(0);
             if stroke.modifiers & bit != 0 && modifier_bit(&stroke.key) != Some(bit) {
+                if let Some(selector) = selector {
+                    verify_focus(target, selector, config).await?;
+                }
                 let modifier = parse_press_key(name)?;
                 guard.release_on_exit(key_event(&modifier, modifiers, false)?)?;
                 modifiers |= bit;
                 guard.send(key_event(&modifier, modifiers, true)?).await?;
+            }
+            if let Some(selector) = selector {
+                verify_focus(target, selector, config).await?;
             }
         }
         let release = key_event(
@@ -195,6 +202,7 @@ pub(super) async fn dispatch_key_stroke(
 
 pub(super) async fn type_text(
     target: &Target,
+    selector: &str,
     text: &str,
     delay_ms: u64,
     config: &ActionabilityConfig,
@@ -205,8 +213,9 @@ pub(super) async fn type_text(
         }
         let text = character.to_string();
         if let Ok(stroke) = parse_press_key(&text) {
-            dispatch_key_stroke(target, &stroke, config).await?;
+            dispatch_key_stroke(target, &stroke, Some(selector), config).await?;
         } else {
+            verify_focus(target, selector, config).await?;
             let command = InsertTextParams::new(text);
             cdp_with_timeout(
                 Duration::from_millis(config.actionability_timeout_ms),
@@ -221,12 +230,14 @@ pub(super) async fn type_text(
 
 pub(super) async fn insert_text(
     target: &Target,
+    selector: &str,
     text: &str,
     config: &ActionabilityConfig,
 ) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    verify_focus(target, selector, config).await?;
     let command = InsertTextParams::new(text.to_string());
     cdp_with_timeout(
         Duration::from_millis(config.actionability_timeout_ms),
@@ -234,6 +245,17 @@ pub(super) async fn insert_text(
         target.execute(command),
     )
     .await?;
+    Ok(())
+}
+
+pub(super) async fn clear_text(
+    target: &Target,
+    selector: &str,
+    config: &ActionabilityConfig,
+) -> Result<()> {
+    for key in ["ControlOrMeta+A", "Backspace"] {
+        dispatch_key_stroke(target, &parse_press_key(key)?, Some(selector), config).await?;
+    }
     Ok(())
 }
 

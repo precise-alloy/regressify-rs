@@ -199,7 +199,9 @@ selection is bounded by `elementTimeout`.
 
 `input.value` focuses the target, selects and deletes its existing text unless
 `append: true`, types each character with keyboard events, and fires `change`
-on native inputs. Read-only and non-editable targets fail. Values are literal:
+on native inputs. If a handler changes focus or replaces the field, `input`,
+`paste` and `press` stop before sending more keyboard input. Use `key` for
+intentional focus changes. Read-only and non-editable targets fail. Values are literal:
 Regressify never substitutes environment variables in actions, so do not place
 real passwords in suite files. Quote text such as `"123"`, `"true"`, and
 `"false"`; use `value: ""` to clear a field.

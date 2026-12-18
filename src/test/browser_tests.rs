@@ -1774,7 +1774,11 @@ fn interaction_page(request: Request) {
             const keys = [];
             typed.addEventListener('keydown', event => { keys.push(event.key); typed.dataset.keys = JSON.stringify(keys); typed.dataset.trusted = String(event.isTrusted); });
             setTimeout(() => document.querySelector('#choice').add(new Option('Ready', 'ready')), 600);
-            </script>"#
+            </script><input id="other" value="unchanged">
+            <input id="redirect" oninput="document.querySelector('#other').focus()">
+            <input id="clipboard" onpaste="document.querySelector('#other').focus()">
+            <input id="shortcut" onkeydown="if (event.key === 'Shift') document.querySelector('#other').focus()">
+            <input id="replace" oninput="const copy = this.cloneNode(); copy.removeAttribute('oninput'); this.replaceWith(copy); copy.focus()">"#
         }
     };
     let mime = if request.url() == "/slow.js" {
@@ -2046,6 +2050,21 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             }
             let value: String = target.evaluate("document.querySelector('#typed').value").await?.into_value()?;
             anyhow::ensure!(value == "+", "keyboard shortcut or literal plus failed: {value}");
+            for value in [
+                serde_json::json!({"paste":"#clipboard","value":"sample","frame":frame}),
+                serde_json::json!({"input":"#redirect","value":"ab","typingDelay":10,"append":true,"frame":frame}),
+                serde_json::json!({"input":"#replace","value":"ab","append":true,"frame":frame}),
+                serde_json::json!({"press":"#shortcut","key":"Shift+x","frame":frame}),
+            ] {
+                let action = serde_json::from_value(value)?;
+                let result = exec_test_action(context(), &action).await;
+                ensure!(target.evaluate("document.querySelector('#other').value === 'unchanged'").await?.into_value::<bool>()?,
+                    "A focus change redirected editing to a different input");
+                let error = result.expect_err("focus loss must stop targeted editing");
+                ensure!(error.to_string().contains("focus"), "Unexpected failure: {error}");
+            }
+            ensure!(target.evaluate("document.querySelector('#replace').value === 'a'").await?.into_value::<bool>()?,
+                "Typing continued on a replacement node with the same selector");
         }
         let action: TestAction = serde_json::from_value(serde_json::json!({"click":"#next"}))?;
         exec_test_action(context(), &action).await?;
