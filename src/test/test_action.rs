@@ -1785,21 +1785,36 @@ async fn exec_scroll_container(
     let options = serde_json::json!({
         "position": position,
         "offset": offset,
+        "eventBudget": (config.actionability_timeout_ms / 2).min(500),
     });
     let script = format!(
-        r#"(() => {{
+        r#"(async () => {{
             const d = {doc};
             const el = d.querySelector('{sel}');
             if (!el) return {{ error: 'not_found' }};
             const options = {options};
             const isRoot = el === d.body || el === d.documentElement;
             const target = isRoot ? (d.scrollingElement || d.documentElement) : el;
+            const left = target.scrollLeft, top = target.scrollTop;
             if (options.position) {{
                 target.scrollTo({{ left: options.position.x, top: options.position.y, behavior: 'instant' }});
             }} else if (options.offset) {{
                 target.scrollBy({{ left: options.offset.x, top: options.offset.y, behavior: 'instant' }});
             }}
-            return {{ ok: true }};
+            if (left === target.scrollLeft && top === target.scrollTop) return {{ok:true}};
+            // Chromium queues scroll events for the next rendering update.
+            // Background documents can throttle updates, so bound the listener.
+            const source = isRoot ? el.ownerDocument : el;
+            return await new Promise(resolve => {{
+                const finish = observed => {{
+                    clearTimeout(timer);
+                    source.removeEventListener('scroll', onScroll);
+                    resolve({{ok:true, observed}});
+                }};
+                const onScroll = event => {{ if (event.isTrusted) finish(true); }};
+                const timer = setTimeout(() => finish(false), options.eventBudget);
+                source.addEventListener('scroll', onScroll);
+            }});
         }})()"#,
         doc = doc,
         sel = sel_escaped,
@@ -1812,6 +1827,11 @@ async fn exec_scroll_container(
         "Element '{}' disappeared before scroll position could be updated",
         selector
     );
+    if result["observed"] == false {
+        crate::progress::scenario_log!(
+            "WARNING: scroll position changed but the browser did not deliver a scroll event within the wait budget"
+        );
+    }
     Ok(())
 }
 
