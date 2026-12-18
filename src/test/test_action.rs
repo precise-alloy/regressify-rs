@@ -1834,7 +1834,11 @@ async fn exec_scroll_container(
         })
         .await
         {
-            Ok(result) => result?,
+            Ok(Ok(())) => {}
+            // Observation errors can contain page-supplied exception text.
+            Ok(Err(_)) => crate::progress::scenario_log!(
+                "WARNING: scroll position changed but could not observe the browser's scroll event"
+            ),
             Err(_) => crate::progress::scenario_log!(
                 "WARNING: scroll position changed but the browser did not deliver a scroll event within the wait budget"
             ),

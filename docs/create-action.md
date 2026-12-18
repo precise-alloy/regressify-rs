@@ -495,8 +495,9 @@ Scroll to an element.
 For `body` and `html`, `offset` scrolls the document relative to its current
 position without first centering the page. Use `position` for an absolute
 scroll. When the position changes, Regressify briefly waits for Chromium's
-native scroll event. If the page delays it, the action warns rather than
-dispatching a synthetic event. Use a selector wait for asynchronous content.
+native scroll event. If it arrives late or cannot be observed, the action
+warns without repeating the scroll. Failure to scroll still fails the action.
+Use a selector wait for asynchronous content.
 
 Example:
 
