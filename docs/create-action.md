@@ -22,7 +22,8 @@ Each scenario can have zero, one or multiple actions. Each action must be one of
 
 Interactive actions wait for a visible target and scroll it into view. After
 scrolling, the target must stay visible, enabled and uncovered at the requested
-point across consecutive checks with stable geometry. This includes movement
+point across consecutive checks with stable geometry (less than one CSS pixel
+of variation per coordinate or dimension). This includes movement
 and overlays in parent frames. An icon inside a disabled button must wait for
 the button to become enabled, too.
 
@@ -513,7 +514,8 @@ select
 Select an option inside a native `select` element. Regressify focuses the
 control before waiting for options, so the page can populate them on focus.
 If the page replaces the control while loading options, Regressify focuses
-the new match and checks it again before selecting.
+the new match and checks it again before selecting. Reacquisition shares the
+remaining `elementTimeout` for options; it does not restart the timer.
 
 Example:
 

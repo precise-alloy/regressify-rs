@@ -11,7 +11,8 @@ are historical evidence, not open implementation tasks.
   Consecutive post-scroll samples now check visibility, the enabled state
   (including disabled button ancestors), geometry and frame coverage together.
   See `expanded_actions_wait_for_post_scroll_readiness` in the
-  [browser fixtures](src/test/browser_tests.rs).
+  [browser fixtures](src/test/browser_tests.rs). The fixture also covers
+  subpixel jitter, which exact geometry comparisons incorrectly rejected.
 - Resolved: a `mousemove` handler moved a button and the following trusted
   mouse press hit the background. [Pointer actions](src/test/gestures.rs)
   recheck the target after movement without replaying presses. The
@@ -25,6 +26,8 @@ are historical evidence, not open implementation tasks.
 - Resolved: [select](src/test/test_action.rs) timed out when the page loaded
   options on focus. The same main-document and cross-origin fixture now
   verifies focus before option loading and during the change notification.
+  Replacements delayed beyond `actionabilityTimeout` are now retried until
+  the option deadline, without replaying a successful selection.
 - Resolved: [scroll](src/test/test_action.rs) centered the document before
   applying relative offsets to `body` and `html` and emitted an extra synthetic
   scroll event. Chromium now advances from the current scroll position and

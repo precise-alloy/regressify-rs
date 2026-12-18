@@ -766,6 +766,19 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
         gestures::hover(&target, &hover, &short).await?;
         let hovered: String = target.evaluate("document.body.dataset.moved ?? 'no move'").await?.into_value()?;
         ensure!(hovered == "icon", "Expected hover on icon, got {hovered}");
+        // Vary fractions deterministically in the isolated world rather than
+        // timing a CSS animation against the action poll interval.
+        target.evaluate(r#"(() => {
+            const el = document.querySelector('#icon');
+            const rect = el.getBoundingClientRect.bind(el);
+            let reads = 0;
+            el.getBoundingClientRect = () => {
+                const box = rect();
+                box.x += (++reads % 31) / 64;
+                return box;
+            };
+        })()"#).await?;
+        gestures::hover(&target, &hover, &short).await.context("subpixel drift blocked a valid hit")?;
         Ok(())
     }.await;
     browser.close().await?;
@@ -2116,6 +2129,28 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         let error = exec_test_action(ActionExecutionContext {config:&short, ..context()}, &blocked)
             .await.expect_err("select disabled by focus handler");
         ensure!(error.to_string().contains("disabled"), "Lost select readiness reason: {error}");
+        page.evaluate(r#"(() => {
+            const select = document.createElement('select');
+            select.id = 'delayed-region';
+            select.onfocus = () => {
+                select.remove();
+                setTimeout(() => {
+                    const replacement = document.createElement('select');
+                    replacement.id = select.id;
+                    replacement.add(new Option('Choose', ''));
+                    replacement.add(new Option('West', 'west'));
+                    window.notifications = [];
+                    for (const event of ['input', 'change']) replacement.addEventListener(event, () => notifications.push(event));
+                    document.body.append(replacement);
+                }, 1200);
+            };
+            document.body.append(select);
+        })()"#).await?;
+        let delayed = serde_json::from_value(serde_json::json!({"select":"#delayed-region","value":"west"}))?;
+        let budget = ResolvedConfig { actionability_timeout_ms: 600, element_timeout_ms: 5000, ..Default::default() };
+        exec_test_action(ActionExecutionContext { config: &budget, ..context() }, &delayed).await?;
+        ensure!(page.evaluate("document.querySelector('#delayed-region').value === 'west' && notifications.join() === 'input,change'").await?.into_value::<bool>()?,
+            "Selection should survive a delayed replacement without replaying events");
         for frame in [None, Some(Frame::Single("iframe".into()))] {
             for action in [
                 serde_json::json!({"select":"#choice", "value":"ready", "frame":frame}),
