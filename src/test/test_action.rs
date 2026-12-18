@@ -12,8 +12,8 @@ use crate::{
     helpers::write_file_atomically,
     test::{
         actionability::{
-            self, ActionabilityConfig, build_frame_document_js, cdp_click, ensure_actionable,
-            ensure_exists, ensure_focusable, escape_js_string, focus_element, get_frame_selectors,
+            self, ActionabilityConfig, build_frame_document_js, ensure_actionable, ensure_exists,
+            ensure_focusable, escape_js_string, focus_element, get_frame_selectors,
             scroll_into_view, wait_for_selector,
         },
         capture::{
@@ -480,8 +480,47 @@ fn checked_state_script(selector: &str, frame: &Option<crate::types::Frame>) -> 
     let selector = escape_js_string(selector);
     format!(
         "(() => {{ const el = {document}.querySelector('{selector}'); \
-         return el ? {{ found: true, checked: el.checked === true }} : {{ found: false }}; }})()"
+         return el ? {{ found: true, type: el.type, checked: el.checked === true }} : {{ found: false }}; }})()"
     )
+}
+
+async fn set_checked(
+    page: &Page,
+    selector: &str,
+    checked: bool,
+    config: &ActionabilityConfig,
+) -> Result<()> {
+    use super::gestures::{InputGuard, move_to, press_and_release};
+    let action = if checked { "check" } else { "uncheck" };
+    let point = actionability::ensure_actionable_at(page, selector, &None, None, config)
+        .await?
+        .position();
+    let script = checked_state_script(selector, &None);
+    let needs_click = || async {
+        let state: serde_json::Value = evaluate_action(
+            page,
+            script.as_str(),
+            config,
+            "reading checkable control state",
+        )
+        .await?;
+        let kind = state["type"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing checkable control '{selector}'"))?;
+        checkable_click_required(action, kind, state["checked"] == true)
+    };
+    if !needs_click().await? {
+        return Ok(());
+    }
+    let mut guard = InputGuard::new(page, config);
+    let point = move_to(&guard, page, selector, None, point, 0, config).await?;
+    // The page may have toggled the control in a pointer-enter handler.
+    if needs_click().await? {
+        let result = press_and_release(&mut guard, point, Default::default(), 1, 0).await;
+        guard.finish(result).await?;
+        wait_for_checked_state(page, selector, &None, checked, config, action).await?;
+    }
+    Ok(())
 }
 
 async fn wait_for_checked_state(
@@ -517,7 +556,9 @@ async fn wait_for_checked_state(
                 .get("checked")
                 .and_then(|field| field.as_bool())
                 .unwrap_or(false);
-            if checked == expected_checked {
+            if matches!(value["type"].as_str(), Some("checkbox" | "radio"))
+                && checked == expected_checked
+            {
                 return Ok(());
             }
             last_state = if checked { "checked" } else { "unchecked" };
@@ -815,42 +856,10 @@ async fn exec_test_action_inner(
             unreachable!("handled before target resolution")
         }
         TestAction::Check(CheckAction { check, .. }) => {
-            let frame_selectors = get_frame_selectors(frame);
-            let info = ensure_actionable(page, check, frame, &ac).await?;
-
-            // Verify it's a checkbox or radio
-            let sel_escaped = escape_js_string(check);
-            let doc = frame_selectors
-                .as_ref()
-                .map(|s| build_frame_document_js(s))
-                .unwrap_or_else(|| "document".to_string());
-            let type_script = format!(
-                "(() => {{ var el = {doc}.querySelector('{sel}'); return el.type; }})()",
-                doc = doc,
-                sel = sel_escaped
-            );
-            let el_type: String =
-                evaluate_action(page, type_script, &ac, "reading checkable control type").await?;
-            let checked_script = format!(
-                "(() => {{ return {doc}.querySelector('{sel}').checked; }})()",
-                doc = doc,
-                sel = sel_escaped
-            );
-            let is_checked: bool =
-                evaluate_action(page, checked_script, &ac, "reading checkable control state")
-                    .await?;
-
-            if checkable_click_required("check", &el_type, is_checked)? {
-                let frame_offset = actionability::get_frame_offset(page, frame, &ac).await?;
-                cdp_click(
-                    page,
-                    frame_offset.0 + info.center_x,
-                    frame_offset.1 + info.center_y,
-                    &ac,
-                )
-                .await?;
-                wait_for_checked_state(page, check, frame, true, &ac, "check").await?;
-            }
+            set_checked(page, check, true, &ac).await?;
+        }
+        TestAction::Uncheck(UncheckAction { uncheck, .. }) => {
+            set_checked(page, uncheck, false, &ac).await?;
         }
 
         TestAction::Click(action) => super::gestures::click(page, action, &ac).await?,
@@ -1071,47 +1080,50 @@ async fn exec_test_action_inner(
                 let visual_tests_dir = root_dir.join("visual_tests");
                 let file_paths = resolve_file_paths(file, &visual_tests_dir)?;
 
-                let info = ensure_actionable(page, input, frame, &ac).await?;
-
+                let point = actionability::ensure_actionable_at(page, input, frame, None, &ac)
+                    .await?
+                    .position();
                 if use_file_chooser.unwrap_or(false) {
-                    let offset = page.frame_offset().await?;
-                    page.choose_files(
-                        file_paths,
-                        offset.0 + info.center_x,
-                        offset.1 + info.center_y,
-                        &ac,
+                    use super::gestures::{InputGuard, move_to, press_and_release};
+                    let mut guard = InputGuard::new(page, &ac);
+                    let point = move_to(&guard, page, input, None, point, 0, &ac).await?;
+                    let result = page
+                        .choose_files_with(
+                            file_paths,
+                            &ac,
+                            press_and_release(&mut guard, point, Default::default(), 1, 0),
+                        )
+                        .await;
+                    guard.finish(result).await?;
+                } else {
+                    let sel_escaped = escape_js_string(input);
+                    let type_script = format!(
+                        "(() => {{ var el = document.querySelector('{sel}'); return el ? el.type : ''; }})()",
+                        sel = sel_escaped
+                    );
+                    let input_type: String =
+                        evaluate_action(page, type_script, &ac, "reading file input type").await?;
+                    if input_type != "file" {
+                        anyhow::bail!(
+                            "input file upload requires an <input type='file'> element, got type='{}'",
+                            input_type
+                        );
+                    }
+
+                    let element = actionability::cdp_with_timeout(
+                        action_timeout(&ac),
+                        "resolving file input element",
+                        page.find_element(input),
                     )
                     .await?;
-                    return Ok(());
+
+                    let cmd = SetFileInputFilesParams::builder()
+                        .files(file_paths)
+                        .node_id(element.node_id)
+                        .build()
+                        .map_err(|e| anyhow!("Failed to build SetFileInputFilesParams: {}", e))?;
+                    execute_action(page, cmd, &ac, "setting file input contents").await?;
                 }
-
-                let sel_escaped = escape_js_string(input);
-                let type_script = format!(
-                    "(() => {{ var el = document.querySelector('{sel}'); return el ? el.type : ''; }})()",
-                    sel = sel_escaped
-                );
-                let input_type: String =
-                    evaluate_action(page, type_script, &ac, "reading file input type").await?;
-                if input_type != "file" {
-                    anyhow::bail!(
-                        "input file upload requires an <input type='file'> element, got type='{}'",
-                        input_type
-                    );
-                }
-
-                let element = actionability::cdp_with_timeout(
-                    action_timeout(&ac),
-                    "resolving file input element",
-                    page.find_element(input),
-                )
-                .await?;
-
-                let cmd = SetFileInputFilesParams::builder()
-                    .files(file_paths)
-                    .node_id(element.node_id)
-                    .build()
-                    .map_err(|e| anyhow!("Failed to build SetFileInputFilesParams: {}", e))?;
-                execute_action(page, cmd, &ac, "setting file input contents").await?;
             } else {
                 anyhow::bail!("`input` action must have either `value` or `file`");
             }
@@ -1200,45 +1212,6 @@ async fn exec_test_action_inner(
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(ac.poll_interval_ms)).await;
-            }
-        }
-
-        TestAction::Uncheck(UncheckAction { uncheck, .. }) => {
-            let frame_selectors = get_frame_selectors(frame);
-            let info = ensure_actionable(page, uncheck, frame, &ac).await?;
-
-            // Verify it's a checkbox or radio
-            let sel_escaped = escape_js_string(uncheck);
-            let doc = frame_selectors
-                .as_ref()
-                .map(|s| build_frame_document_js(s))
-                .unwrap_or_else(|| "document".to_string());
-            let type_script = format!(
-                "(() => {{ var el = {doc}.querySelector('{sel}'); return el.type; }})()",
-                doc = doc,
-                sel = sel_escaped
-            );
-            let el_type: String =
-                evaluate_action(page, type_script, &ac, "reading checkable control type").await?;
-            let checked_script = format!(
-                "(() => {{ return {doc}.querySelector('{sel}').checked; }})()",
-                doc = doc,
-                sel = sel_escaped
-            );
-            let is_checked: bool =
-                evaluate_action(page, checked_script, &ac, "reading checkable control state")
-                    .await?;
-
-            if checkable_click_required("uncheck", &el_type, is_checked)? {
-                let frame_offset = actionability::get_frame_offset(page, frame, &ac).await?;
-                cdp_click(
-                    page,
-                    frame_offset.0 + info.center_x,
-                    frame_offset.1 + info.center_y,
-                    &ac,
-                )
-                .await?;
-                wait_for_checked_state(page, uncheck, frame, false, &ac, "uncheck").await?;
             }
         }
 

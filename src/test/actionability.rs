@@ -1074,7 +1074,8 @@ pub(super) async fn ensure_actionable_at(
     )
     .await?;
 
-    wait_for_actionable_point(page, selector, frame, position, config).await
+    let deadline = tokio::time::Instant::now() + actionability_timeout(config);
+    wait_for_actionable_point(page, selector, frame, position, config, deadline).await
 }
 
 /// Resolve the selector once per sample. A scroll handler, overlay or re-render can
@@ -1166,6 +1167,7 @@ pub(super) async fn wait_for_actionable_point(
     frame: &Option<Frame>,
     position: Option<ActionPoint>,
     config: &ActionabilityConfig,
+    deadline: tokio::time::Instant,
 ) -> Result<ActionablePoint> {
     let script = actionability_script(selector, frame, position);
     let timeout = actionability_timeout(config);
@@ -1174,7 +1176,7 @@ pub(super) async fn wait_for_actionable_point(
     let mut attempts = 0;
     let mut condition = SafeValue::Stable;
     let mut last_error = None;
-    let result = tokio::time::timeout(timeout, async {
+    let result = tokio::time::timeout_at(deadline, async {
         loop {
             attempts += 1;
             match sample_point(page, selector, frame, &script, config).await? {
@@ -1367,57 +1369,12 @@ pub(super) async fn ensure_stylesheet_target(
 
 /// Perform a CDP click at the given viewport coordinates.
 pub async fn cdp_click(page: &Page, x: f64, y: f64, config: &ActionabilityConfig) -> Result<()> {
-    use chromiumoxide::cdp::browser_protocol::input::{
-        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-    };
-
-    // Move to position
-    let move_cmd = DispatchMouseEventParams::builder()
-        .r#type(DispatchMouseEventType::MouseMoved)
-        .x(x)
-        .y(y)
-        .build()
-        .map_err(|e| anyhow!("Failed to build mouse move: {:?}", e))?;
-    cdp_with_timeout(
-        actionability_timeout(config),
-        "dispatching mouse move for click",
-        page.execute(move_cmd),
-    )
-    .await?;
-
-    // Press
-    let press_cmd = DispatchMouseEventParams::builder()
-        .r#type(DispatchMouseEventType::MousePressed)
-        .x(x)
-        .y(y)
-        .button(MouseButton::Left)
-        .click_count(1)
-        .build()
-        .map_err(|e| anyhow!("Failed to build mouse press: {:?}", e))?;
-    cdp_with_timeout(
-        actionability_timeout(config),
-        "dispatching mouse press",
-        page.execute(press_cmd),
-    )
-    .await?;
-
-    // Release
-    let release_cmd = DispatchMouseEventParams::builder()
-        .r#type(DispatchMouseEventType::MouseReleased)
-        .x(x)
-        .y(y)
-        .button(MouseButton::Left)
-        .click_count(1)
-        .build()
-        .map_err(|e| anyhow!("Failed to build mouse release: {:?}", e))?;
-    cdp_with_timeout(
-        actionability_timeout(config),
-        "dispatching mouse release",
-        page.execute(release_cmd),
-    )
-    .await?;
-
-    Ok(())
+    use super::gestures::{InputGuard, press_and_release};
+    cdp_hover(page, x, y, config).await?;
+    let mut guard = InputGuard::new(page, config);
+    let result =
+        press_and_release(&mut guard, ActionPoint { x, y }, Default::default(), 1, 0).await;
+    guard.finish(result).await
 }
 
 /// Perform a CDP hover (mouse move) at the given viewport coordinates.

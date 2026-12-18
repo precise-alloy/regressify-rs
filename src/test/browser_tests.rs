@@ -380,12 +380,16 @@ button,input { width:95px; height:32px; margin:3px; }
 <button id="change">Change</button><span id="status">Loading</span><span id="busy">Busy</span><span id="gone">Remove</span>
 <button id="delayed" disabled>Delayed</button><button id="disabled" disabled>Disabled</button><input id="value">
 <div><button id="confirm">Confirm</button><button id="prompt">Prompt</button><button id="alert">Alert</button><button id="extra">Two dialogs</button><button id="noop">No dialog</button><button id="unload">Arm unload</button></div>
+<button id="choose">Choose</button><input id="upload" type="file" hidden>
 <script>
 const body = document.body;
 body.dataset.initialTouch = String(navigator.maxTouchPoints);
 body.dataset.loads = String(Number(sessionStorage.loads || 0) + 1);
 sessionStorage.loads = body.dataset.loads;
 const get = id => document.getElementById(id);
+get('choose').onmousemove = () => get('choose').style.transform = 'translateX(160px)';
+get('choose').onclick = () => get('upload').click();
+get('upload').onchange = () => body.dataset.upload = get('upload').files[0].name;
 get('click').addEventListener('dblclick', e => {
   body.dataset.double = String(e.isTrusted && e.detail === 2 && e.ctrlKey && e.shiftKey);
 });
@@ -773,6 +777,145 @@ async fn expanded_actions_wait_for_post_scroll_readiness() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires managed Chromium; trusted pointer events can change the next hit target"]
+async fn expanded_actions_recheck_pointer_targets_before_activation() -> Result<()> {
+    use super::{
+        runtime::Runtime,
+        storage_state::StorageState,
+        test_action::{ActionExecutionContext, exec_test_action},
+    };
+    use crate::{
+        config::ResolvedConfig,
+        types::{TestScenario, TestSuite},
+    };
+    use serde_json::json;
+    let site = Site::new(interaction_page)?;
+    let (mut browser, handler, directory) = launch_browser(
+        "pointer-targets",
+        LaunchOptions {
+            viewport: Some((900, 600)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let result: Result<()> = async {
+        let page = browser.new_page(site.origin.as_str()).await?;
+        let runtime = Runtime::new(&browser, &page).await?;
+        let storage = StorageState::install(&browser, &page, None, &site.origin).await?;
+        let config = ResolvedConfig::default();
+        let suite = TestSuite::default();
+        let scenario = TestScenario {
+            url: site.origin.clone(),
+            ..Default::default()
+        };
+        let context = || ActionExecutionContext {
+            page: &page,
+            runtime: &runtime,
+            storage: &storage,
+            test_suite: &suite,
+            scenario: &scenario,
+            config: &config,
+            url_replacements: &[],
+            viewport_label: None,
+            log_prefix: "pointer-targets",
+        };
+        page.evaluate(
+            r#"(() => {
+            document.body.innerHTML = `<style>
+                button,input {position:absolute; left:100px; width:90px; height:40px;}
+                #move {top:60px} #hover {top:130px} #box {top:200px}
+                #block {top:270px} #twice {top:340px}
+                </style><button id="move">Move</button><button id="hover">Hover</button>
+                <input type="checkbox" id="box"><button id="block">Block</button>
+                <button id="twice">Twice</button>`;
+            const byId = id => document.getElementById(id);
+            window.presses = [];
+            document.onmousedown = e => presses.push([e.target.id, e.isTrusted, e.shiftKey]);
+            for (const id of ['move', 'hover', 'box']) {
+                byId(id).addEventListener('mousemove', e => {
+                    e.target.style.left = '400px';
+                }, {once:true});
+            }
+            byId('block').onmousemove = () => byId('block').disabled = true;
+            byId('twice').onclick = () => byId('twice').remove();
+        })()"#,
+        )
+        .await?;
+        let action = serde_json::from_value(
+            json!({"click":"#move","position":{"x":12,"y":10},"modifiers":["Shift"]}),
+        )?;
+        exec_test_action(context(), &action).await?;
+        let presses = || async {
+            Ok::<_, anyhow::Error>(
+                page.evaluate("window.presses")
+                    .await?
+                    .into_value::<serde_json::Value>()?,
+            )
+        };
+        ensure!(
+            presses().await? == json!([["move", true, true]]),
+            "Wrong mouse down: {}",
+            presses().await?
+        );
+        for value in [
+            json!({"hover":"#hover"}),
+            json!({"check":"#box"}),
+            json!({"check":"#box"}),
+            json!({"uncheck":"#box"}),
+        ] {
+            let hover = value.get("hover").is_some();
+            exec_test_action(context(), &serde_json::from_value(value)?).await?;
+            if hover {
+                ensure!(
+                    page.evaluate("!!document.querySelector('#hover:hover')")
+                        .await?
+                        .into_value::<bool>()?
+                );
+            }
+        }
+        let short = ResolvedConfig {
+            actionability_timeout_ms: 700,
+            ..Default::default()
+        };
+        for value in [
+            json!({"click":"#block","modifiers":["Shift"]}),
+            json!({"click":"#twice","clickCount":2}),
+        ] {
+            let ctx = ActionExecutionContext {
+                config: &short,
+                ..context()
+            };
+            ensure!(
+                exec_test_action(ctx, &serde_json::from_value(value)?)
+                    .await
+                    .is_err()
+            );
+        }
+        ensure!(
+            presses().await?
+                == json!([
+                    ["move", true, true],
+                    ["box", true, false],
+                    ["box", true, false],
+                    ["twice", true, false]
+                ]),
+            "Unexpected press, replay or held modifier: {}",
+            presses().await?
+        );
+        Ok(())
+    }
+    .await;
+    browser.close().await?;
+    tokio::time::timeout(Duration::from_secs(10), browser.wait()).await??;
+    handler.await?;
+    drop(browser);
+    let cleanup = std::fs::remove_dir_all(directory);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires managed Chromium; isolated child owns fixture paths"]
 async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Result<()> {
     use super::{
@@ -864,6 +1007,8 @@ async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Resul
                 json!({"drag":"#native","to":"#drop","duration":180}),
                 json!({"dropFiles":"#files","file":files}),
                 json!({"wait":"body[data-file-drop=true]"}),
+                json!({"input":"#choose","file":files[0],"useFileChooser":true}),
+                json!({"wait":"body[data-upload='first.txt']"}),
                 json!({"wheel":"#scroller","deltaY":100,"deltaX":50}),
                 json!({"wait":"#scroller[data-moved=true]"}),
                 json!({"scroll":"#scroller","position":{"x":20,"y":40}}),

@@ -277,6 +277,76 @@ fn path_point(start: ActionPoint, end: ActionPoint, step: u64, steps: u64) -> Ac
     }
 }
 
+/// Mouse entry can open an overlay or move its own target. Only retry the
+/// approach; replaying a press could activate a control twice.
+pub(super) async fn move_to(
+    guard: &InputGuard,
+    target: &Target,
+    selector: &str,
+    position: Option<ActionPoint>,
+    mut point: ActionPoint,
+    modifiers: i64,
+    config: &ActionabilityConfig,
+) -> Result<ActionPoint> {
+    let deadline = tokio::time::Instant::now() + guard.timeout;
+    loop {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Element '{selector}' kept moving under the pointer"
+        );
+        let command = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MouseMoved)
+            .x(point.x)
+            .y(point.y)
+            .modifiers(modifiers)
+            .build()
+            .map_err(anyhow::Error::msg)?;
+        tokio::time::timeout_at(deadline, guard.send(command))
+            .await
+            .map_err(|_| anyhow!("Timed out moving pointer to '{selector}'"))??;
+        let current = actionability::wait_for_actionable_point(
+            target, selector, &None, position, config, deadline,
+        )
+        .await?
+        .position();
+        if current.x == point.x && current.y == point.y {
+            return Ok(point);
+        }
+        point = current;
+    }
+}
+
+pub(super) async fn press_and_release(
+    guard: &mut InputGuard,
+    point: ActionPoint,
+    button: PointerButton,
+    count: i64,
+    modifiers: i64,
+) -> Result<()> {
+    let release = mouse(
+        DispatchMouseEventType::MouseReleased,
+        point,
+        button,
+        false,
+        count,
+        modifiers,
+    )?;
+    let cleanup = guard.release_on_exit(release.clone())?;
+    guard
+        .send(mouse(
+            DispatchMouseEventType::MousePressed,
+            point,
+            button,
+            true,
+            count,
+            modifiers,
+        )?)
+        .await?;
+    guard.send(release).await?;
+    guard.released(cleanup);
+    Ok(())
+}
+
 pub(super) async fn click(
     target: &Target,
     action: &ClickAction,
@@ -287,38 +357,33 @@ pub(super) async fn click(
     let mut guard = InputGuard::new(target, config);
     let result = async {
         let modifiers = hold_modifiers(&mut guard, action.modifiers.as_deref()).await?;
-        guard
-            .send(mouse(
-                DispatchMouseEventType::MouseMoved,
-                point,
-                button,
-                false,
-                0,
-                modifiers,
-            )?)
-            .await?;
+        let point = move_to(
+            &guard,
+            target,
+            &action.click,
+            action.position,
+            point,
+            modifiers,
+            config,
+        )
+        .await?;
         for count in 1..=action.click_count.unwrap_or(1) {
-            let release = mouse(
-                DispatchMouseEventType::MouseReleased,
-                point,
-                button,
-                false,
-                count.into(),
-                modifiers,
-            )?;
-            let cleanup = guard.release_on_exit(release.clone())?;
-            guard
-                .send(mouse(
-                    DispatchMouseEventType::MousePressed,
-                    point,
-                    button,
-                    true,
-                    count.into(),
-                    modifiers,
-                )?)
-                .await?;
-            guard.send(release).await?;
-            guard.released(cleanup);
+            if count > 1 {
+                let current = actionability::current_actionable_point(
+                    target,
+                    &action.click,
+                    action.position,
+                    config,
+                )
+                .await?
+                .position();
+                ensure!(
+                    current.x == point.x && current.y == point.y,
+                    "Element '{}' moved during multi-click",
+                    action.click
+                );
+            }
+            press_and_release(&mut guard, point, button, count.into(), modifiers).await?;
         }
         Ok(())
     }
@@ -332,22 +397,20 @@ pub(super) async fn hover(
     config: &ActionabilityConfig,
 ) -> Result<()> {
     let point = point(target, &action.hover, action.position, true, config).await?;
-    if action.modifiers.as_ref().is_none_or(Vec::is_empty) {
-        return actionability::cdp_hover(target, point.x, point.y, config).await;
-    }
     let mut guard = InputGuard::new(target, config);
     let result = async {
         let modifiers = hold_modifiers(&mut guard, action.modifiers.as_deref()).await?;
-        guard
-            .send(mouse(
-                DispatchMouseEventType::MouseMoved,
-                point,
-                PointerButton::Left,
-                false,
-                0,
-                modifiers,
-            )?)
-            .await
+        move_to(
+            &guard,
+            target,
+            &action.hover,
+            action.position,
+            point,
+            modifiers,
+            config,
+        )
+        .await?;
+        Ok(())
     }
     .await;
     guard.finish(result).await
@@ -362,16 +425,16 @@ pub(super) async fn wheel(
     let mut guard = InputGuard::new(target, config);
     let result = async {
         let modifiers = hold_modifiers(&mut guard, action.modifiers.as_deref()).await?;
-        guard
-            .send(mouse(
-                DispatchMouseEventType::MouseMoved,
-                point,
-                PointerButton::Left,
-                false,
-                0,
-                modifiers,
-            )?)
-            .await?;
+        let point = move_to(
+            &guard,
+            target,
+            &action.wheel,
+            action.position,
+            point,
+            modifiers,
+            config,
+        )
+        .await?;
         let command = DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseWheel)
             .x(point.x)
@@ -420,17 +483,6 @@ pub(super) async fn drag(
         point(target, to, action.to_position, true, config).await?;
     }
     let start = point(target, &action.drag, action.position, true, config).await?;
-    let end = match (&action.to, action.offset) {
-        (Some(to), None) => point(target, to, action.to_position, false, config)
-            .await
-            .context("Both drag endpoints must be visible together")?,
-        (None, Some(offset)) => offset_end(target, start, offset, config).await?,
-        _ => anyhow::bail!("drag requires exactly one of to or offset"),
-    };
-    ensure!(
-        start.x != end.x || start.y != end.y,
-        "Drag endpoints must differ"
-    );
     let native = match action.mode.unwrap_or_default() {
         DragMode::Pointer => false,
         DragMode::Html5 => true,
@@ -447,16 +499,27 @@ pub(super) async fn drag(
             guard.release_on_exit(SetInterceptDragsParams::new(false))?;
             guard.send(SetInterceptDragsParams::new(true)).await?;
         }
-        guard
-            .send(mouse(
-                DispatchMouseEventType::MouseMoved,
-                start,
-                PointerButton::Left,
-                false,
-                0,
-                modifiers,
-            )?)
-            .await?;
+        let start = move_to(
+            &guard,
+            target,
+            &action.drag,
+            action.position,
+            start,
+            modifiers,
+            config,
+        )
+        .await?;
+        let end = match (&action.to, action.offset) {
+            (Some(to), None) => point(target, to, action.to_position, false, config)
+                .await
+                .context("Both drag endpoints must be visible together")?,
+            (None, Some(offset)) => offset_end(target, start, offset, config).await?,
+            _ => anyhow::bail!("drag requires exactly one of to or offset"),
+        };
+        ensure!(
+            start.x != end.x || start.y != end.y,
+            "Drag endpoints must differ"
+        );
         let release = mouse(
             DispatchMouseEventType::MouseReleased,
             end,
