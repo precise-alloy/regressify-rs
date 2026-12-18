@@ -20,6 +20,11 @@ are historical evidence, not open implementation tasks.
   controls, multi-click removal and cross-origin file choosers. Hover now
   distinguishes a modifier-triggered overlay from a preview shown after a
   trusted pointer event reached the target.
+- Resolved: [hover](src/test/gestures.rs) could accept a target that moved
+  offscreen after entry or reject a live hit when page listeners stopped
+  event propagation. The `expanded_actions_` fixtures reproduce both cases.
+  Clipped targets are reacquired; only covered or replaced previews require
+  evidence of entry.
 - Resolved: `expanded_actions_refuse_stale_presses` reproduced an invalid
   drag sending modifier and movement events, and stale mouse-downs after
   reading a drag endpoint or checkbox state. Both paths now revalidate the

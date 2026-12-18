@@ -64,7 +64,9 @@ Quote YAML selectors that begin with `#`; unquoted, YAML reads them as comments.
 - `hover`: element selector. Moves the real pointer to an actionable target.
   Optional `position: {x, y}` picks CSS pixels inside the border box (default
   center); optional `modifiers` holds modifier keys during the hover and
-  releases them afterwards.
+  releases them afterwards. A target that moves offscreen is scrolled back
+  into view. Only a covered or replaced trigger needs a trusted entry event
+  as proof of hover; a live hit does not depend on event propagation.
 - `check`: native `<input type="checkbox">` or `<input type="radio">` selector.
   Clicks only if not already checked. Use `click` for custom `role="checkbox"`
   or `role="switch"` controls or when the native input is visually hidden.

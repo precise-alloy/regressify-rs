@@ -259,10 +259,11 @@ hover
 
 :::::
 
-Hover an element. The pointer follows a target that moves out from under
-it. Regressify checks the target again after pressing modifiers. A preview
-can cover or replace the trigger after pointer entry, but an overlay that
-prevents entry does not count as a successful hover.
+Hover an element. Regressify rechecks the target after pressing modifiers
+and scrolls it back into view if pointer entry moves it offscreen. A direct
+hit counts even if the page stops pointer events from propagating. If a
+preview covers or replaces the trigger, Regressify needs evidence that the
+pointer entered it first.
 
 Lazy-load scrolling finishes with stable scroll offsets at the top before actions begin. It is not repeated afterward, so it does not reset the hover state before the final screenshot.
 
