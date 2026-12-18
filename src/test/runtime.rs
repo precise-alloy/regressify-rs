@@ -67,10 +67,12 @@ impl SessionCleanup {
 
     async fn finish(mut self) -> Result<()> {
         if let Some(params) = &self.params {
-            self.client
+            let result = self
+                .client
                 .call(Some(&self.session), self.method, params.clone())
-                .await?;
+                .await;
             self.params = None;
+            result?;
         }
         Ok(())
     }
@@ -848,17 +850,21 @@ impl Target {
         } else {
             vec![self.runtime.main_session.clone(), session]
         };
-        for session in &sessions {
-            self.runtime
-                .client
-                .call(
-                    Some(session),
-                    "Page.setInterceptFileChooserDialog",
-                    json!({"enabled": true}),
-                )
-                .await?;
-        }
-        let result = async {
+        let mut interception = Vec::new();
+        let mut result: Result<()> = async {
+            const INTERCEPT: &str = "Page.setInterceptFileChooserDialog";
+            for session in &sessions {
+                interception.push(SessionCleanup::new(
+                    &self.runtime.client,
+                    session,
+                    INTERCEPT,
+                    json!({"enabled": false}),
+                ));
+                self.runtime
+                    .client
+                    .call(Some(session), INTERCEPT, json!({"enabled": true}))
+                    .await?;
+            }
             click.await?;
             let event =
                 tokio::time::timeout(Duration::from_millis(config.element_timeout_ms), async {
@@ -894,18 +900,14 @@ impl Target {
             Ok(())
         }
         .await;
-        for session in &sessions {
-            let disabled = self
-                .runtime
-                .client
-                .call(
-                    Some(session),
-                    "Page.setInterceptFileChooserDialog",
-                    json!({"enabled": false}),
-                )
-                .await;
-            if result.is_ok() {
-                disabled?;
+        for guard in interception.into_iter().rev() {
+            if let Err(error) = guard.finish().await {
+                result = Err(match result {
+                    Ok(()) => error.context("Disabling file chooser interception"),
+                    Err(cause) => {
+                        cause.context(format!("File chooser cleanup also failed: {error}"))
+                    }
+                });
             }
         }
         result
@@ -1663,6 +1665,36 @@ mod tests {
             frame.choose_files(files, offset.0 + position.center_x, offset.1 + position.center_y, &config).await?;
             let count: usize = frame.evaluate("document.querySelector('#hidden-file').files.length").await?.into_value()?;
             anyhow::ensure!(count == 1, "cross-origin button file chooser failed");
+            // Cancel only after interception is armed, then use another CDP
+            // connection to intercept a fresh chooser without opening native UI.
+            let (armed, ready) = tokio::sync::oneshot::channel();
+            {
+                let cancelled = root.choose_files_with(Vec::new(), &config, async {
+                    armed.send(()).map_err(|_| anyhow!("Missing chooser observer"))?;
+                    std::future::pending().await
+                });
+                tokio::pin!(cancelled);
+                tokio::select! {
+                    result = &mut cancelled => bail!("Chooser exited before cancellation: {result:?}"),
+                    result = ready => result?,
+                }
+            }
+            let other = Runtime::new(&browser, &page).await?;
+            let other_root = other.target(&None, Duration::from_secs(30)).await?;
+            let mut events = runtime.client.subscribe();
+            let files = vec![upload.path().to_string_lossy().to_string()];
+            other_root.choose_files_with(files, &config, async {
+                other_root.evaluate("(() => { const file = document.createElement('input'); file.type = 'file'; document.body.append(file); file.click(); })()").await?;
+                Ok(())
+            }).await?;
+            root.evaluate("true").await?;
+            loop {
+                match events.try_recv() {
+                    Ok(event) => anyhow::ensure!(event.method != "Page.fileChooserOpened", "Cancelled chooser still intercepts on the scenario session"),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             frame.evaluate(format!("(() => {{ const child = document.createElement('iframe'); child.id = 'nested'; child.src = {}; document.body.appendChild(child); }})()", serde_json::to_string(&inner.origin)?)).await?;
             let nested = runtime.target(&Some(Frame::Multiple(vec!["iframe".into(), "#nested".into()])), Duration::from_secs(5)).await?;
             let nested_position = super::super::actionability::ensure_actionable(&nested, "#inside", &None, &config).await?;

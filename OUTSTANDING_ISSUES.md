@@ -33,6 +33,10 @@ are historical evidence, not open implementation tasks.
   checkbox at identical coordinates. Check and uncheck now read state and
   test the hit on the same native control in one evaluation. File chooser
   interception precedes the final approach.
+- Resolved: cancelling a [file chooser](src/test/runtime.rs) left interception
+  active on the scenario connection. Each session now owns cleanup before
+  enablement. The live selector fixture opens a separate intercepted chooser
+  and verifies the cancelled session receives no event.
 - Resolved: a paste handler could shift focus and cause a different field to be
   cleared and overwritten. [Targeted keys](src/test/keyboard.rs) now verify
   the original focused node before editing, including after page handlers,
