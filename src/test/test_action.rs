@@ -1211,21 +1211,35 @@ async fn exec_test_action_inner(
             );
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(ac.element_timeout_ms);
-            let mut first = true;
+            let mut last_wait: Option<String> = None;
+            let timed_out = |reason: &str| {
+                format!(
+                    "Timed out selecting '{select}' after {}ms: {reason}",
+                    ac.element_timeout_ms
+                )
+            };
+            let with_deadline = |error: anyhow::Error, reason: &str| {
+                if tokio::time::Instant::now() >= deadline {
+                    let detail = format!("{}; {error}", timed_out(reason));
+                    error.context(detail)
+                } else {
+                    error
+                }
+            };
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                anyhow::ensure!(
-                    !remaining.is_zero(),
-                    "Timed out selecting '{select}' after {}ms",
-                    ac.element_timeout_ms
-                );
+                let reason = last_wait.as_deref().unwrap_or("select options are loading");
+                if remaining.is_zero() {
+                    anyhow::bail!(timed_out(reason));
+                }
                 let result: serde_json::Value = evaluate_action_with_timeout(
                     page,
-                    format!("{script}({first})"),
+                    format!("{script}({})", last_wait.is_none()),
                     remaining.min(action_timeout(&ac)),
                     "selecting options",
                 )
-                .await?;
+                .await
+                .map_err(|error| with_deadline(error, reason))?;
                 if result["ok"] == true {
                     break;
                 }
@@ -1235,22 +1249,12 @@ async fn exec_test_action_inner(
                 let waiting = result["waiting"]
                     .as_str()
                     .ok_or_else(|| anyhow!("Invalid select result for '{select}'"))?;
-                let now = tokio::time::Instant::now();
-                if now >= deadline
-                    || (!first && now + Duration::from_millis(ac.poll_interval_ms) >= deadline)
-                {
-                    tokio::time::sleep_until(deadline).await;
-                    anyhow::bail!(
-                        "Timed out selecting '{select}' after {}ms: {waiting}",
-                        ac.element_timeout_ms
-                    );
-                }
-                // Focus and option loading can move, cover or replace the select.
-                // Reacquisition shares the option deadline. Individual CDP
-                // operations still use the shorter actionability timeout.
+                // Reacquisition shortens its polling interval as the option
+                // deadline approaches. Do not discard the last partial interval.
                 actionability::wait_for_actionable_point(page, select, frame, None, &ac, deadline)
-                    .await?;
-                first = false;
+                    .await
+                    .map_err(|error| with_deadline(error, waiting))?;
+                last_wait = Some(waiting.to_owned());
             }
         }
 

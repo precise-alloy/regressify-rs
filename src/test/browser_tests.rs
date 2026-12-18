@@ -2470,6 +2470,23 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
         exec_test_action(ActionExecutionContext { config: &budget, ..context() }, &delayed).await?;
         ensure!(page.evaluate("document.querySelector('#delayed-region').value === 'west' && notifications.join() === 'input,change'").await?.into_value::<bool>()?,
             "Selection should survive a delayed replacement without replaying events");
+        // Make the option available just after the first unsuccessful option
+        // lookup, while less than a normal poll interval remains.
+        main.evaluate(r#"(() => {
+            const select = document.querySelector('#delayed-region');
+            const options = select.options;
+            Object.defineProperty(select, 'options', {get() {
+                if (options.length === 2) queueMicrotask(() => select.add(new Option('Late', 'late')));
+                return options;
+            }});
+        })()"#).await?;
+        let late = serde_json::from_value(serde_json::json!({"select":"#delayed-region","value":"late"}))?;
+        let last_poll = ResolvedConfig { element_timeout_ms: 130, ..Default::default() };
+        exec_test_action(ActionExecutionContext { config: &last_poll, ..context() }, &late).await?;
+        ensure!(main.evaluate("document.querySelector('#delayed-region').value === 'late'").await?.into_value::<bool>()?);
+        let absent = serde_json::from_value(serde_json::json!({"select":"#delayed-region","value":"absent"}))?;
+        let error = exec_test_action(ActionExecutionContext { config: &short, ..context() }, &absent).await.expect_err("absent option");
+        ensure!(error.to_string().contains("requested option not found"), "Missing final select cause: {error}");
         for frame in [None, Some(Frame::Single("iframe".into()))] {
             for action in [
                 serde_json::json!({"select":"#choice", "value":"ready", "frame":frame}),

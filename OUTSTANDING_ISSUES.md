@@ -50,7 +50,8 @@ are historical evidence, not open implementation tasks.
   options on focus. The same main-document and cross-origin fixture now
   verifies focus before option loading and during the change notification.
   Replacements delayed beyond `actionabilityTimeout` are now retried until
-  the option deadline, without replaying a successful selection.
+  the option deadline, including the last partial poll interval, without
+  replaying a successful selection. Timeouts retain the last unmet condition.
 - Resolved: [scroll](src/test/test_action.rs) centered the document before
   applying relative offsets to `body` and `html` and emitted an extra synthetic
   scroll event. Chromium now advances from the current scroll position and
