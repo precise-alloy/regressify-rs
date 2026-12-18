@@ -57,7 +57,9 @@ are historical evidence, not open implementation tasks.
   scroll event. Chromium now advances from the current scroll position and
   delivers its own events in the main document and frames. The optional event
   wait uses a Rust deadline so a throttled page timer cannot turn an
-  acknowledged scroll into a failed action.
+  acknowledged scroll into a failed action. The expanded browser fixture
+  checks distinct warnings for a missing event and a failed observation,
+  exact offsets without replay, and failure of the initial scroll command.
 
 ## First-run guidance (2026-12-17)
 

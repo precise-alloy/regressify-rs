@@ -1303,6 +1303,19 @@ async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Resul
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                stderr.contains("browser did not deliver a scroll event within the wait budget"),
+                "Missing scroll notification timeout warning"
+            );
+            ensure!(
+                stderr.contains("could not observe the browser's scroll event"),
+                "Missing scroll observation error warning"
+            );
+            ensure!(
+                !stderr.contains("private-observation-error"),
+                "Scroll warning exposed page text"
+            );
             return Ok(());
         }
     };
@@ -1466,6 +1479,33 @@ async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Resul
             let context = ActionExecutionContext { config: &short, ..context() };
             anyhow::ensure!(exec_test_action(context, &serde_json::from_value(value)?).await.is_err(), "Invalid/unsatisfied interaction succeeded");
         }
+        let main = runtime.target(&None, Duration::from_secs(30)).await?;
+        main.evaluate(r#"(() => {
+            const scroller = document.createElement('div');
+            scroller.id = 'slow-scroll';
+            scroller.style.cssText = 'height:20px;overflow:auto';
+            scroller.innerHTML = '<div style="height:400px"></div>';
+            document.body.append(scroller);
+            scroller.addEventListener('scroll', e => e.stopImmediatePropagation());
+            const realTimer = window.setTimeout.bind(window);
+            window.setTimeout = callback => realTimer(callback, 2000);
+        })()"#).await?;
+        let scroll = serde_json::from_value(json!({"scroll":"#slow-scroll","offset":{"x":0,"y":40}}))?;
+        let scroll_config = ResolvedConfig { actionability_timeout_ms: 1000, ..Default::default() };
+        exec_test_action(ActionExecutionContext {config:&scroll_config, ..context()}, &scroll).await?;
+        ensure!(main.evaluate("document.querySelector('#slow-scroll').scrollTop === 40").await?.into_value::<bool>()?,
+            "Delayed scroll notification lost or replayed the scroll");
+        main.evaluate(r#"(() => {
+            Object.defineProperty(globalThis, '__regressifyScroll', {
+                configurable: true, set() {}, get() { throw new Error('private-observation-error'); }
+            });
+        })()"#).await?;
+        exec_test_action(context(), &scroll).await?;
+        ensure!(main.evaluate("document.querySelector('#slow-scroll').scrollTop === 80").await?.into_value::<bool>()?,
+            "Failed observation lost or replayed the scroll");
+        main.evaluate("(() => { document.querySelector('#slow-scroll').scrollBy = () => { throw Error('initial scroll failed'); }; })()").await?;
+        let error = exec_test_action(context(), &scroll).await.expect_err("scroll command itself must still fail");
+        ensure!(error.to_string().contains("initial scroll failed"), "Unexpected scroll error: {error}");
         Ok(())
     }.await;
     browser.close().await?;
@@ -2430,24 +2470,6 @@ async fn action_keyboard_selection_and_navigation_work_in_frames() -> Result<()>
             .await.expect_err("select disabled by focus handler");
         ensure!(error.to_string().contains("disabled"), "Lost select readiness reason: {error}");
         let main = runtime.target(&None, Duration::from_secs(30)).await?;
-        // Model a throttled renderer with no observable scroll event. The
-        // position is applied synchronously, but a JS fallback timer runs late.
-        main.evaluate(r#"(() => {
-            const scroller = document.createElement('div');
-            scroller.id = 'slow-scroll';
-            scroller.style.cssText = 'height:20px;overflow:auto';
-            scroller.innerHTML = '<div style="height:400px"></div>';
-            document.body.append(scroller);
-            scroller.addEventListener('scroll', e => e.stopImmediatePropagation());
-            window.realTimer = window.setTimeout;
-            window.setTimeout = callback => window.realTimer(callback, 2000);
-        })()"#).await?;
-        let scroll = serde_json::from_value(serde_json::json!({"scroll":"#slow-scroll","offset":{"x":0,"y":40}}))?;
-        let scroll_config = ResolvedConfig { actionability_timeout_ms: 500, ..Default::default() };
-        exec_test_action(ActionExecutionContext {config:&scroll_config, ..context()}, &scroll).await?;
-        main.evaluate("(() => { window.setTimeout = window.realTimer; })()").await?;
-        ensure!(main.evaluate("document.querySelector('#slow-scroll').scrollTop === 40").await?.into_value::<bool>()?,
-            "Delayed scroll notification lost or replayed the scroll");
         page.evaluate(r#"(() => {
             const select = document.createElement('select');
             select.id = 'delayed-region';
