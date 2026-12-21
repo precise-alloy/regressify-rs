@@ -28,6 +28,9 @@ description: 'Use when changing GitHub Actions release matrices, Rust target bui
    Scope warm-up cancellation by ref. Assert the warm-up cache step's `id: cache`
    before normalizing IDs in parity tests; build guards depend on that ID.
 1. Desktop selections also schedule a CLI job for each supported target without duplicates. Targets are Windows x64, Linux x64 GNU, and macOS Intel/Apple silicon. Musl releases are retired; Linux ARM64 has no managed Chromium support. Do not restore these matrix rows without native TLS/toolchain and browser-runtime verification. Tagged Windows payloads build independently with static runtimes; packaging must consume both exact artifacts from the same run and stop on either failure.
+   Route only installer rows to `windows-payloads`, sharing `release` steps via
+   the YAML anchor. Omit empty matrices and guard both jobs before expansion.
+   `installer` waits for `windows-payloads`, not the unrelated native builds.
 1. Preserve `--locked`, static-runtime flags where required, archive contents (the executable plus `LICENSE` and `LICENSING.md`), executable resource versions, and immutable installer naming/hash/size contracts.
 1. Only automatic tag builds in `precise-alloy/regressify-rs` publish. Eight application/target builds and independent offline checks run in parallel; `publish` depends on all builds, checks, and Windows packaging. `deploy` depends on publication. Never bypass failures with `always()` or continue-on-error. Manual runs retain workflow artifacts only.
 1. `stage` requires 16 archives, 16 named checksum sidecars, and one `Regressify-Setup-N.N.N.N-x64.exe`; reject missing/duplicate/unexpected assets, symlinks, bad hashes, or files above the 1 GiB client limit before staging. The generated `latest.txt` is the 34th release asset, at most 16 KiB, with `archive.<filename>=<size>:<sha256>` records. Keep Python, Rust, website, and terminal script validators synchronized.

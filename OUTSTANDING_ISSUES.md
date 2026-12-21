@@ -3,7 +3,7 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
-## Release cache pressure (2026-12-21)
+## Release build time (2026-12-21)
 
 - All eight [v2.7.4 builds](https://github.com/precise-alloy/regressify-rs/actions/runs/50257225585)
   missed their Rust caches. The release caches alone occupied 5.16 GiB after
@@ -11,6 +11,10 @@ are historical evidence, not open implementation tasks.
   `master` now saves Rust caches; the standalone GUI build and MCP catalog
   restore existing check caches instead of adding independent copies. Check
   the next hosted tag for reuse; the exact cause of eviction was not recorded.
+- Resolved in source: Windows packaging waited another 12m31s for Intel macOS
+  on that run. The [release workflow](.github/workflows/tuyen-release.yml)
+  now gates packaging on the Windows payloads alone. Publication still waits
+  for all platforms. Hosted scheduling and time savings remain unverified.
 
 ## Desktop Runs layout and scrolling (2026-12-21)
 

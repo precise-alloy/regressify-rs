@@ -237,8 +237,15 @@ gh() {
             if output.exists():
                 records = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
                 self.outputs = records
-                rows = json.loads(records["matrix"])["include"]
-                self.assertEqual(records["installer"], str(any(row["installer"] for row in rows)).lower())
+                rows = []
+                for group in ("matrix", "payloads"):
+                    if group not in records:
+                        continue
+                    batch = json.loads(records[group])["include"]
+                    self.assertTrue(batch, "Skip an empty matrix before GitHub expands it")
+                    for row in batch:
+                        self.assertEqual(row["installer"], group == "payloads")
+                    rows.extend(batch)
             return result, rows
 
     def test_tag_push_builds_and_publishes_every_platform(self):
@@ -249,6 +256,8 @@ gh() {
             {(application, target) for target in TARGETS.values() for application in ("cli", "desktop")},
         )
         self.assertEqual({row["target"] for row in rows if row["installer"]}, {"x86_64-pc-windows-msvc"})
+        self.assertEqual([row["application"] for row in rows if row["installer"]], ["desktop", "cli"])
+        self.assertEqual([row["application"] for row in rows if not row["installer"]], ["desktop"] * 3 + ["cli"] * 3)
         self.assertEqual(self.outputs["publish"], "true")
         self.assertNotIn("regressify", json.dumps(rows))
 
@@ -284,15 +293,14 @@ gh() {
 
     def test_windows_installer_is_tag_gated_and_publishing_keeps_tokens_out_of_builds(self):
         job = WORKFLOW["jobs"]["installer"]
-        self.assertEqual(job["needs"], ["set-matrix", "release"])
-        self.assertEqual(job["if"], "${{ needs.set-matrix.outputs.installer == 'true' }}")
+        self.assertEqual(job["needs"], ["set-matrix", "windows-payloads"])
+        self.assertEqual(job["if"], "${{ needs.set-matrix.outputs.payloads != '' }}")
         self.assertEqual(job["runs-on"], "windows-latest")
-        self.assertEqual(WORKFLOW["jobs"]["set-matrix"]["outputs"]["installer"], "${{ steps.matrix.outputs.installer }}")
         self.assertEqual(WORKFLOW["jobs"]["set-matrix"]["outputs"]["publish"], "${{ steps.matrix.outputs.publish }}")
         self.assertEqual(WORKFLOW["env"]["RELEASE_ORIGIN"], "https://regressify.eshn.dev")
         self.assertEqual(WORKFLOW["permissions"], {"contents": "read"})
         steps = job["steps"]
-        builds = WORKFLOW["jobs"]["release"]["steps"]
+        builds = WORKFLOW["jobs"]["windows-payloads"]["steps"]
         build = next(step for step in builds if step.get("name") == "Build Windows desktop release")
         self.assertEqual(build["if"], "${{ matrix.installer && matrix.application == 'desktop' }}")
         self.assertEqual(build["env"]["REGRESSIFY_DESKTOP_VERSION"], "${{ needs.set-matrix.outputs.version }}")
@@ -304,7 +312,7 @@ gh() {
         self.assertIn("if ($LASTEXITCODE -ne 0)", cli["run"])
         self.assertEqual(cli["env"]["BINARY_GIT_HASH"], "${{ github.sha }}")
         self.assertIn("+crt-static", cli["env"]["RUSTFLAGS"])
-        self.assertNotIn("secrets.", json.dumps(WORKFLOW["jobs"]["release"]))
+        self.assertNotIn("secrets.", json.dumps(WORKFLOW["jobs"]["windows-payloads"]))
         self.assertNotIn("secrets.", json.dumps(job))
         payload = next(step for step in builds if step.get("name") == "Retain installer payload")
         self.assertEqual(payload["if"], "${{ matrix.installer }}")
@@ -343,7 +351,7 @@ gh() {
         self.assertNotIn("tuyen", json.dumps(WORKFLOW).lower().replace("tuyen-release", ""))
 
         publish = WORKFLOW["jobs"]["publish"]
-        self.assertEqual(publish["needs"], ["set-matrix", "checks", "release", "installer"])
+        self.assertEqual(publish["needs"], ["set-matrix", "checks", "release", "windows-payloads", "installer"])
         self.assertIn("needs.set-matrix.outputs.publish == 'true'", publish["if"])
         self.assertIn("github.repository == 'precise-alloy/regressify-rs'", publish["if"])
         self.assertEqual(publish["permissions"], {"contents": "write"})
@@ -415,9 +423,10 @@ gh() {
             if step is not run:
                 self.assertNotIn("secrets.", json.dumps(step))
         self.assertNotIn("PAT_TOKEN", json.dumps(WORKFLOW))
-        self.assertEqual(WORKFLOW["jobs"]["release"]["needs"], "set-matrix")
         self.assertNotIn("needs", WORKFLOW["jobs"]["checks"])
-        for job_name in ("release", "installer", "publish", "mcp-catalog", "deploy"):
+        for job_name in ("release", "windows-payloads", "installer", "publish", "mcp-catalog", "deploy"):
+            self.assertNotIn("continue-on-error", WORKFLOW["jobs"][job_name])
+            self.assertNotIn("always()", WORKFLOW["jobs"][job_name].get("if", ""))
             for step in WORKFLOW["jobs"][job_name]["steps"]:
                 self.assertNotIn("continue-on-error", step)
                 self.assertNotIn("always()", step.get("if", ""))
@@ -541,11 +550,19 @@ gh() {
         ]:
             self.assertEqual(MATRIX_STEP["env"][variable], "${{ inputs." + input_name + " }}")
         job = WORKFLOW["jobs"]["release"]
-        self.assertEqual(job["needs"], "set-matrix")
-        self.assertNotIn("timeout-minutes", job)
-        self.assertEqual(job["strategy"]["fail-fast"], "false")
-        self.assertNotIn("max-parallel", job["strategy"])
-        self.assertEqual(job["strategy"]["matrix"], "${{ fromJson(needs.set-matrix.outputs.matrix) }}")
+        outputs = WORKFLOW["jobs"]["set-matrix"]["outputs"]
+        for name, group in (("release", "matrix"), ("windows-payloads", "payloads")):
+            builder = WORKFLOW["jobs"][name]
+            self.assertEqual(outputs[group], "${{ steps.matrix.outputs." + group + " }}")
+            self.assertEqual(builder["needs"], "set-matrix")
+            self.assertEqual(builder["if"], "${{ needs.set-matrix.outputs." + group + " != '' }}")
+            self.assertEqual(builder["runs-on"], "${{ matrix.os }}")
+            self.assertNotIn("timeout-minutes", builder)
+            self.assertNotIn("secrets.", json.dumps(builder))
+            self.assertEqual(builder["strategy"]["fail-fast"], "false")
+            self.assertNotIn("max-parallel", builder["strategy"])
+            self.assertEqual(builder["strategy"]["matrix"], "${{ fromJson(needs.set-matrix.outputs." + group + ") }}")
+            self.assertEqual(builder["steps"], job["steps"])
         build = next(step for step in job["steps"] if step.get("name") == "Build artifacts")
         self.assertEqual(build["if"], "${{ !matrix.installer }}")
         self.assertEqual(build["env"]["FILE_NAME"], "${{ matrix.application == 'desktop' && 'regressify-desktop' || 'regressify' }}")
@@ -722,6 +739,8 @@ gh() {
                 payloads = [row for row in rows if row["installer"]]
                 expected = {"cli", "desktop"} if ref_type == "tag" and build != "cli" and selected else set()
                 self.assertEqual({row["application"] for row in payloads}, expected)
+                self.assertEqual("payloads" in self.outputs, bool(expected))
+                self.assertEqual("matrix" in self.outputs, not expected or selected != ["WINDOWS_X86_64"])
                 self.assertTrue(all(row["target"] == "x86_64-pc-windows-msvc" for row in payloads))
 
     def test_website_deployments_publish_environment_url(self):
