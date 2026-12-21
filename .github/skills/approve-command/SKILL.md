@@ -17,7 +17,8 @@ description: 'Use when changing regressify approve, scenario-scoped baseline pro
 1. Clear stale reference error markers only after a successful replacement. Report failed I/O as a process error, not an approved visual result.
 1. After successful image replacement, preserve its original capture-log link through `promote_capture_log`, including the capture's recorded image simplification setting; a capture without one leaves the reference unrecorded, never inheriting the replaced reference's setting. Diagnostic-link failures warn without changing image results; image-digest checks must reject stale links. Approval creates no new capture execution or capture journal; its separate command journal records promotions/skips without replacing provenance.
 1. Results approval pins one scenario and a capture key from the reviewed run. Match exact scenario metadata before deriving its viewport; promote only that viewport's reviewed captures. Preflight all selected PNGs before any promotion.
-1. Recalculate the original report scope with saved thresholds/order/metadata after viewport approval. Keep failed siblings and unapproved viewports visible; ordinary CLI/Runs approval remains separate and does not implicitly recompare.
+1. Recalculate the original report scope with saved thresholds/order/metadata after viewport approval. Keep failed siblings and unapproved viewports visible; ordinary CLI/Runs approval does not recompare the approved run.
+1. Approval from a completed partial run, by viewport or CLI/Runs, then merges its approved non-failed captures into the latest older full-suite run and recalculates that run's existing report without progress events (`merge_approved_into_full_run`). Only keys the full run already has merge; a newer scoped source is never replaced. Validate everything before writing; a merge error after promotion says references were approved. See the [retention skill](../run-retention/SKILL.md).
 
 ## Checks
 

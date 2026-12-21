@@ -31,6 +31,16 @@ description: 'Use when changing completed-run tracking, runs.json, clean command
    Raw reports persist `captureInventoryComplete`; scenario-scoped comparison is
    not full coverage. Default consumers repair partial reports on demand, while
    explicit report selection can retain them. Legacy reports omit the flag.
+1. Approval from a completed partial run merges approved captures into the latest
+   older full-suite run ([merge](../../../src/compare/report_gen.rs),
+   `merge_approved_into_full_run`): copy over the same capture keys only, carry
+   log links, update URL/threshold manifests, record the source in
+   `.merged-captures.json`, then recalculate that run's existing report. Never add
+   keys the full run lacks or replace a capture from a newer partial run. Running a
+   partial Test must not touch the full run; Activity Open Report opens the
+   executed run, and editor Open Scenario Report opens the newest run whose
+   `.report-urls.json` lists that scenario (`SavedRun::scenario_ids`), limited
+   to that scenario in Results. Leaving the Results tab drops these pins.
 1. Hold suite write ownership during capture/comparison and shared artifact
    ownership while reading. Cleanup needs exclusive artifact ownership. OS locks
    release after termination; leftover running records are not default candidates.
@@ -65,6 +75,10 @@ description: 'Use when changing completed-run tracking, runs.json, clean command
 ```sh
 cargo test --lib run_history
 cargo test --lib suite_run_completion_
+cargo test --lib scoped_
+cargo test --features gui-tests --lib activity_open_report_opens_the_finished_scoped
+cargo test --features gui-tests --lib editor_scenario_report_opens
+cargo test --features gui-tests --lib scenario_report_shows_one_scenario
 cargo test --features desktop --lib completed_run_
 cargo test --features desktop --lib run_retention_
 cargo test --features desktop --lib staging_includes_only_selected_report_dependencies

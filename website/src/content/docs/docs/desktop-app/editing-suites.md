@@ -4,7 +4,7 @@ description: Create, rename, and edit suites with the Source and Fields editors,
 sidebar:
   label: Edit suites
   order: 3
-lastUpdated: 2026-11-16
+lastUpdated: 2026-12-21
 ---
 
 :::tip
@@ -64,9 +64,10 @@ before launching Regressify.
 1. Search with **Find a setting** ② (`Ctrl+Shift+F`).
 1. Turn on **Advanced** ③ for more options, or **Overrides only** ④ for values you set.
 1. Open **Effective** ⑤ to see the final values.
-1. Click **Run Scenario Test** ⑥ or **Run Scenario Reference** ⑦ to run this scenario on all its viewports.
+1. Click **Open Scenario Report** ⑥ to review this scenario's newest result, even after you ran other scenarios.
+1. Click **Run Scenario Test** ⑦ or **Run Scenario Reference** ⑧ to run this scenario on all its viewports.
 
-![The Checkout page scenario on the Fields tab with Fields, Find a setting, Advanced, Overrides only, Effective, Run Scenario Test, and Run Scenario Reference numbered.](../../../../assets/docs/desktop/scenario-fields.png)
+![The Checkout page scenario on the Fields tab with Fields, Find a setting, Advanced, Overrides only, Effective, Open Scenario Report, Run Scenario Test, and Run Scenario Reference numbered.](../../../../assets/docs/desktop/scenario-fields.png)
 
 At least one viewport must stay selected. Number fields accept `Up` and `Down`.
 

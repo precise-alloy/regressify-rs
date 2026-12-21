@@ -538,6 +538,8 @@ pub struct SavedRun {
     pub has_report: bool,
     pub default_candidate: bool,
     pub counts: Option<crate::progress::Counts>,
+    /// Scenarios this run captured; `None` when its metadata is missing or unreadable.
+    pub scenario_ids: Option<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -624,6 +626,9 @@ impl SuiteArtifacts {
                     has_report,
                     default_candidate: record.is_none_or(|run| run.is_default_candidate()),
                     counts,
+                    scenario_ids: crate::compare::report_gen::run_scenario_ids(&entry.path())
+                        .ok()
+                        .flatten(),
                 });
             }
         }

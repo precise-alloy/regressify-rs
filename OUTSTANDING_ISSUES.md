@@ -233,6 +233,30 @@ are historical evidence, not open implementation tasks.
 - Not covered by the comparison: the blog post layout (no posts exist yet) and
   the image viewer while open. Both were converted rule by rule.
 
+## Scenario-Scoped Run Approval (2026-12-18)
+
+- Resolved: after a scenario-only Test, Activity Open Report showed the older
+  full-suite report because selecting a scenario also selects its suite, which
+  routed to the saved default. It now opens the executed run. Approving there
+  merges approved captures into the latest full-suite run and recalculates its
+  report (`scoped_` tests and `activity_open_report_opens_the_finished_scoped`).
+- Resolved: a scenario-only run became unreachable after a later run of another
+  scenario. Editor Open Scenario Report now opens the newest run that captured
+  the selected scenario and lists only that scenario; leaving the Results tab
+  returns to the full-suite reports (`editor_scenario_report_opens`,
+  `scenario_report_shows_one_scenario_until_results_is_left`).
+- Open: after a scenario-only Test, Results still follows the full-suite default
+  until Open Report is used, as documented for capture completion.
+- Open: Overview's Open Report always opens the suite report. Checked scenarios
+  can come from different scoped runs, so it has no single run to open.
+- Open: when a capture is not merged (no older full run, a key the full run lacks,
+  or a newer scoped source), its reference is still promoted but the full-suite
+  report is not recalculated, so that capture's status there can be stale until
+  the next comparison. Approval never recalculated other runs' reports.
+- Open: the merge is not crash-atomic. Images and manifests are replaced before
+  the full-suite report is recalculated; an interruption between them leaves that
+  report stale until it is compared again.
+
 ## Desktop Capture Results Refresh (2026-11-11)
 
 - Resolved: after a successful Test or Reference, Results could retain a pinned

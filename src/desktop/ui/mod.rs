@@ -415,12 +415,19 @@ impl Workbench {
                     });
                     cx.notify();
                 }
-                runs::RunEvent::ReviewSavedResults { root, targets } => {
+                runs::RunEvent::ReviewSavedResults {
+                    root,
+                    targets,
+                    scenario_id,
+                } => {
                     this.main_tab = 2;
                     let suites = this.session.suites.clone();
                     this.results.update(cx, |panel, cx| {
                         panel.set_suites(suites);
                         panel.show_saved_reports(root.clone(), targets.clone(), window, cx);
+                        if let Some(scenario_id) = scenario_id {
+                            panel.limit_to_scenario(scenario_id.clone(), cx);
+                        }
                     });
                     cx.notify();
                 }
@@ -1082,6 +1089,32 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.run_open_scope(command, None, window, cx);
+    }
+
+    /// What Open Scenario Report opens for the open suite's scenario at `scenario`.
+    /// Uses the saved catalog: the report reflects captured runs, not unsaved drafts.
+    fn scenario_report_target(&self, scenario: usize, cx: &App) -> Option<ScenarioReportTarget> {
+        let open = self.session.open.as_ref()?;
+        let suite = self
+            .session
+            .suites
+            .iter()
+            .find(|suite| suite.entry.path == open.entry.path)?;
+        let id = suite.scenarios.get(scenario)?.id.clone();
+        let run = self.runs.read(cx).scenario_run(&suite.name, &id)?;
+        let when = chrono::DateTime::<chrono::Local>::from(run.modified).format("%Y-%m-%d %H:%M");
+        let tooltip = if run.scenario_ids.is_none() {
+            format!("Open the full-suite report of {when}")
+        } else if run.default_candidate {
+            format!("Show this scenario from the full-suite run of {when}")
+        } else {
+            format!("Show this scenario from run {} of {when}", run.run_id)
+        };
+        Some(ScenarioReportTarget {
+            suite: suite.name.clone(),
+            scenario_id: id,
+            tooltip,
+        })
     }
 
     fn run_scenario(
@@ -2851,32 +2884,63 @@ impl Workbench {
                                             .text_color(cx.theme().muted_foreground)
                                             .child(summary),
                                     )
-                                    .when(available, |row| {
-                                        row.child(
-                                            Button::new("suite-open-report")
-                                                .icon(gpui_kit::assets::IconName::Images)
-                                                .label("Open Report")
-                                                .disabled(self.busy)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.runs.update(cx, |panel, cx| {
-                                                        panel.open_saved_reports(
-                                                            vec![name.clone()],
-                                                            cx,
-                                                        )
-                                                    })
-                                                })),
-                                        )
-                                    }),
+                                    // With a scenario selected, its own report action replaces
+                                    // the suite's so one label never opens two different runs.
+                                    .when(
+                                        available && self.session.selection.scenario().is_none(),
+                                        |row| {
+                                            row.child(
+                                                Button::new("suite-open-report")
+                                                    .icon(gpui_kit::assets::IconName::Images)
+                                                    .label("Open Report")
+                                                    .disabled(self.busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.runs.update(cx, |panel, cx| {
+                                                                panel.open_saved_reports(
+                                                                    vec![name.clone()],
+                                                                    cx,
+                                                                )
+                                                            })
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    ),
                             )
                         },
                     )
                     .when_some(self.session.selection.scenario(), |heading, scenario| {
+                        let report = self.scenario_report_target(scenario, cx);
                         heading.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
                                 .gap_2()
+                                .when_some(report, |row, target| {
+                                    let ScenarioReportTarget {
+                                        suite,
+                                        scenario_id,
+                                        tooltip,
+                                    } = target;
+                                    row.child(
+                                        Button::new("scenario-open-report")
+                                            .icon(gpui_kit::assets::IconName::Images)
+                                            .label("Open Scenario Report")
+                                            .tooltip(tooltip)
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.runs.update(cx, |panel, cx| {
+                                                    panel.open_scenario_report(
+                                                        &suite,
+                                                        &scenario_id,
+                                                        cx,
+                                                    )
+                                                })
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("scenario-run-test")
                                         .primary()
@@ -3194,6 +3258,13 @@ impl Workbench {
         }
         cx.notify();
     }
+}
+
+/// The run Open Scenario Report opens for the editor's selected scenario.
+struct ScenarioReportTarget {
+    suite: String,
+    scenario_id: String,
+    tooltip: String,
 }
 
 impl Render for Workbench {

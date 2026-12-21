@@ -6311,6 +6311,13 @@ async fn selecting_suite_discovers_baseline_and_opens_saved_report_without_runni
         .join(".regressify/ui-test/bitmaps_test/existing-run/report.json");
     let before = std::fs::read(&report_path).unwrap();
     let (handle, view) = editor(cx, directory.path());
+    // The suite's report action shows while the suite, not a scenario, is selected.
+    cx.update(|cx| {
+        view.update(cx, |this, cx| {
+            this.session.selection = Selection::Root;
+            cx.notify();
+        })
+    });
     cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
         window.try_find("suite-open-report").is_some()
     })
