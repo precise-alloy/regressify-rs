@@ -1496,9 +1496,8 @@ mod tests {
                 for dark in [false, true] {
                     super::super::super::design::apply_theme(dark, Some(window), cx);
                     window.render_frame(cx);
-                    let scope = window.find("run-scope");
-                    assert!(scope.label().unwrap().len() > 100);
-                    assert!(scope.bounds().size.height <= px(24.));
+                    assert!(window.try_find("run-scope").is_none());
+                    assert!(window.try_find("refresh-run-artifacts").is_none());
                     let band = window.find("deployment-progress").bounds();
                     assert!(band.size.width > px(400.));
                     assert!(band.origin.x + band.size.width <= px(width));

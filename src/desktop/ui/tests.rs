@@ -6837,7 +6837,7 @@ async fn scenario_row_selection_keeps_drafts_and_scopes_reference_to_selected_sc
     cx.update_window(handle.into(), |_, window, cx| {
         assert!(
             window
-                .find("run-scope")
+                .find("run-confirm-scenarios")
                 .label()
                 .unwrap()
                 .starts_with("Scenarios: ui-test /")
@@ -7610,7 +7610,7 @@ fn scenario_checklists_select_only_checked_scenarios_and_request_reference_direc
         window.click("scenario-ref-ui-test:checkout", cx);
         assert!(window.find("run-confirm").visible());
         assert_eq!(
-            window.find("run-scope").label(),
+            window.find("run-confirm-scenarios").label(),
             Some("Scenarios: ui-test / Checkout")
         );
         assert_eq!(
@@ -12474,7 +12474,7 @@ fn panel_tabs_align_with_content_at_both_window_sizes(cx: &mut TestAppContext) {
                 window.within("workbench-tabs").click(1_usize, cx);
                 assert_eq!(
                     window.within("run-tabs").find(0_usize).bounds().left(),
-                    window.find("run-scope").bounds().left(),
+                    window.find("run-test").bounds().left(),
                     "Run tabs must align with the command controls"
                 );
                 window.within("workbench-tabs").click(2_usize, cx);
@@ -13918,7 +13918,10 @@ async fn suite_commands_request_execution_directly_and_keep_editor_state(cx: &mu
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).main_tab, 1);
         assert!(window.find("run-test").visible());
-        assert_eq!(window.find("run-scope").label(), Some("Suites: ui-test"));
+        assert_eq!(
+            window.find("run-confirm-suites").label(),
+            Some("Suites: ui-test")
+        );
         assert_eq!(window.find("run-confirm").label(), Some("Run Reference"));
         window.click("run-confirm-cancel", cx);
         window.within("run-tabs").click(2_usize, cx);

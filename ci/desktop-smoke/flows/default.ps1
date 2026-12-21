@@ -377,8 +377,10 @@ function Test-DefaultFlows {
     Invoke-Control 'Runs'
     Invoke-Control 'Suites'
     Invoke-Control 'Select all'
+    Wait-Control 'Refresh saved captures' | Out-Null
     Capture-Window 'suite-selection'
     Invoke-Control 'Run settings'
+    if ($null -ne (Find-Control 'Refresh saved captures')) { throw 'Run settings must not show the Suites inventory.' }
     Wait-Control 'Run Test' | Out-Null
     Capture-Window 'run-settings'
     Select-Theme 'Dark'
@@ -438,7 +440,8 @@ function Test-DefaultFlows {
             ForEach-Object { @{ Path = $_.FullName; Hash = (Get-FileHash $_.FullName).Hash } })
         Invoke-Control 'Run Test: Checkout'
         Wait-Control 'Capturing scenarios' | Out-Null
-        Wait-Control 'Scenarios: smoke / Checkout' | Out-Null
+        Wait-Control 'View log: Checkout (phone)' | Out-Null
+        if ($null -ne (Find-Control 'Refresh saved captures')) { throw 'Activity must not show the Suites inventory.' }
         Capture-Window 'scenario-only-running'
         Wait-Control 'Completed' | Out-Null
         Wait-Control 'Passed: 1' | Out-Null
