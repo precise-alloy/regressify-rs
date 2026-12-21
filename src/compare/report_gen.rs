@@ -2116,8 +2116,18 @@ fn merge_approved_captures(
     };
     let source_dir = tests_dir.join(&source.id);
     let target_dir = tests_dir.join(&target.id);
-    crate::run_history::require_real_directory(&source_dir)?;
-    crate::run_history::require_real_directory(&target_dir)?;
+    // The recalculation writes the run's report and `html_report/config.js`; like viewport
+    // approval, refuse linked directories so those writes stay inside the suite. A missing
+    // `html_report` is created as a real directory.
+    for directory in [suite_dir, &tests_dir, &source_dir, &target_dir] {
+        crate::run_history::require_real_directory(directory)?;
+    }
+    let html = suite_dir.join("html_report");
+    match fs::symlink_metadata(&html) {
+        Ok(_) => crate::run_history::require_real_directory(&html)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let (Some(source_urls), Some(mut target_urls)) = (
         read_report_urls(&source_dir)?,
         read_report_urls(&target_dir)?,
@@ -3306,6 +3316,50 @@ mod tests {
             run_scenario_ids(run).unwrap(),
             Some(BTreeSet::from(["home".to_string()]))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_cli_approval_refuses_a_linked_html_report_before_merging() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        let outside = directory.path().join("outside-html");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("config.js"), b"keep").unwrap();
+        fs::remove_dir_all(suite.join("html_report")).unwrap();
+        std::os::unix::fs::symlink(&outside, suite.join("html_report")).unwrap();
+
+        let error = approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()])
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("real directory"), "{error:#}");
+        assert_eq!(fs::read(outside.join("config.js")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+    }
+
+    #[test]
+    fn scoped_approval_merges_when_html_report_is_absent() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        fs::remove_dir_all(suite.join("html_report")).unwrap();
+
+        approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).unwrap();
+
+        assert_eq!(
+            fs::read(suite.join("bitmaps_test/full/home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert!(suite.join("html_report/config.js").is_file());
     }
 
     #[test]

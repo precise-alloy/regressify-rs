@@ -254,6 +254,11 @@ are historical evidence, not open implementation tasks.
   inventory, and its threshold manifests before writing (`scoped_approval_rejects_`).
   URL-only manifests from before `scenarioId` count as legacy metadata, so those
   runs open unfiltered (`run_scenario_ids_treat_url_only_manifests_as_legacy`).
+  The merge refuses linked suite, run, and `html_report` directories before
+  writing, as viewport approval does (`scoped_cli_approval_refuses_a_linked_html_report_before_merging`).
+- Open (pre-existing): CLI `compare` and the comparison inside `test`
+  (`StagedSuiteComparison`) write `html_report/config.js` without refusing a
+  linked `html_report`; only on-demand report generation and approvals check it.
 - Declined (PR review, rare): CLI approval of a `--skip-compare` scoped run keeps
   the full report's previous pair metadata for merged captures; a run compared
   for only some captured scenarios can show an empty scenario-filtered list.
