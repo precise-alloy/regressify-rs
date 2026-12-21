@@ -252,6 +252,8 @@ are historical evidence, not open implementation tasks.
   (`editor_scenario_report_follows_the_draft_scenario_after_an_unsaved_reorder`).
   The merge also validates the full-suite report's rows, its capture/manifest
   inventory, and its threshold manifests before writing (`scoped_approval_rejects_`).
+  URL-only manifests from before `scenarioId` count as legacy metadata, so those
+  runs open unfiltered (`run_scenario_ids_treat_url_only_manifests_as_legacy`).
 - Declined (PR review, rare): CLI approval of a `--skip-compare` scoped run keeps
   the full report's previous pair metadata for merged captures; a run compared
   for only some captured scenarios can show an empty scenario-filtered list.

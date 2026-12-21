@@ -324,17 +324,20 @@ fn read_report_urls(tests_dir: &Path) -> Result<Option<BTreeMap<String, ReportPa
 }
 
 /// Scenario IDs a capture run recorded, from its URL manifest. `None` for runs that
-/// predate scenario metadata.
+/// predate scenario metadata: no manifest, or a URL-only manifest written before
+/// `scenarioId` existed. An empty set would wrongly claim the run captured no scenario.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn run_scenario_ids(
     run_dir: &Path,
 ) -> Result<Option<std::collections::BTreeSet<String>>> {
-    Ok(read_report_urls(run_dir)?.map(|captures| {
-        captures
-            .into_values()
-            .filter_map(|urls| urls.scenario_id)
-            .collect()
-    }))
+    Ok(read_report_urls(run_dir)?
+        .map(|captures| {
+            captures
+                .into_values()
+                .filter_map(|urls| urls.scenario_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .filter(|ids| !ids.is_empty()))
 }
 
 fn screenshot_prefix(file_name: &str) -> &str {
@@ -3280,6 +3283,29 @@ mod tests {
         );
         assert_eq!(fs::read(full.join(REPORT_URLS_FILE)).unwrap(), urls_before);
         assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    #[test]
+    fn run_scenario_ids_treat_url_only_manifests_as_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let run = directory.path();
+        assert_eq!(run_scenario_ids(run).unwrap(), None, "no manifest");
+        // Written before `scenarioId` was recorded.
+        fs::write(
+            run.join(REPORT_URLS_FILE),
+            r#"{"version":1,"captures":{"home_desktop__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(run_scenario_ids(run).unwrap(), None, "URL-only manifest");
+        fs::write(
+            run.join(REPORT_URLS_FILE),
+            r#"{"version":1,"captures":{"home_desktop__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com","scenarioId":"home"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_scenario_ids(run).unwrap(),
+            Some(BTreeSet::from(["home".to_string()]))
+        );
     }
 
     #[test]

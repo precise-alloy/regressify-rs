@@ -3779,6 +3779,12 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
         }
+        // A URL manifest written before `scenarioId` existed is legacy metadata too.
+        std::fs::write(
+            output.join("bitmaps_test/legacy-run/.report-urls.json"),
+            r#"{"version":1,"captures":{"home__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com"}}}"#,
+        )
+        .unwrap();
         let (handle, view) = super::super::tests::editor(cx, directory.path());
         let reviews = Rc::new(RefCell::new(Vec::new()));
         let received = reviews.clone();
