@@ -3,6 +3,14 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Desktop Runs layout (2026-12-21)
+
+- Resolved: [Runs](src/desktop/ui/runs.rs) repeated every selected suite's
+  inventory in a wrapping header above all tabs. Selection and refresh now sit
+  inside the scrolling Suites checklist with the existing per-suite counts.
+  `runs_large_selection_keeps_details_inside_suites` covers a live 24-suite
+  selection at the minimum window size.
+
 ## Browser action reliability (2026-12-18)
 
 - Resolved: [actionability](src/test/actionability.rs) checked stability before

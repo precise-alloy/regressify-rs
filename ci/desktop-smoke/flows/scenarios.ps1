@@ -4,6 +4,7 @@ function Test-ScenarioFlows {
     Capture-Window 'scenario-editor'
     Invoke-Control 'Run Suite Reference'
     Wait-Control 'Run confirmation' | Out-Null
+    Wait-Control 'Suites: smoke' | Out-Null
     Invoke-Control 'Run Reference' -Within 'Run confirmation'
     Wait-Control 'Capturing scenarios' | Out-Null
     Wait-Control 'Completed' | Out-Null
@@ -18,6 +19,7 @@ function Test-ScenarioFlows {
     Invoke-Control 'Select all'
     Invoke-Control 'Checkout'
     Invoke-Control 'Runs'
+    Invoke-Control 'Suites'
     Wait-Control 'Scenarios: smoke / Checkout' | Out-Null
     Invoke-Control 'smoke (1/2 scenarios)'
     Capture-Window 'scenario-selection'
@@ -30,7 +32,8 @@ function Test-ScenarioFlows {
     [RegressifySmokeNative]::SetWindowPos($script:window, [IntPtr]::Zero, $screen.Left + 20, $screen.Top + 20, [Math]::Min(1600, $screen.Width - 40), [Math]::Min(1000, $screen.Height - 40), 0x0040) | Out-Null
     Invoke-Control 'Run Test'
     Wait-Control 'Capturing scenarios' | Out-Null
-    Wait-Control 'Scenarios: smoke / Checkout' | Out-Null
+    Wait-Control 'View log: Checkout (desktop)' | Out-Null
+    if ($null -ne (Find-Control 'Scenarios: smoke / Checkout')) { throw 'Activity must not show the Suites selection summary.' }
     Capture-Window 'scenario-only-running'
     Invoke-Control 'View log: Checkout (desktop)'
     Wait-SourceText 'Scenario=8ac900fea19642cc0000' 'Scenario run log'
@@ -53,6 +56,7 @@ function Test-ScenarioFlows {
     Capture-Window 'scenario-log-dark-compact'
     Invoke-Control 'Back to Activity'
     Wait-Control 'Passed: 1' | Out-Null
+    if ($null -ne (Find-Control 'Refresh saved captures')) { throw 'Completed Activity must not show the Suites inventory.' }
     Capture-Window 'scenario-completed-dark-compact'
     $reportHashes = @($reports | ForEach-Object { @{ Path = $_.FullName; Hash = (Get-FileHash $_.FullName).Hash } })
     $process.CloseMainWindow() | Out-Null
@@ -60,7 +64,9 @@ function Test-ScenarioFlows {
     Start-Fixture
     Invoke-Control 'Runs'
     Wait-Control 'Last run: Run Test' | Out-Null
+    Invoke-Control 'Suites'
     Wait-Control 'Scenarios: smoke / Checkout' | Out-Null
+    Invoke-Control 'Activity'
     Wait-Control 'Passed: 1' | Out-Null
     Wait-Control 'Failed: 0' | Out-Null
     Wait-Control 'Completed' | Out-Null

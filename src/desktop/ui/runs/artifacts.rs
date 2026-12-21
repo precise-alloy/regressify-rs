@@ -342,49 +342,6 @@ impl RunPanel {
     pub(in crate::desktop::ui) fn can_test_selection(&self) -> bool {
         self.can_request(RunCommand::Test)
     }
-
-    pub(super) fn render_artifact_status(&self, cx: &mut Context<Self>) -> AnyElement {
-        let summary = if self.selection.is_empty() {
-            "Select a suite".into()
-        } else {
-            self.selected_names()
-                .iter()
-                .map(|name| format!("{name}: {}", self.artifact_summary(name)))
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
-        div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .id("artifact-status")
-                    .role(Role::Status)
-                    .aria_label(summary.clone())
-                    .test_support()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(summary),
-            )
-            .child(
-                Button::new("refresh-run-artifacts")
-                    .ghost()
-                    .icon(gpui_kit::assets::IconName::RefreshCw)
-                    .tooltip("Refresh references and saved test runs")
-                    .accessibility_label("Refresh saved captures")
-                    .disabled(self.disabled || self.running() || self.root.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_artifacts(cx))),
-            )
-            .into_any_element()
-    }
 }
 
 /// The target the site scan should show, refreshed from its saved settings: the one it follows

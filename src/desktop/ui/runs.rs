@@ -848,11 +848,9 @@ impl RunPanel {
     }
 
     fn scope_label(&self) -> String {
-        if !self.command.supports_suites() {
-            "Workspace command".into()
-        } else if self.selection.is_empty() {
+        if self.selection.is_empty() {
             "No suites selected".into()
-        } else if self.command.supports_scenarios() && self.selection.has_scenario_selection() {
+        } else if self.selection.has_scenario_selection() {
             let labels = self
                 .suites
                 .iter()
@@ -877,6 +875,62 @@ impl RunPanel {
             )
         }
     }
+
+    fn confirmation_scope(&self, intent: &RunIntent) -> impl IntoElement {
+        let line = |id: &'static str, label: &str, names: Vec<String>| {
+            let text = match names.len() {
+                0 => "Workspace images".to_owned(),
+                1 => format!("{label}: {}", names[0]),
+                count => format!("{label} ({count}): {}", names.join(", ")),
+            };
+            div()
+                .id(id)
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .test_support()
+                .text_sm()
+                .truncate()
+                .child(text.clone())
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                })
+        };
+        let suite = |name: &str| self.suites.iter().find(|suite| suite.name == name);
+        let names = intent
+            .suite_names
+            .iter()
+            .filter(|_| intent.request.command.supports_suites())
+            .map(|name| match suite(name) {
+                Some(entry) if entry.label() != name => format!("{} ({name})", entry.label()),
+                _ => name.clone(),
+            })
+            .collect();
+        let filters = &intent.request.options.scenarios;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(line("run-confirm-suites", "Suites", names))
+            .when(!filters.is_empty(), |column| {
+                let labels = filters
+                    .iter()
+                    .map(|filter| {
+                        let entry = suite(&filter.suite);
+                        let label = entry
+                            .and_then(|suite| {
+                                suite.scenarios.iter().find(|s| s.id == filter.scenario)
+                            })
+                            .map_or(&filter.scenario, |s| &s.label);
+                        format!(
+                            "{} / {label}",
+                            entry.map_or(filter.suite.as_str(), SuiteSummary::label)
+                        )
+                    })
+                    .collect();
+                column.child(line("run-confirm-scenarios", "Scenarios", labels))
+            })
+    }
+
     pub(super) fn report_approval_intent(
         &self,
         report: &super::reports::ReportApproval,
@@ -1459,6 +1513,8 @@ impl RunPanel {
 impl RunPanel {
     fn render_selection(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = self.disabled || self.running();
+        let scope = self.scope_label();
+        let selected = self.selected_scenario_count();
         let all_selected = !self.selection.is_empty()
             && self
                 .suites
@@ -1492,11 +1548,39 @@ impl RunPanel {
                 div()
                     .flex()
                     .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("run-scope")
+                            .role(Role::Status)
+                            .aria_label(scope.clone())
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(scope),
+                    )
+                    .child(
+                        Button::new("refresh-run-artifacts")
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::RefreshCw)
+                            .tooltip("Refresh references and saved test runs")
+                            .accessibility_label("Refresh saved captures")
+                            .disabled(disabled || self.root.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_artifacts(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .justify_between()
                     .child(format!(
                         "{} {} in {} {} selected",
-                        self.selected_scenario_count(),
-                        if self.selected_scenario_count() == 1 {
+                        selected,
+                        if selected == 1 {
                             "scenario"
                         } else {
                             "scenarios"
@@ -1747,9 +1831,12 @@ impl Render for RunPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
         let focus = self.focus.clone();
-        let scope = self.scope_label();
-        let site_url = self.selected_site_url().filter(|_| !running);
-        let can_open_report = self.can_open_report();
+        let site_url = if running {
+            None
+        } else {
+            self.selected_site_url()
+        };
+        let can_open_report = !running && self.can_open_report();
         let content = match self.tab {
             0 => self.render_activity(cx),
             1 => div()
@@ -1910,28 +1997,8 @@ impl Render for RunPanel {
                                         },
                                     ),
                                 )
-                            })
-                            .content(
-                                div()
-                                    .id("run-scope")
-                                    .role(Role::Status)
-                                    .aria_label(scope.clone())
-                                    .test_support()
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(scope),
-                            ),
+                            }),
                     )),
-            )
-            .when(
-                self.manager
-                    .request
-                    .as_ref()
-                    .is_none_or(|request| request.command != RunCommand::Deploy),
-                |panel| panel.child(self.render_artifact_status(cx)),
             )
             .when_some(
                 self.pending_request.as_ref().filter(|_| self.confirmation),
@@ -1961,13 +2028,7 @@ impl Render for RunPanel {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(intent.request.command.confirmation_message()),
                                     )
-                                    .child(div().text_sm().child(
-                                        if intent.request.command.supports_suites() {
-                                            format!("Suites: {}", intent.suite_names.join(", "))
-                                        } else {
-                                            "Workspace images".into()
-                                        },
-                                    ))
+                                    .child(self.confirmation_scope(intent))
                                     .child(
                                         div()
                                             .text_xs()
@@ -2110,7 +2171,6 @@ mod tests {
                         "run-compare",
                         "more-run-actions",
                         "cancel-command",
-                        "refresh-run-artifacts",
                         "activity-select-suites",
                     ] {
                         let control = window.find(id);
@@ -2126,7 +2186,14 @@ mod tests {
                             "{id}: {bounds:?}"
                         );
                     }
+                    assert!(window.try_find("run-scope").is_none());
+                    assert!(window.try_find("refresh-run-artifacts").is_none());
                     window.within("run-tabs").click(1_usize, cx);
+                    assert_eq!(window.find("run-scope").label(), Some("Suites: ui-test"));
+                    assert!(window.find("refresh-run-artifacts").visible());
+                    assert!(
+                        window.find("refresh-run-artifacts").bounds().size.height >= normal_height
+                    );
                     let scenario = runs.read(cx).suites[0].scenarios[0].id.clone();
                     let scenario_check =
                         SharedString::from(format!("scenario-check-ui-test:{scenario}"));
@@ -2153,6 +2220,8 @@ mod tests {
                     window.click(scenario_check, cx);
                     assert!(runs.read(cx).scenario_selected("ui-test", &scenario));
                     window.within("run-tabs").click(2_usize, cx);
+                    assert!(window.try_find("run-scope").is_none());
+                    assert!(window.try_find("refresh-run-artifacts").is_none());
                     let fields = runs
                         .read(cx)
                         .bindings
@@ -2224,6 +2293,85 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn runs_large_selection_keeps_details_inside_suites(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (handle, view) =
+            super::super::tests::editor_at_size(cx, directory.path(), size(px(1000.), px(640.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.main_tab = 1;
+                this.runs.update(cx, |panel, cx| {
+                    let suite = panel.suites[0].clone();
+                    panel.suites = (0..24)
+                        .map(|i| {
+                            let mut suite = suite.clone();
+                            suite.name = format!("long-running-suite-{i}");
+                            suite.output_id = suite.name.clone();
+                            suite
+                        })
+                        .collect();
+                    panel.select_all(true, cx);
+                    (panel.manager, _) = crate::desktop::runner::tests::polling_fixture();
+                    panel.manager.request = Some(RunRequest {
+                        root: directory.path().to_path_buf(),
+                        command: RunCommand::Test,
+                        options: RunOptions::default(),
+                    });
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            for tab in [0_usize, 2, 3, 1] {
+                window.within("run-tabs").click(tab, cx);
+                assert!(window.try_find("artifact-status").is_none());
+                let toolbar = window.find("run-toolbar").bounds();
+                let activity = window.within("run-tabs").find(0_usize).bounds();
+                assert!(
+                    (activity.top() - toolbar.bottom()).abs() < px(4.),
+                    "tab {tab}: {activity:?} after {toolbar:?}"
+                );
+                if tab == 1 {
+                    let scope = window.find("run-scope");
+                    assert!(scope.label().unwrap().contains("long-running-suite-23"));
+                    assert!(scope.bounds().size.height <= px(24.));
+                    let refresh = window.find("refresh-run-artifacts").bounds();
+                    assert!(scope.bounds().right() <= refresh.left());
+                    assert!(refresh.right() <= toolbar.right());
+                    assert!(window.find("suite-expand-long-running-suite-0").visible());
+                } else {
+                    assert!(window.try_find("run-scope").is_none());
+                    assert!(window.try_find("refresh-run-artifacts").is_none());
+                }
+            }
+            view.read(cx).runs.clone().update(cx, |panel, cx| {
+                panel.manager = Default::default();
+                panel.manager.outcome = Some(RunOutcome::Completed);
+                panel.suites[0].display_name = Some("Storefront".into());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.within("run-tabs").click(0_usize, cx);
+            assert!(window.try_find("run-scope").is_none());
+            assert!(window.try_find("refresh-run-artifacts").is_none());
+            window.click("run-reference", cx);
+            let suites = window.find("run-confirm-suites");
+            assert!(
+                suites
+                    .label()
+                    .unwrap()
+                    .starts_with("Suites (24): Storefront (long-running-suite-0)")
+            );
+            assert!(suites.label().unwrap().contains("long-running-suite-23"));
+            assert!(suites.bounds().size.height <= px(24.));
+            assert!(window.find("run-confirmation").bounds().size.height < px(150.));
+            assert!(window.find("run-confirm").visible());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -3402,6 +3550,7 @@ mod tests {
         std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
         lodepng::encode32_file(&reference, &[255_u8; 4], 1, 1).unwrap();
         cx.update_window(handle.into(), |_, window, cx| {
+            window.within("run-tabs").click(1_usize, cx);
             window.click("refresh-run-artifacts", cx);
         })
         .unwrap();

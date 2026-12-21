@@ -4,7 +4,7 @@ description: Capture references, run visual tests, choose run settings, and foll
 sidebar:
   label: Run tests
   order: 5
-lastUpdated: 2026-11-16
+lastUpdated: 2026-12-21
 ---
 
 :::tip
@@ -34,6 +34,9 @@ Press `Ctrl+2` for **Runs**.
 **Run Test** needs at least one successful reference per selected suite. With nothing selected, suite commands are
 disabled; the app never quietly runs everything. **Run Reference**, **Approve Results**, and **Optimize Images** always
 ask first.
+
+Open **Suites** to check the selection and see reference and saved run counts under each suite.
+Use **Refresh saved captures** there if you changed files outside the app.
 
 To narrow a run, click scenarios in the navigator (`Ctrl`/`Shift` for several), or use a scenario row's **Run Test**
 play button. The editor has **Run Suite Test** and **Run Suite Reference**. With unsaved edits you choose **Save and

@@ -1033,8 +1033,8 @@ stage, and elapsed time. Deployment activity replaces scenario counters with
 deployment-specific feedback. Completion, failure, and cancellation have distinct
 status icons and colors; View Log remains available, and successful deployments
 offer Open Site.
-The suite summary stays on one line, with an ellipsis for overflow, and deployment
-activity omits the reference/capture statistics row. Its read-only log editor
+Deployment Activity leaves suite selection and capture counts on the Suites tab.
+Its read-only log editor
 fills the remaining container height and retains the full bounded run log, just
 like the Log tab. Select text to copy it, or use **Copy deployment log** for all
 retained text. Snapshot generation logs suite loading, capture preview resizing,
@@ -1988,9 +1988,11 @@ the existing guarded action. Disabled commands remain unavailable.
 
 Opening or selecting a suite automatically discovers its reference images and
 saved test runs in the active output folder, using the suite's output ID. The
-editor, Overview, and Runs show the detected counts. Discovery runs in the
+editor, Overview, and **Runs > Suites** show the detected counts. The Suites tab
+shows the selection summary above the checklist and counts under each suite,
+leaving Activity, Run settings, and Log clear. Discovery runs in the
 background and refreshes after commands, workspace refreshes, and output-folder
-or environment changes. Refresh saved captures also checks changes made outside
+or environment changes. **Refresh saved captures** on Suites checks changes made outside
 the app. Results from an older workspace or output-folder scan cannot replace
 the current inventory.
 
