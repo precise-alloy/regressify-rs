@@ -1,5 +1,70 @@
 use super::*;
 use crate::progress::{Counts, Status};
+use gpui_kit::component::tag::{Tag, TagVariant};
+
+const ROW_HEIGHT_HINT: f32 = 50.;
+
+enum ActivityRow {
+    Summary,
+    Suite {
+        id: String,
+        label: String,
+        counts: Counts,
+        status: Status,
+        expanded: bool,
+    },
+    Job(usize),
+    Ready(usize, usize),
+}
+
+impl ActivityRow {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Summary, Self::Summary) => true,
+            (Self::Suite { id: a, .. }, Self::Suite { id: b, .. }) => a == b,
+            (Self::Job(a), Self::Job(b)) => a == b,
+            (Self::Ready(a, i), Self::Ready(b, j)) => a == b && i == j,
+            _ => false,
+        }
+    }
+}
+
+pub(super) struct ActivityList {
+    state: gpui_kit::ListState,
+    rows: Vec<ActivityRow>,
+    live_revision: Option<u64>,
+}
+
+impl Default for ActivityList {
+    fn default() -> Self {
+        Self {
+            state: gpui_kit::ListState::new(0, ListAlignment::Top, px(100.)),
+            rows: Vec::new(),
+            live_revision: None,
+        }
+    }
+}
+
+impl ActivityList {
+    fn update(&mut self, rows: Vec<ActivityRow>) {
+        if rows.len() != self.rows.len()
+            || !rows.iter().zip(&self.rows).all(|(a, b)| a.same_target(b))
+        {
+            // Late jobs and newly failed suites can insert rows above the viewport.
+            let mut top = self.state.logical_scroll_top();
+            let anchor = self.rows.get(top.item_ix);
+            self.state
+                .reset_with_uniform_height(rows.len(), px(ROW_HEIGHT_HINT));
+            if let Some(anchor) = anchor
+                && let Some(index) = rows.iter().position(|row| row.same_target(anchor))
+            {
+                top.item_ix = index;
+                self.state.scroll_to(top);
+            }
+        }
+        self.rows = rows;
+    }
+}
 
 pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
     match status {
@@ -57,13 +122,7 @@ impl RunPanel {
         self.collapsed.contains(suite)
     }
 
-    fn outcome_heading(&self) -> String {
-        let comparisons = self.manager.progress.comparison_counts(None);
-        let counts = if comparisons.total > 0 {
-            comparisons
-        } else {
-            self.manager.progress.counts(None)
-        };
+    fn outcome_heading(&self, counts: Counts) -> String {
         match &self.manager.outcome {
             Some(RunOutcome::Cancelled) => "Run stopped".into(),
             Some(RunOutcome::Failed(_)) => "Command failed".into(),
@@ -99,7 +158,7 @@ impl RunPanel {
         }
     }
 
-    pub(super) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_activity(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(request) = self
             .manager
             .request
@@ -108,6 +167,117 @@ impl RunPanel {
         {
             return self.render_deployment_activity(request, cx);
         }
+        // Catalog and selection are locked during execution. A scroll or elapsed-time
+        // tick can reuse the row index; visible durations still read the current clock.
+        let revision = self.running().then(|| self.manager.progress.revision());
+        if revision.is_none() || self.activity.live_revision != revision {
+            self.activity.update(self.activity_rows());
+            self.activity.live_revision = revision;
+        }
+        let state = self.activity.state.clone();
+        let width = state.viewport_bounds().size.width;
+        let list = gpui_kit::list(
+            state.clone(),
+            cx.processor(|this, index, _, cx| this.render_activity_row(index, cx)),
+        )
+        .size_full();
+        div()
+            .id("activity-scroll")
+            .test_support()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .size_full()
+                    .child(list)
+                    .on_children_prepainted(move |_, _, _| {
+                        // GPUI discards even the estimated heights on first layout and resize.
+                        // Restore hints for unseen rows so the thumb spans the full run.
+                        if state.viewport_bounds().size.width != width {
+                            state.clone().with_uniform_item_height(px(ROW_HEIGHT_HINT));
+                        }
+                    }),
+            )
+            .vertical_scrollbar(&self.activity.state)
+            .into_any_element()
+    }
+
+    fn activity_rows(&self) -> Vec<ActivityRow> {
+        let progress = &self.manager.progress;
+        let mut rows = vec![ActivityRow::Summary];
+        if self.manager.request.is_some() || !progress.scenarios.is_empty() {
+            // Jobs from concurrent suites interleave. Group in job order once, not per suite.
+            let mut groups = BTreeMap::<&str, (Counts, Vec<usize>)>::new();
+            for (id, scenario) in &progress.scenarios {
+                let (counts, jobs) = groups.entry(&scenario.job.suite_id).or_default();
+                counts.record(scenario.status);
+                if !self.failed_only || scenario.status == Status::Failed {
+                    jobs.push(*id);
+                }
+            }
+            for suite in progress.suites.values() {
+                let (counts, jobs) = groups.remove(suite.id.as_str()).unwrap_or_default();
+                if self.failed_only && counts.failed == 0 {
+                    continue;
+                }
+                let expanded = counts.failed > 0 || !self.collapsed.contains(&suite.id);
+                let label = self
+                    .suites
+                    .iter()
+                    .find(|s| s.output_id == suite.id)
+                    .map_or(suite.name.as_str(), SuiteSummary::label);
+                rows.push(ActivityRow::Suite {
+                    id: suite.id.clone(),
+                    label: label.to_owned(),
+                    counts,
+                    status: suite_status(counts, suite.finished || progress.finished),
+                    expanded,
+                });
+                if expanded {
+                    rows.extend(jobs.into_iter().map(ActivityRow::Job));
+                }
+            }
+        } else {
+            for (i, suite) in self.suites.iter().enumerate() {
+                if !self.selection.contains(&suite.name) {
+                    continue;
+                }
+                let expanded = !self.collapsed.contains(&suite.output_id);
+                let total = self.selection.scenario_count(suite);
+                rows.push(ActivityRow::Suite {
+                    id: suite.output_id.clone(),
+                    label: suite.label().to_owned(),
+                    counts: Counts {
+                        total,
+                        queued: total,
+                        ..Default::default()
+                    },
+                    status: Status::Queued,
+                    expanded,
+                });
+                if expanded {
+                    for (j, scenario) in suite.scenarios.iter().enumerate() {
+                        if self.scenario_selected(&suite.name, &scenario.id) {
+                            rows.push(ActivityRow::Ready(i, j));
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        if self.running() {
+            self.started
+                .map_or(0, |started| started.elapsed().as_millis() as u64)
+        } else {
+            self.manager.progress.elapsed_ms
+        }
+    }
+
+    fn render_activity_summary(&self, cx: &mut Context<Self>) -> AnyElement {
         let progress = &self.manager.progress;
         let counts = progress.counts(None);
         let comparisons = progress.comparison_counts(None);
@@ -126,19 +296,13 @@ impl RunPanel {
         } else {
             "Ready"
         };
-        let elapsed = if self.running() {
-            self.started
-                .map(|started| started.elapsed().as_millis() as u64)
-                .unwrap_or(0)
-        } else {
-            progress.elapsed_ms
-        };
+        let elapsed = self.elapsed_ms();
         let elapsed_label = if self.manager.recovered_from_reports {
             "--:--".into()
         } else {
             format!("{:02}:{:02}", elapsed / 60_000, elapsed / 1000 % 60)
         };
-        let selected_scenarios = self.selected_scenario_count();
+        let heading = self.outcome_heading(results);
         let mut content =
             div()
                 .flex()
@@ -186,7 +350,7 @@ impl RunPanel {
                                     div()
                                         .id("run-outcome-heading")
                                         .role(Role::Status)
-                                        .aria_label(self.outcome_heading())
+                                        .aria_label(heading.clone())
                                         .test_support()
                                         .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -196,7 +360,7 @@ impl RunPanel {
                                             Some(_) if counts.failed > 0 => cx.theme().danger,
                                             _ => cx.theme().foreground,
                                         })
-                                        .child(self.outcome_heading()),
+                                        .child(heading),
                                 )
                                 .when_some(
                                     self.archive_page
@@ -307,7 +471,7 @@ impl RunPanel {
                             if has_run {
                                 results.total
                             } else {
-                                selected_scenarios
+                                self.selected_scenario_count()
                             },
                             cx.theme().foreground,
                         ))
@@ -370,6 +534,7 @@ impl RunPanel {
                                 .disabled(!has_run)
                                 .on_change(cx.listener(|this, checked, _, cx| {
                                     this.failed_only = *checked;
+                                    this.activity.live_revision = None;
                                     cx.notify();
                                 })),
                         ),
@@ -398,292 +563,206 @@ impl RunPanel {
                     .child(error.clone()),
             );
         }
-        if has_run {
-            for suite in progress.suites.values() {
-                let counts = progress.counts(Some(&suite.id));
-                if self.failed_only && counts.failed == 0 {
-                    continue;
-                }
-                let expanded = counts.failed > 0 || !self.collapsed.contains(&suite.id);
-                let state = suite_status(counts, suite.finished || progress.finished);
-                let label = self
-                    .suites
-                    .iter()
-                    .find(|entry| entry.output_id == suite.id)
-                    .map(|entry| entry.label())
-                    .unwrap_or(&suite.name);
-                let mut group_rows = div().flex().flex_col().gap_3();
-                if expanded {
-                    for scenario in progress
-                        .scenarios
-                        .values()
-                        .filter(|scenario| scenario.job.suite_id == suite.id)
-                    {
-                        if self.failed_only && scenario.status != Status::Failed {
-                            continue;
-                        }
-                        let duration = scenario.started_ms.map(|start| {
-                            scenario
-                                .finished_ms
-                                .unwrap_or(elapsed)
-                                .saturating_sub(start)
-                        });
-                        let status = scenario.status;
-                        let job_id = scenario.job.id;
-                        group_rows = group_rows.child(
-                            Button::new(("live-row", scenario.job.id))
-                                .ghost()
-                                .w_full()
-                                .h_auto()
-                                .justify_start()
-                                .accessibility_label(format!(
-                                    "View log: {}{}",
-                                    scenario.job.label,
-                                    if scenario.job.viewport.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" ({})", scenario.job.viewport)
-                                    }
-                                ))
-                                .tooltip("View scenario run log")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.show_job_log(job_id, window, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_left()
-                                        .gap_1()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .pb_3()
-                                        .pl_4()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .size_2()
-                                                        .rounded_full()
-                                                        .child(
-                                                            gpui_kit::component::badge::Badge::new()
-                                                                .dot()
-                                                                .color(status_color(status, cx))
-                                                                .child(div().size_2()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(scenario.job.label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(100.))
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .truncate()
-                                                        .child(scenario.job.viewport.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(64.))
-                                                        .text_right()
-                                                        .font_family(
-                                                            cx.theme().mono_font_family.clone(),
-                                                        )
-                                                        .text_xs()
-                                                        .child(
-                                                            duration
-                                                                .map(|duration| {
-                                                                    format!(
-                                                                        "{:.1}s",
-                                                                        duration as f64 / 1000.0
-                                                                    )
-                                                                })
-                                                                .unwrap_or_else(|| "-".into()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("live-status", scenario.job.id))
-                                                        .role(Role::Status)
-                                                        .aria_label(status.label())
-                                                        .test_support()
-                                                        .w(px(90.))
-                                                        .text_right()
-                                                        .child(
-                                                            gpui_kit::component::tag::Tag::new()
-                                                                .with_variant(match status {
-                                                                    Status::Running
-                                                                    | Status::Comparing => {
-                                                                        gpui_kit::component::tag::TagVariant::Primary
-                                                                    }
-                                                                    Status::Passed
-                                                                    | Status::Captured => {
-                                                                        gpui_kit::component::tag::TagVariant::Success
-                                                                    }
-                                                                    Status::Failed => {
-                                                                        gpui_kit::component::tag::TagVariant::Danger
-                                                                    }
-                                                                    Status::Cancelled => {
-                                                                        gpui_kit::component::tag::TagVariant::Warning
-                                                                    }
-                                                                    Status::Queued => {
-                                                                        gpui_kit::component::tag::TagVariant::Secondary
-                                                                    }
-                                                                })
-                                                                .outline()
-                                                                .child(status.label()),
-                                                        ),
-                                                ),
-                                        )
-                                        .children(scenario.message.as_ref().map(|message| {
-                                            div()
-                                                .pl_5()
-                                                .text_xs()
-                                                .text_color(if scenario.infrastructure {
-                                                    cx.theme().danger
-                                                } else {
-                                                    status_color(status, cx)
-                                                })
-                                                .child(if scenario.infrastructure {
-                                                    format!("Execution error: {message}")
-                                                } else {
-                                                    message.clone()
-                                                })
-                                        })),
-                                ),
-                        );
-                    }
-                }
-                content =
-                    content.child(
+        if !has_run && self.selection.is_empty() {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .py_10()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::ListChecks)
+                            .size_8()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
                         div()
-                            .id(SharedString::from(format!("activity-group-{}", suite.id)))
-                            .test_support()
-                            .child(
-                                gpui_kit::component::collapsible::Collapsible::new()
-                                    .open(expanded)
-                                    .gap_3()
-                                    .child(self.suite_header(
-                                        &suite.id, label, counts, state, expanded, cx,
-                                    ))
-                                    .content(group_rows),
-                            ),
-                    );
-            }
-        } else {
-            for suite in self
-                .suites
-                .iter()
-                .filter(|suite| self.selection.contains(&suite.name))
-            {
-                let expanded = !self.collapsed.contains(&suite.output_id);
-                let header = self.suite_header(
-                    &suite.output_id,
-                    suite.label(),
-                    Counts {
-                        total: self.selection.scenario_count(suite),
-                        queued: self.selection.scenario_count(suite),
-                        ..Default::default()
-                    },
-                    Status::Queued,
-                    expanded,
-                    cx,
-                );
-                let mut group_rows = div().flex().flex_col().gap_3();
-                if expanded {
-                    for scenario in suite
-                        .scenarios
-                        .iter()
-                        .filter(|scenario| self.scenario_selected(&suite.name, &scenario.id))
-                    {
-                        group_rows = group_rows.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .pl_5()
-                                .pb_2()
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::Circle)
-                                        .small()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(scenario.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Ready"),
-                                ),
-                        );
-                    }
-                }
-                content = content.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "activity-group-{}",
-                            suite.output_id
-                        )))
-                        .test_support()
-                        .child(
-                            gpui_kit::component::collapsible::Collapsible::new()
-                                .open(expanded)
-                                .gap_3()
-                                .child(header)
-                                .content(group_rows),
-                        ),
-                );
-            }
-            if self.selection.is_empty() {
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .py_10()
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::ListChecks)
-                                .size_8()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("No suites selected"),
-                        )
-                        .child(
-                            Button::new("activity-select-suites")
-                                .label("Select suites")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tab = 1;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No suites selected"),
+                    )
+                    .child(
+                        Button::new("activity-select-suites")
+                            .label("Select suites")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = 1;
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
-        div()
-            .id("activity-scroll")
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(content)
+        content.into_any_element()
+    }
+
+    fn render_activity_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = match &self.activity.rows[index] {
+            ActivityRow::Summary => return self.render_activity_summary(cx),
+            ActivityRow::Suite {
+                id,
+                label,
+                counts,
+                status,
+                expanded,
+            } => div()
+                .id(SharedString::from(format!("activity-group-{id}")))
+                .test_support()
+                .child(self.suite_header(id, label, *counts, *status, *expanded, cx))
+                .into_any_element(),
+            ActivityRow::Job(id) => self.render_job(&self.manager.progress.scenarios[id], cx),
+            ActivityRow::Ready(i, j) => {
+                let scenario = &self.suites[*i].scenarios[*j];
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pl_5()
+                    .pb_2()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Circle)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(scenario.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Ready"),
+                    )
+                    .into_any_element()
+            }
+        };
+        div().w_full().px_3().pb_3().child(row).into_any_element()
+    }
+
+    fn render_job(
+        &self,
+        scenario: &crate::progress::ScenarioProgress,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let duration = scenario.started_ms.map(|start| {
+            scenario
+                .finished_ms
+                .unwrap_or_else(|| self.elapsed_ms())
+                .saturating_sub(start)
+        });
+        let status = scenario.status;
+        let variant = match status {
+            Status::Running | Status::Comparing => TagVariant::Primary,
+            Status::Passed | Status::Captured => TagVariant::Success,
+            Status::Failed => TagVariant::Danger,
+            Status::Cancelled => TagVariant::Warning,
+            Status::Queued => TagVariant::Secondary,
+        };
+        let job_id = scenario.job.id;
+        Button::new(("live-row", job_id))
+            .ghost()
+            .w_full()
+            .h_auto()
+            .justify_start()
+            .accessibility_label(format!(
+                "View log: {}{}",
+                scenario.job.label,
+                if scenario.job.viewport.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", scenario.job.viewport)
+                }
+            ))
+            .tooltip("View scenario run log")
+            .on_click(cx.listener(move |this, _, window, cx| this.show_job_log(job_id, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .text_left()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .pb_3()
+                    .pl_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div().size_2().rounded_full().child(
+                                    gpui_kit::component::badge::Badge::new()
+                                        .dot()
+                                        .color(status_color(status, cx))
+                                        .child(div().size_2()),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(scenario.job.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(100.))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(scenario.job.viewport.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .child(
+                                        duration
+                                            .map(|duration| {
+                                                format!("{:.1}s", duration as f64 / 1000.0)
+                                            })
+                                            .unwrap_or_else(|| "-".into()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("live-status", scenario.job.id))
+                                    .role(Role::Status)
+                                    .aria_label(status.label())
+                                    .test_support()
+                                    .w(px(90.))
+                                    .text_right()
+                                    .child(
+                                        Tag::new()
+                                            .with_variant(variant)
+                                            .outline()
+                                            .child(status.label()),
+                                    ),
+                            ),
+                    )
+                    .children(scenario.message.as_ref().map(|message| {
+                        div()
+                            .pl_5()
+                            .text_xs()
+                            .text_color(if scenario.infrastructure {
+                                cx.theme().danger
+                            } else {
+                                status_color(status, cx)
+                            })
+                            .child(if scenario.infrastructure {
+                                format!("Execution error: {message}")
+                            } else {
+                                message.clone()
+                            })
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1066,6 +1145,7 @@ impl RunPanel {
                         } else {
                             this.collapsed.remove(&id);
                         }
+                        this.activity.live_revision = None;
                         cx.notify();
                     })),
             )
@@ -1116,6 +1196,138 @@ mod tests {
     use crate::progress::{Event, Record};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn activity_scroll_keeps_large_runs_bounded_and_targets_the_visible_job(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::progress::Job;
+        use gpui_kit::{ScrollDelta, point};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (handle, view) = super::super::super::tests::editor_at_size(
+            cx,
+            directory.path(),
+            size(px(1320.), px(840.)),
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            let runs = view.read(cx).runs.clone();
+            view.update(cx, |this, cx| {
+                this.main_tab = 1;
+                cx.notify();
+            });
+            runs.update(cx, |panel, cx| {
+                (panel.manager, _) = crate::desktop::runner::tests::polling_fixture();
+                for id in 1..=1200 {
+                    let suite = format!("suite-{:02}", (id - 1) % 24);
+                    panel.manager.progress.apply(Record {
+                        version: 1,
+                        elapsed_ms: 0,
+                        event: Event::Queued {
+                            job: Job {
+                                id,
+                                suite_id: suite.clone(),
+                                suite_name: suite,
+                                scenario_id: id.to_string(),
+                                label: format!("Page {id}"),
+                                viewport: "Desktop".into(),
+                                captures: vec![format!("capture-{id}")],
+                            },
+                        },
+                    });
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find(("live-row", 1_usize)).visible());
+            assert!(window.try_find(("live-row", 1200_usize)).is_none());
+            assert_eq!(
+                window.find("metric-total").label(),
+                Some("Scenarios / viewports: 1200")
+            );
+            let scroll = |window: &mut gpui_kit::Window, dy, cx: &mut gpui_kit::App| {
+                window.scroll(
+                    "activity-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+            window.click("toggle-suite-suite-00", cx);
+            assert!(window.try_find(("live-row", 1_usize)).is_none());
+            assert!(window.find(("live-row", 2_usize)).visible());
+            window.click("toggle-suite-suite-00", cx);
+            assert!(window.find(("live-row", 1_usize)).visible());
+            scroll(window, -100_000., cx);
+            assert!(window.try_find(("live-row", 1_usize)).is_none());
+            assert!(window.find(("live-row", 1200_usize)).visible());
+            let top = window.find(("live-row", 1176_usize)).bounds().top();
+            runs.update(cx, |panel, cx| {
+                panel.manager.progress.apply(Record {
+                    version: 1,
+                    elapsed_ms: 50,
+                    event: Event::SuiteQueued {
+                        id: "ahead".into(),
+                        name: "New suite".into(),
+                    },
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find(("live-row", 1176_usize)).bounds().top(), top);
+            runs.update(cx, |panel, cx| {
+                panel.manager.progress.apply(Record {
+                    version: 1,
+                    elapsed_ms: 100,
+                    event: Event::Captured {
+                        id: 1176,
+                        error: Some("First line\nSecond line\nThird line".into()),
+                        infrastructure: true,
+                    },
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("live-status", 1176_usize)).label(),
+                Some("Failed")
+            );
+            scroll(window, -100_000., cx);
+            let failed = window.find(("live-row", 1176_usize)).bounds();
+            let last = window.find(("live-row", 1200_usize)).bounds();
+            assert!(failed.size.height > last.size.height);
+            assert!(failed.bottom() <= last.top());
+            window.click(("live-row", 1200_usize), cx);
+            assert_eq!(
+                window.find("run-log-heading").label(),
+                Some("suite-23 / Page 1200 / Desktop")
+            );
+            window.click("log-activity", cx);
+            assert!(window.find(("live-row", 1200_usize)).visible());
+            let bounds = window.find("activity-scroll").bounds();
+            window.drag(
+                point(bounds.right() - px(8.), bounds.bottom() - px(8.)),
+                point(bounds.right() - px(8.), bounds.top() + px(8.)),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.find(("live-row", 1_usize)).visible());
+            window.resize(size(px(1000.), px(640.)));
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            scroll(window, -100_000., cx);
+            assert!(window.find(("live-row", 1200_usize)).visible());
+            scroll(window, 100_000., cx);
+            window.click("activity-failed-only", cx);
+            assert!(window.try_find(("live-row", 1_usize)).is_none());
+            assert!(window.find(("live-row", 1176_usize)).visible());
+            assert_eq!(
+                window.find("metric-total").label(),
+                Some("Scenarios / viewports: 1200")
+            );
+        })
+        .unwrap();
+    }
 
     fn deployment_request(root: &std::path::Path) -> RunRequest {
         RunRequest {

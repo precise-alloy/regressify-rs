@@ -77,25 +77,21 @@ impl RunPanel {
         }
     }
 
-    pub(in crate::desktop::ui) fn suite_counts(&self, id: &str) -> crate::progress::Counts {
+    pub(in crate::desktop::ui) fn suite_counts(&self) -> BTreeMap<&str, crate::progress::Counts> {
         let Ok(root) = self.output_root() else {
-            return crate::progress::Counts::default();
+            return BTreeMap::new();
         };
-        self.manager
-            .suite_counts(&root, id)
-            .or_else(|| {
-                if self.artifacts.root.as_ref() != Some(&root) {
-                    return None;
+        let mut counts = self.manager.suite_counts_by_id(&root);
+        if self.artifacts.root.as_ref() == Some(&root) {
+            for (id, result) in &self.artifacts.suites {
+                if let Ok(artifacts) = result
+                    && let Some(saved) = artifacts.latest().and_then(|run| run.counts)
+                {
+                    counts.entry(id).or_insert(saved);
                 }
-                self.artifacts
-                    .suites
-                    .get(id)?
-                    .as_ref()
-                    .ok()?
-                    .latest()?
-                    .counts
-            })
-            .unwrap_or_default()
+            }
+        }
+        counts
     }
 
     pub(in crate::desktop::ui) fn refresh_artifacts_if_idle(&mut self, cx: &mut Context<Self>) {

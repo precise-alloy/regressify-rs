@@ -2163,7 +2163,9 @@ to a private temporary file so an overflowing log queue cannot drop status updat
 
 Activity is the default run view. It shows overall progress, active/pass/fail
 counts, expandable suites, and each scenario/viewport's status, elapsed time,
-and failure details. Failures only narrows the activity list. Captured is distinct
+and failure details. Activity renders rows near the viewport, so the list can
+scroll through large runs without laying out every job. Returning from a job log
+keeps your place. Failures only narrows the activity list. Captured is distinct
 from Passed, which requires comparison. Suites, Run settings, and Log are separate
 tabs; live running/finished counts remain visible in the workspace navigator.
 

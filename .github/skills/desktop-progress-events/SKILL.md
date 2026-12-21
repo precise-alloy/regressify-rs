@@ -24,7 +24,8 @@ description: 'Use when changing structured run events, scenario counts, UI polli
 1. Successful suite renames remap selections, executed targets, progress IDs, and saved count keys; deletes remove matching progress/counts. Keep historical deletion filters rather than turning an empty list into an all-suite request, and disable executed-report actions when no targets remain. Log text stays historical; visible labels use the current catalog.
 1. Activity writes started outside a worker run need their own completion polling. Keep the remapped catalog current while saving, release operation locks after persistence, and refresh artifact availability; the worker's polling task has already ended.
 1. Results badges prefer the loaded report's scenario/viewport counts while idle. Approval can recalculate a report after Activity was saved; do not let that older snapshot override the report being reviewed. Retain live counts during runs.
-1. Suite activity uses controlled Collapsible with stable output IDs. Failed scenarios force their suite open while the user's collapsed set remains unchanged; header activation records a close preference without hiding failures. Restore it when failures clear, keeping failed-only filtering, exact counts and log targets intact.
+1. [Activity](../../../src/desktop/ui/runs/activity.rs) uses a variable-height GPUI list with one scroll surface for the summary, headers and individual rows. Preserve job IDs, suite output IDs, the current scroll anchor and multiline errors. Keep the live index scoped to the run and invalidate it on progress, filter or collapse changes. Check resize, thumb drag, late jobs and log targets with `activity_scroll_`.
+1. Failed scenarios force their suite open while the user's collapsed set remains unchanged; header activation records a close preference without hiding failures. Restore it when failures clear, keeping failed-only filtering, exact counts and log targets intact.
 1. Completed report deployments persist the validated URL and published suite membership to their target ID in the background completion writer, before releasing run ownership. `Deployed.url` and saved results allow `null` for successful private Cloudflare publication, clearing stale URLs and memberships without offering Open Site. Existing string-valued activity remains readable. Keep activity if the target write fails; report the error. Failed, cancelled, restored, or remapped history must not overwrite publication metadata.
 
 ## Checks
@@ -34,6 +35,7 @@ cargo test --lib progress::tests
 cargo test --features desktop --lib desktop::runner::tests
 cargo test --features gui-tests --lib run_poll_
 cargo test --features gui-tests --lib run_log_
+cargo test --features gui-tests --lib activity_scroll_
 ```
 
 Cover partial/invalid events, unchanged polling, contended locks, overflow/omission, late writes, reload without rerun, absent suites, and legacy metadata.
