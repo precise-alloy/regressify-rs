@@ -3541,6 +3541,88 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn editor_scenario_report_follows_the_draft_scenario_after_an_unsaved_reorder(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::desktop::session::Selection;
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join(".regressify/ui-test");
+        let (handle, view) = super::super::tests::editor(cx, directory.path());
+        let saved = cx.update(|cx| {
+            view.read(cx).runs.read(cx).suites[0].scenarios[0]
+                .id
+                .clone()
+        });
+        let run = output.join("bitmaps_test/full-run");
+        for path in [
+            output.join("bitmaps_reference/home.png"),
+            run.join("home.png"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
+        }
+        std::fs::write(
+            run.join(".report-urls.json"),
+            serde_json::to_vec(&serde_json::json!({"version": 1, "captures": {
+                format!("{saved}_desktop__FINAL"): {
+                    "referenceUrl": "https://example.com",
+                    "url": "https://example.com",
+                    "scenarioId": saved,
+                },
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs
+                    .update(cx, |panel, cx| panel.refresh_artifacts(cx))
+            })
+        });
+        cx.wait_for(handle.into(), std::time::Duration::from_secs(3), |_, cx| {
+            let panel = view.read(cx).runs.read(cx);
+            !panel.artifacts.loading && panel.can_open_saved_suite("ui-test")
+        })
+        .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                // An unsaved scenario moved above the saved one shifts draft indexes; the
+                // saved catalog still lists the saved scenario at index 0.
+                this.value["scenarios"].as_array_mut().unwrap().insert(
+                    0,
+                    serde_json::json!({"label": "Unsaved first", "url": "https://example.org"}),
+                );
+                this.main_tab = 0;
+                this.session.selection = Selection::Scenario(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("scenario-open-report").is_none(),
+                "the unsaved scenario has no saved run"
+            );
+            view.update(cx, |this, cx| {
+                this.session.selection = Selection::Scenario(1);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("scenario-open-report").is_some());
+            assert_eq!(
+                view.read(cx)
+                    .scenario_report_target(1, cx)
+                    .map(|target| target.scenario_id),
+                Some(saved.clone())
+            );
+            // While Source checking is stale the selection may not match the draft yet.
+            view.update(cx, |this, cx| this.defer_source_feedback(window, cx));
+            window.render_frame(cx);
+            assert!(view.read(cx).source_feedback.stale());
+            assert!(window.try_find("scenario-open-report").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn editor_scenario_report_opens_its_newest_run_after_other_scenario_runs(
         cx: &mut TestAppContext,
     ) {

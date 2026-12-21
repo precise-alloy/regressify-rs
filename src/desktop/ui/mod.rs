@@ -1091,16 +1091,23 @@ impl Workbench {
         self.run_open_scope(command, None, window, cx);
     }
 
-    /// What Open Scenario Report opens for the open suite's scenario at `scenario`.
-    /// Uses the saved catalog: the report reflects captured runs, not unsaved drafts.
+    /// What Open Scenario Report opens for the scenario selected at `scenario`.
+    ///
+    /// The selection indexes the edited document, which can differ from the saved catalog
+    /// (for example after an unsaved reorder), so the scenario ID comes from the draft. Saved
+    /// runs are then matched by that stable ID. Hidden while Source checking is stale, when
+    /// the draft and the selection may disagree.
     fn scenario_report_target(&self, scenario: usize, cx: &App) -> Option<ScenarioReportTarget> {
+        if self.source_feedback.stale() {
+            return None;
+        }
         let open = self.session.open.as_ref()?;
         let suite = self
             .session
             .suites
             .iter()
             .find(|suite| suite.entry.path == open.entry.path)?;
-        let id = suite.scenarios.get(scenario)?.id.clone();
+        let id = self.draft_scenario_id(scenario)?;
         let run = self.runs.read(cx).scenario_run(&suite.name, &id)?;
         let when = chrono::DateTime::<chrono::Local>::from(run.modified).format("%Y-%m-%d %H:%M");
         let tooltip = if run.scenario_ids.is_none() {
@@ -1115,6 +1122,11 @@ impl Workbench {
             scenario_id: id,
             tooltip,
         })
+    }
+
+    /// Stable ID of the edited document's scenario at `index`, derived as the catalog does.
+    fn draft_scenario_id(&self, index: usize) -> Option<String> {
+        scenario_id_of(self.value.get("scenarios")?.get(index)?)
     }
 
     fn run_scenario(
@@ -2931,6 +2943,9 @@ impl Workbench {
                                             .tooltip(tooltip)
                                             .disabled(self.busy)
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.source_selection_ready(cx) {
+                                                    return;
+                                                }
                                                 this.runs.update(cx, |panel, cx| {
                                                     panel.open_scenario_report(
                                                         &suite,
@@ -3258,6 +3273,12 @@ impl Workbench {
         }
         cx.notify();
     }
+}
+
+/// Stable ID of a scenario document value, derived as the suite catalog does.
+fn scenario_id_of(scenario: &serde_json::Value) -> Option<String> {
+    let scenario: crate::types::TestScenario = serde_json::from_value(scenario.clone()).ok()?;
+    Some(workspace::ScenarioSummary::from_scenario(&scenario).id)
 }
 
 /// The run Open Scenario Report opens for the editor's selected scenario.

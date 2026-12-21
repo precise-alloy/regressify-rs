@@ -245,6 +245,16 @@ are historical evidence, not open implementation tasks.
   the selected scenario and lists only that scenario; leaving the Results tab
   returns to the full-suite reports (`editor_scenario_report_opens`,
   `scenario_report_shows_one_scenario_until_results_is_left`).
+- Resolved (PR review): Open Scenario Report looked up the saved catalog by the
+  draft's selection index, so an unsaved reorder opened another scenario's run.
+  It now derives the selected draft scenario's stable ID and hides while Source
+  checking is stale
+  (`editor_scenario_report_follows_the_draft_scenario_after_an_unsaved_reorder`).
+  The merge also validates the full-suite report's rows, its capture/manifest
+  inventory, and its threshold manifests before writing (`scoped_approval_rejects_`).
+- Declined (PR review, rare): CLI approval of a `--skip-compare` scoped run keeps
+  the full report's previous pair metadata for merged captures; a run compared
+  for only some captured scenarios can show an empty scenario-filtered list.
 - Open: after a scenario-only Test, Results still follows the full-suite default
   until Open Report is used, as documented for capture completion.
 - Open: Overview's Open Report always opens the suite report. Checked scenarios

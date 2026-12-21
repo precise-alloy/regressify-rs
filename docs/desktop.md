@@ -2032,7 +2032,9 @@ scenario, so a scenario-only run stays reviewable, and approvable, after later
 runs of other scenarios. Results shows only that scenario's captures, whether
 the run is scenario-only or the full-suite default, with **Show all scenarios**
 to list the rest of that run. Older runs saved without scenario metadata open
-unfiltered. Its tooltip names the run and when it finished.
+unfiltered. The action follows the scenario selected in the edited document,
+including unsaved reorders, and is hidden while Source checking catches up.
+Its tooltip names the run and when it finished.
 Select the suite itself to open the full-suite report. Overview's Open Report always opens the
 suite report, even when individual scenarios are checked.
 
