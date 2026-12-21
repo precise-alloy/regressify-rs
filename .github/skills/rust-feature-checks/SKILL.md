@@ -32,6 +32,9 @@ description: 'Use when choosing Rust validation gates, changing Cargo features/d
 
 Windows runs the checks below. The `gui-tests` command reproduces one of the
 10 CI shards; omit `--partition` to run the full suite locally with Nextest.
+Save Rust caches only on `master`. The `gui` build restores `win-gui` from
+`gui-tests` without saving; Cargo rebuilds mismatched features. Keep the build
+itself independent of test support.
 
 ```sh
 cargo test --locked --all-targets

@@ -101,7 +101,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.application }}-${{ matrix.target }}-${{ matrix.installer && 'static' || 'native' }}
-          save-if: ${{ github.ref_type != 'tag' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v3
@@ -279,6 +279,9 @@ jobs:
   mcp-catalog:
     name: Build MCP catalog
     runs-on: ubuntu-latest
+    # rust-cache includes CARGO_* in the key. Match the MCP Checks producer.
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
         with:
@@ -286,7 +289,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref_type != 'tag' }}
+          shared-key: website-worker
+          save-if: false
       - name: Build release MCP catalog
         env:
           REGRESSIFY_DISABLE_DIAGNOSTIC_ARCHIVE: 'true'

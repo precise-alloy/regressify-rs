@@ -70,6 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: win-cli
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Default CLI regression tests
         run: cargo test --locked --all-targets
 
@@ -89,6 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: win-gui
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Same test set as `cargo test --all-targets`, split by a stable hash of the test name,
       # so new tests are picked up automatically. Doctests are not part of --all-targets.
       - name: Desktop models and native interaction tests
@@ -100,9 +102,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # Reuse matching test dependencies without saving a second GUI target tree.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: win-gui-build
+          shared-key: win-gui
+          save-if: false
       - name: Build standalone desktop
         run: cargo build --locked --features gui --bin regressify-desktop
 
@@ -117,6 +121,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: win-clippy
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Production library lint
         run: cargo clippy --locked --features gui --lib -- -D warnings
 
@@ -127,5 +132,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Shared library and desktop models
         run: cargo test --locked --features desktop --lib

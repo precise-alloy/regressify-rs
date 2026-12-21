@@ -14,8 +14,10 @@ description: 'Use when changing GitHub Actions release matrices, Rust target bui
 1. Trace matrix inputs to target/toolchain/features, artifact names, upload fields, installer versions, and update manifests. Do not assume CLI/desktop targets match.
    Build jobs use GitHub Actions' default timeout: neither `timeout-minutes` nor
    a matrix `timeout` field is set. Keep matrix tests aligned with this contract.
-   Rust caches use `Swatinem/rust-cache` after `Install Rust` with `save-if` false
-   on tags: a tag run cannot restore another tag's cache, only master-scoped ones.
+   Run `Swatinem/rust-cache` after `Install Rust`. Only `master` saves Rust caches:
+   tags cannot share with each other and PR caches compete for the same quota.
+   The release MCP catalog only reads the MCP Checks `website-worker` cache;
+   keep `CARGO_TERM_COLOR` aligned because the action hashes `CARGO_*`.
    The scheduled warm-up mirrors tag build steps, matrix, and `shared-key`; a
    parity test fails on drift. Include the runtime mode in `shared-key`: manual
    Windows builds lack `crt-static`, and step-only flags are invisible to the
