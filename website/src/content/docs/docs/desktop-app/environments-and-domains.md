@@ -4,7 +4,7 @@ description: Compare production with staging and test sites that span several do
 sidebar:
   label: Environments & domains
   order: 4
-lastUpdated: 2026-11-16
+lastUpdated: 2026-12-21
 # Adapts "Replacement profiles" in docs/commands.md and the replacementProfile and
 # urlReplacements settings in docs/create-test-suite.md (see website/README.md).
 ---
