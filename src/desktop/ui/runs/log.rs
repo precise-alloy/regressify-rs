@@ -22,7 +22,7 @@ impl RunPanel {
         cx.notify();
     }
 
-    fn scenario_jobs(&self, suite: &str, scenario: &str) -> BTreeSet<usize> {
+    fn suite_jobs<'a>(&'a self, suite: &'a str) -> impl Iterator<Item = &'a crate::progress::Job> {
         let output = self
             .executed_suites
             .iter()
@@ -38,18 +38,19 @@ impl RunPanel {
             .progress
             .scenarios
             .values()
-            .filter(|entry| {
-                entry.job.scenario_id == scenario
-                    && output.map_or(entry.job.suite_name == suite, |output| {
-                        output == entry.job.suite_id
-                    })
+            .map(|entry| &entry.job)
+            .filter(move |job| {
+                output.map_or_else(|| job.suite_name == suite, |output| output == job.suite_id)
             })
-            .map(|entry| entry.job.id)
-            .collect()
     }
 
-    pub(in crate::desktop::ui) fn has_scenario_log(&self, suite: &str, scenario: &str) -> bool {
-        !self.scenario_jobs(suite, scenario).is_empty()
+    pub(in crate::desktop::ui) fn scenarios_with_logs<'a>(
+        &'a self,
+        suite: &'a str,
+    ) -> BTreeSet<&'a str> {
+        self.suite_jobs(suite)
+            .map(|job| job.scenario_id.as_str())
+            .collect()
     }
 
     pub(in crate::desktop::ui) fn show_scenario_log(
@@ -59,7 +60,11 @@ impl RunPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let jobs = self.scenario_jobs(suite, scenario);
+        let jobs = self
+            .suite_jobs(suite)
+            .filter(|job| job.scenario_id == scenario)
+            .map(|job| job.id)
+            .collect::<BTreeSet<_>>();
         let Some(entry) = jobs
             .first()
             .and_then(|id| self.manager.progress.scenarios.get(id))

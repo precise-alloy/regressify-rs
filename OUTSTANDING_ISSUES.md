@@ -3,13 +3,18 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
-## Desktop Runs layout (2026-12-21)
+## Desktop Runs layout and scrolling (2026-12-21)
 
 - Resolved: [Runs](src/desktop/ui/runs.rs) repeated every selected suite's
   inventory in a wrapping header above all tabs. Selection and refresh now sit
   inside the scrolling Suites checklist with the existing per-suite counts.
   `runs_large_selection_keeps_details_inside_suites` covers a live 24-suite
   selection at the minimum window size.
+- Resolved: [Activity](src/desktop/ui/runs/activity.rs) built all expanded job
+  controls on every frame and scanned the jobs separately for each suite.
+  `activity_scroll_keeps_large_runs_bounded_and_targets_the_visible_job` covers
+  1,200 interleaved jobs, variable heights, late suites, resizing, scroll
+  position, failure filtering and the exact log opened from the last row.
 
 ## Browser action reliability (2026-12-18)
 
@@ -972,8 +977,8 @@ are historical evidence, not open implementation tasks.
   remains at 100 ms, but UI/log updates coalesce over 500 ms, unchanged ticks
   redraw only for elapsed-second changes, and hidden capture logs load only when
   opened. Terminal updates bypass throttling; visible deployment logs and
-  completion archive health remain intact. Native scroll latency has not been
-  measured; expanded Activity scenario rows are still eagerly rendered.
+  completion archive health remain intact. See the December 2026 Activity
+  scrolling fix above for the separate cost of rendering expanded rows.
 - Resolved in source: lossless [PNG optimization](src/optimizer/image_optimizer.rs)
   rewrote capture files without updating their `{image}.log.json` sidecar digests,
   turning optimized capture logs into `LoadingError` and erasing baseline log

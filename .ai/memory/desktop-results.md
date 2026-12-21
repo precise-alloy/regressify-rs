@@ -1,7 +1,11 @@
 # Results Review
 
-Verified: 2026-11-26
+Verified: 2026-12-21
 
+- [Activity](../../src/desktop/ui/runs/activity.rs) shares one GPUI `ListState`
+  between variable-height jobs and the Kit scrollbar. First layout and width
+  changes clear height hints, so restore estimates after child prepaint.
+  `activity_scroll_` verifies end-to-end scrolling without measuring every row.
 - [Overview](../../src/desktop/ui/overview.rs) uses uniform DataTable rows with
   full summaries/errors retained in explicit selectable Details. `overview_table_`
   covers checkbox/Edit isolation, exact full-text copy, focus return, refresh and
@@ -63,9 +67,10 @@ Verified: 2026-11-26
   source labels, IDs, filenames, and routes stay independent. Legacy raw-URL labels
   are resolved during report loading. Evidence: `cargo test --features desktop
   --lib names` covers cross-client parity, stable IDs, and captured-name preference.
-- [Results navigation](../../src/desktop/ui/navigation.rs) uses loaded report
-  scenario/viewport counts while idle; saved Activity counts can predate approval.
-  Live run counts still take precedence during execution.
+- [Navigation](../../src/desktop/ui/navigation.rs) prefers live counts during runs,
+  then loaded Results counts when reviewing: saved Activity can predate approval.
+  See `suite_panel_restores_all_saved_statuses_and_keeps_them_during_other_runs`
+  and `approval_completion_preserves_comparison_and_updates_suite_counts`.
 - [Run completion](../../src/desktop/ui/mod.rs) replaces stale Results pins without
   changing tabs. Compare uses the request's output root, run and compared suite IDs;
   successful Test/Reference calls `follow_latest` (latest full-suite default), and
@@ -83,13 +88,8 @@ Verified: 2026-11-26
   (their original normalized 0.1), while a fresh comparison without metadata uses 5.
   `cargo test --features gui-tests --lib pixel_match_threshold`
   covers the cascade, reports, validation, and native editing/reset.
-- Regression evidence: `suite_panel_restores_all_saved_statuses_and_keeps_them_during_other_runs`
-  and `approval_completion_preserves_comparison_and_updates_suite_counts`, run with
-  `cargo test --features gui-tests --lib <filter> -- --test-threads=1`.
-- [Zoom readouts](../../src/desktop/ui/reports.rs) defer layout until preview bounds
-  are current; fit percentages use rendered pixel bounds, including layout rounding,
-  while manual percentages use the selected preset. The `image_previews_` GUI tests
-  cover one-decimal labels, independent modes, pointer zoom, and resized previews.
+- [Zoom readouts](../../src/desktop/ui/reports.rs) wait for rounded rendered bounds
+  for fit and use presets for manual zoom. `image_previews_` covers both on resize.
 - Wipe/Overlay share source bounds and exclude placeholders; native blend Slider
   needs capture-phase focus for keys. `image_previews_` covers all modes; native
   Comparison smoke samples blend endpoints and 10000%. Overlay projects the applied whole percent into the stock slider; returning at the same stop restores the precise Wipe split.

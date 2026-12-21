@@ -429,6 +429,18 @@ pub struct Counts {
 }
 
 impl Counts {
+    pub(crate) fn record(&mut self, status: Status) {
+        self.total += 1;
+        match status {
+            Status::Queued => self.queued += 1,
+            Status::Running | Status::Comparing => self.running += 1,
+            Status::Captured => self.captured += 1,
+            Status::Passed => self.passed += 1,
+            Status::Failed => self.failed += 1,
+            Status::Cancelled => self.cancelled += 1,
+        }
+    }
+
     pub fn complete(self) -> usize {
         self.captured + self.passed + self.failed + self.cancelled
     }
@@ -814,6 +826,18 @@ impl LiveProgress {
         counts
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn counts_by_suite(&self) -> BTreeMap<&str, Counts> {
+        let mut counts = BTreeMap::<&str, Counts>::new();
+        for scenario in self.scenarios.values() {
+            counts
+                .entry(&scenario.job.suite_id)
+                .or_default()
+                .record(scenario.status);
+        }
+        counts
+    }
+
     pub fn counts(&self, suite_id: Option<&str>) -> Counts {
         let mut counts = Counts::default();
         for scenario in self
@@ -821,15 +845,7 @@ impl LiveProgress {
             .values()
             .filter(|scenario| suite_id.is_none_or(|id| scenario.job.suite_id == id))
         {
-            counts.total += 1;
-            match scenario.status {
-                Status::Queued => counts.queued += 1,
-                Status::Running | Status::Comparing => counts.running += 1,
-                Status::Captured => counts.captured += 1,
-                Status::Passed => counts.passed += 1,
-                Status::Failed => counts.failed += 1,
-                Status::Cancelled => counts.cancelled += 1,
-            }
+            counts.record(scenario.status);
         }
         counts
     }

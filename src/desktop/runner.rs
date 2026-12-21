@@ -1008,17 +1008,27 @@ impl RunManager {
     }
 
     pub fn suite_counts(&self, output: &Path, id: &str) -> Option<crate::progress::Counts> {
+        self.suite_counts_by_id(output).get(id).copied()
+    }
+
+    pub(crate) fn suite_counts_by_id(
+        &self,
+        output: &Path,
+    ) -> BTreeMap<&str, crate::progress::Counts> {
+        let mut counts = BTreeMap::new();
         if self
             .request
             .as_ref()
             .is_none_or(|request| request.options.output_directory(&request.root) == output)
         {
-            let counts = self.progress.counts(Some(id));
-            if counts.total > 0 {
-                return Some(counts);
+            counts = self.progress.counts_by_suite();
+        }
+        if let Some(history) = self.suite_history.get(output) {
+            for (id, saved) in history {
+                counts.entry(id).or_insert(*saved);
             }
         }
-        self.suite_history.get(output)?.get(id).copied()
+        counts
     }
 
     fn completed_suite_history(
@@ -1031,10 +1041,9 @@ impl RunManager {
             let suites = history
                 .entry(request.options.output_directory(&request.root))
                 .or_default();
-            for id in self.progress.suites.keys() {
-                let counts = self.progress.counts(Some(id));
-                if counts.total > 0 {
-                    suites.insert(id.clone(), counts);
+            for (id, counts) in self.progress.counts_by_suite() {
+                if self.progress.suites.contains_key(id) {
+                    suites.insert(id.to_owned(), counts);
                 }
             }
         }

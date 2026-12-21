@@ -301,6 +301,7 @@ impl Workbench {
         let runs = self.runs.read(cx);
         let disabled = self.busy;
         let running = runs.running();
+        let suite_counts = runs.progress().counts_by_suite();
         let rows = self
             .session
             .suites
@@ -316,7 +317,10 @@ impl Workbench {
                         .any(|scenario| scenario.label.to_lowercase().contains(&query))
             })
             .map(|(index, suite)| {
-                let counts = runs.progress().counts(Some(&suite.output_id));
+                let counts = suite_counts
+                    .get(suite.output_id.as_str())
+                    .copied()
+                    .unwrap_or_default();
                 let status = if suite.error.is_some() {
                     "Invalid"
                 } else if counts.running > 0 {

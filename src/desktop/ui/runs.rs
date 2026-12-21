@@ -229,6 +229,7 @@ pub(super) struct RunPanel {
     suite_selection_anchor: Option<String>,
     scenario_selection_anchor: Option<(String, String)>,
     catalog_error: Option<String>,
+    activity: activity::ActivityList,
     collapsed: BTreeSet<String>,
     expanded_selections: BTreeSet<String>,
     failed_only: bool,
@@ -320,6 +321,7 @@ impl RunPanel {
             suite_selection_anchor: None,
             scenario_selection_anchor: None,
             catalog_error: None,
+            activity: Default::default(),
             collapsed: BTreeSet::new(),
             expanded_selections: BTreeSet::new(),
             failed_only: false,
@@ -535,6 +537,7 @@ impl RunPanel {
                 return Ok(());
             };
             self.manager.restore(snapshot)?;
+            self.activity = Default::default();
             let request = self
                 .manager
                 .request
@@ -668,6 +671,7 @@ impl RunPanel {
         self.pending_request = None;
         self.options = serde_json::to_value(RunOptions::default()).unwrap_or(Value::Null);
         self.manager = RunManager::default();
+        self.activity = Default::default();
         self.command = RunCommand::Test;
         self.settings_search
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1432,6 +1436,7 @@ impl RunPanel {
                 self.elapsed_seconds = 0;
                 self.last_run_refresh = self.started;
                 self.run_refresh_pending = false;
+                self.activity = Default::default();
                 self.collapsed.clear();
                 self.status = format!("Running {}", self.command.label());
                 self.log_text.clear();
@@ -1729,6 +1734,7 @@ impl RunPanel {
                         .child(error.clone())
                 }));
             if expanded {
+                let logged = self.scenarios_with_logs(&suite.name);
                 for scenario in &suite.scenarios {
                     let name = suite.name.clone();
                     let id = scenario.id.clone();
@@ -1765,9 +1771,7 @@ impl RunPanel {
                                 .icon(gpui_kit::assets::IconName::Terminal)
                                 .tooltip(format!("View run log: {}", scenario.label))
                                 .accessibility_label(format!("View run log: {}", scenario.label))
-                                .disabled(
-                                    self.disabled || !self.has_scenario_log(&log_suite, &log_id),
-                                )
+                                .disabled(self.disabled || !logged.contains(log_id.as_str()))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.show_scenario_log(&log_suite, &log_id, window, cx)

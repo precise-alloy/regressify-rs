@@ -537,7 +537,9 @@ impl Workbench {
                 if !shown {
                     return None;
                 }
-                let matches = if open {
+                let matches = if query.is_empty() {
+                    0
+                } else if open {
                     self.value["scenarios"]
                         .as_array()
                         .map(|scenarios| {
@@ -689,6 +691,7 @@ impl Workbench {
             }))
             .overflow_y_scroll();
         let count = entries.len();
+        let suite_counts = runs.suite_counts();
         for (index, entry, suite, open, matches) in entries {
             let current = if self.main_tab == 2 {
                 self.results.read(cx).active_suite() == Some(&entry.path)
@@ -808,7 +811,10 @@ impl Workbench {
                 {
                     counts
                 } else {
-                    runs.suite_counts(&suite.output_id)
+                    suite_counts
+                        .get(suite.output_id.as_str())
+                        .copied()
+                        .unwrap_or_default()
                 }
             });
             if error.is_none()
@@ -1302,6 +1308,11 @@ impl Workbench {
                     .unwrap_or_else(|| open.entry.label())
             })
             .unwrap_or_else(|| "No suite selected".into());
+        let logged = if suite {
+            runs.scenarios_with_logs(&owner)
+        } else {
+            BTreeSet::new()
+        };
         let entries = items
             .iter()
             .enumerate()
@@ -1419,7 +1430,7 @@ impl Workbench {
             let log_suite = owner.clone();
             let has_log = scenario_id
                 .as_ref()
-                .is_some_and(|id| runs.has_scenario_log(&owner, id));
+                .is_some_and(|id| logged.contains(id.as_str()));
             rows = rows.child(
                 gpui_kit::component::list::ListItem::new(("scenario-row", index))
                     .flex()
