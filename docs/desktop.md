@@ -1146,7 +1146,14 @@ create duplicate CLI jobs. A `cli` selection still builds only the CLI.
 Every application/target pair is an independent parallel job. CLI and desktop
 jobs have separate caches and artifact names, and one failed job does not cancel
 the others. Desktop builds enable `gui`, which includes the bundled local engine;
-CLI feature flags remain unchanged. Desktop jobs have a 90-minute timeout.
+CLI feature flags remain unchanged. Builds use the default GitHub Actions timeout.
+
+The [Release Cache workflow](../.github/workflows/release-cache.yml) warms
+dependencies on `master` on Mondays and Fridays. On a miss it builds the library
+with the release target, features and runtime, without linking or packaging
+executables. After dependency or toolchain changes, or a failed warm-up, run
+**Release Cache** manually on `master` and let it finish before tagging. A cold
+cache never skips a required build or prevents a release from starting.
 
 Release targets for both CLI and desktop are Linux GNU x86_64 (desktop builds use
 Ubuntu 24.04; CLI builds use Ubuntu 22.04), macOS x86_64 and ARM64 (native macOS 15

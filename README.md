@@ -132,6 +132,8 @@ On an interactive Windows desktop, run [the native smoke test](ci/desktop-smoke.
 
 Working on the project? Start with the [Rust CLI](src/application.rs), [desktop app](docs/desktop.md), [React report viewer](frontend/README.md), [Astro website](website/README.md), or [release pipeline](docs/desktop.md#release-pipeline). Ordinary Cargo builds use the embedded report assets and don't require JavaScript tooling.
 
+Before tagging after a dependency or toolchain change, maintainers can run [Release Cache](.github/workflows/release-cache.yml) on `master` to warm the native builds without publishing.
+
 ## Contributors
 
 - Author and lead developer: [Tuyen Pham](https://github.com/tuyen-at-work)

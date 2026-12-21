@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
@@ -608,24 +609,38 @@ gh() {
         actual = sorted((row["application"], row["os"], row["target"], row["features"], row["installer"]) for row in job["strategy"]["matrix"]["include"])
         self.assertEqual(actual, expected)
         release = WORKFLOW["jobs"]["release"]["steps"]
-        mirrored = ["Install Linux desktop dependencies", "Install Rust", "⚡ Cache", "Add msbuild to PATH",
-                    "Build artifacts", "Build Windows desktop release", "Build Windows CLI release"]
-        self.assertEqual([step.get("name") for step in job["steps"][1:]], mirrored)
-        self.assertEqual(job["steps"][0], release[0])
-        for name in mirrored:
-            with self.subTest(step=name):
-                expected_step = dict(next(step for step in release if step.get("name") == name))
-                actual_step = dict(next(step for step in job["steps"] if step.get("name") == name))
-                if name == "⚡ Cache":
-                    self.assertEqual(actual_step.get("id"), "cache")
-                actual_step.pop("id", None)
-                if "env" in expected_step:
-                    # The release version only reaches the regressify crate, which is never cached.
-                    expected_step["env"] = {key: value for key, value in expected_step["env"].items() if key != "REGRESSIFY_DESKTOP_VERSION"}
-                if name.startswith("Build "):
-                    condition = expected_step["if"].removeprefix("${{ ").removesuffix(" }}")
-                    expected_step["if"] = "${{ steps.cache.outputs.cache-hit != 'true' && " + condition + " }}"
-                self.assertEqual(actual_step, expected_step)
+        setup = release[:next(i for i, step in enumerate(release) if step.get("name") == "Build artifacts")]
+        warm_setup = [dict(step) for step in job["steps"][:-1]]
+        cache = next(step for step in warm_setup if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+        self.assertEqual(cache.pop("id"), "cache")
+        self.assertEqual(warm_setup, setup)
+        build = job["steps"][-1]
+        self.assertEqual(build["if"], "${{ steps.cache.outputs.cache-hit != 'true' }}")
+        self.assertEqual(build["shell"], "bash")
+        self.assertEqual(build["env"]["TARGET"], "${{ matrix.target }}")
+        self.assertEqual(build["env"]["CARGO_FEATURES"], "${{ matrix.features }}")
+        for step in release:
+            if step.get("name", "").startswith("Build Windows "):
+                flags = step["env"]["RUSTFLAGS"]
+                self.assertEqual(build["env"]["RUSTFLAGS"], "${{ matrix.installer && '" + flags + "' || '' }}")
+
+        # Run the actual warm-up command. Neither building a binary nor looking
+        # for one to archive is necessary to populate a dependency cache.
+        bash = os.environ.get("BASH_PATH") or shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required for the release warm-up checks")
+        for row in rows:
+            with self.subTest(target=row["target"], application=row["application"]):
+                env = dict(os.environ, TARGET=row["target"], CARGO_FEATURES=row["features"])
+                expected = ["build", "--locked", "--lib", "--release", "--target", row["target"], "--no-default-features"]
+                if row["features"]:
+                    expected.extend(["--features", row["features"]])
+                script = 'cargo() { printf "%s\\n" "$@"; return "$BUILD_EXIT"; }\n' + build["run"]
+                for status in (0, 73):
+                    result = subprocess.run([bash, "-eo", "pipefail", "-c", script],
+                                            env=dict(env, BUILD_EXIT=str(status)),
+                                            capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_release_cache_separates_manual_windows_runtime(self):
         """Isolate Windows runtime caches while retaining other platform cache sharing."""
@@ -1001,13 +1016,16 @@ gh() {
     def test_release_build_arguments(self):
         bash = os.environ.get("BASH_PATH") or shutil.which("bash")
         self.assertIsNotNone(bash, "Bash is required; on Windows set BASH_PATH to Git Bash")
+        # Warm-up and static Windows builds use the manifest directly. Check
+        # that the archive script's LTO override keeps those dependencies usable.
+        profile = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["profile"]["release"]
         with tempfile.TemporaryDirectory() as directory:
             temporary = Path(directory)
             stubs = temporary / "stubs"
             stubs.mkdir()
             for name, source in {
                 "rustc": "#!/usr/bin/env bash\nprintf 'host: x86_64-unknown-linux-gnu\\n'\n",
-                "cargo": '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$BUILD_ARGS_FILE"\nexit 73\n',
+                "cargo": '#!/usr/bin/env bash\nprintf "%s\\n" "$CARGO_PROFILE_RELEASE_LTO" "$@" > "$BUILD_ARGS_FILE"\nexit 73\n',
             }.items():
                 path = stubs / name
                 path.write_text(source, encoding="utf-8", newline="\n")
@@ -1028,7 +1046,7 @@ gh() {
                     env.update(FILE_NAME=binary, PACKAGE_NAME=binary, CARGO_FEATURES=features, NO_DEFAULT_FEATURES=no_defaults)
                     result = subprocess.run([bash, "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, 73, result.stderr)
-                    expected = ["build", "--locked", "--bin", binary, "--release", "--target", env["TARGET"]]
+                    expected = [str(profile["lto"]).lower(), "build", "--locked", "--bin", binary, "--release", "--target", env["TARGET"]]
                     if no_defaults:
                         expected.append("--no-default-features")
                     if features:
