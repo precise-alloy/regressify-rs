@@ -1,6 +1,6 @@
 # Release Pipelines
 
-Verified: 2026-11-13
+Verified: 2026-12-21
 
 - [GitHub](../../.github/workflows/tuyen-release.yml) publishes only automatic
   tags in `precise-alloy/regressify-rs`; Azure publishing is retired. Eight build
@@ -54,16 +54,16 @@ Verified: 2026-11-13
   `website-production` with `https://regressify.eshn.dev` as their environment URL
   (verified 2026-11-04). This supplies GitHub's run-graph link without GitHub Pages;
   environment protection rules apply to both workflows, including release tags.
-- Release timing (v2.3.0, verified 2026-11-05 via `gh run view`): ~29 min total;
-  the critical path is the macOS Intel desktop build (~9 min dependencies, ~13.5 min
-  for the LTO'd `regressify` crate). Packaging, publish, and deploy take ~3 min.
-  Every release missed its cache: Actions caches are scoped per tag ref, and
-  version bumps change `Cargo.lock`. Tag runs now skip saving and restore the
-  master-scoped caches from [release-cache.yml](../../.github/workflows/release-cache.yml)
-  (Mon/Fri schedule). Warm, each leg is bound by the final crate (macOS ~13.5 min),
-  so cross-compiling macOS Intel on ARM would not help. The maintainer keeps full LTO,
-  `codegen-units = 1`, and `opt-level = 3` (not `"z"` since 2026-11-13: image work
-  in desktop deployments was too slow).
+- `gh run view` showed identical Rust keys for v2.7.3 and v2.7.4 despite the
+  version bump. Check restore logs and repository cache usage before changing
+  keys. [v2.7.4 Intel desktop](https://github.com/precise-alloy/regressify-rs/actions/runs/50257225585/job/155006968381)
+  built 590 crates cold in 30m22s; v2.5.0 built one warm in 16m35s. Keep
+  [full LTO, one codegen unit and opt-level 3](../../Cargo.toml) for image throughput.
+- Only `master` saves Rust caches. Release tags restore the
+  [warm-up](../../.github/workflows/release-cache.yml) caches. The standalone
+  [GUI build](../../.github/workflows/desktop-checks.yml) and release catalog
+  only read `win-gui` and [website-worker](../../.github/workflows/mcp-checks.yml)
+  respectively. `CARGO_*` values, including color, affect restore keys.
 - Cache runtime isolation (verified 2026-11-05): both workflows suffix their
   shared key with `static` for installer payloads and `native` otherwise.
   Step-local `RUSTFLAGS` do not enter the action's key. The regression test

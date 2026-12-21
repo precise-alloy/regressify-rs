@@ -61,7 +61,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.application }}-${{ matrix.target }}-${{ matrix.installer && 'static' || 'native' }}
-          save-if: ${{ github.ref_type != 'tag' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v3

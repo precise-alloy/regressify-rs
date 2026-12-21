@@ -556,10 +556,34 @@ gh() {
         self.assertEqual(cache["with"]["shared-key"], "release-${{ matrix.application }}-${{ matrix.target }}-${{ matrix.installer && 'static' || 'native' }}")
         # rust-cache keys on the installed rustc, so it must follow the toolchain update.
         self.assertGreater(names.index(cache["name"]), names.index("Install Rust"))
-        catalog = next(step for step in WORKFLOW["jobs"]["mcp-catalog"]["steps"] if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-        for step in (cache, catalog):
-            self.assertEqual(step["with"]["save-if"], "${{ github.ref_type != 'tag' }}")
+        self.assertEqual(cache["with"]["save-if"], "${{ github.ref == 'refs/heads/master' }}")
         self.assertFalse(any(step.get("uses", "").startswith("actions/cache@") for other in WORKFLOW["jobs"].values() for step in other["steps"]))
+
+    def test_check_caches_leave_room_for_release_dependencies(self):
+        def checks(name):
+            return yaml.load((ROOT / f".github/workflows/{name}-checks.yml").read_text(encoding="utf-8"),
+                             Loader=yaml.BaseLoader)
+
+        def rust_cache(job):
+            return next(step["with"] for step in job["steps"] if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+
+        desktop, mcp = checks("desktop"), checks("mcp")
+        for workflow in (desktop, mcp):
+            for name, job in workflow["jobs"].items():
+                for step in job["steps"]:
+                    if step.get("uses", "").startswith("Swatinem/rust-cache@"):
+                        with self.subTest(job=name):
+                            expected = "false" if name == "windows-gui-build" else "${{ github.ref == 'refs/heads/master' }}"
+                            self.assertEqual(step["with"]["save-if"], expected)
+
+        # Readers must not replace the larger producer cache with a subset.
+        catalog = WORKFLOW["jobs"]["mcp-catalog"]
+        self.assertEqual(rust_cache(catalog)["save-if"], "false")
+        self.assertEqual(catalog["env"]["CARGO_TERM_COLOR"], mcp["env"]["CARGO_TERM_COLOR"])
+        for reader, writer in [(desktop["jobs"]["windows-gui-build"], desktop["jobs"]["windows-gui-tests"]),
+                               (catalog, mcp["jobs"]["website-worker"])]:
+            self.assertEqual(reader["runs-on"], writer["runs-on"])
+            self.assertEqual(rust_cache(reader)["shared-key"], rust_cache(writer)["shared-key"])
 
     def test_release_cache_warmup_mirrors_tag_builds(self):
         """Keep warm-up builds and cache-hit guards aligned with tagged releases."""
