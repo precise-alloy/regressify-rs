@@ -18,8 +18,10 @@ description: 'Use when changing GitHub Actions release matrices, Rust target bui
    tags cannot share with each other and PR caches compete for the same quota.
    The release MCP catalog only reads the MCP Checks `website-worker` cache;
    keep `CARGO_TERM_COLOR` aligned because the action hashes `CARGO_*`.
-   The scheduled warm-up mirrors tag build steps, matrix, and `shared-key`; a
-   parity test fails on drift. Include the runtime mode in `shared-key`: manual
+   Warm only `--lib` on a miss, with the tagged matrix, toolchain, `shared-key`,
+   release profile, features and target flags. Never warm via `cargo check`:
+   binaries need compiled dependencies. Keep the parity test and both target
+   modes aligned. Include the runtime mode in `shared-key`: manual
    Windows builds lack `crt-static`, and step-only flags are invisible to the
    cache action. Never add a push trigger: it would compete with
    the release for macOS runners. Keep `[profile.release]` at maximum optimization.

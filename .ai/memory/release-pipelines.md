@@ -69,9 +69,11 @@ Verified: 2026-12-21
   Step-local `RUSTFLAGS` do not enter the action's key. The regression test
   `test_release_cache_separates_manual_windows_runtime` fails with the old key
   for both Windows applications; non-Windows manual/tag cache sharing remains.
-- Warm-up cancellation is ref-scoped so feature-branch dispatches cannot cancel
-  master runs. Parity tests assert `id: cache` before stripping IDs, preserving
-  the cache-hit guard dependency (verified 2026-11-05).
+- Warm-up uses `--lib` to skip executable LTO and archives, not `cargo check`.
+  A full-LTO Windows fixture reused dependencies for `--bin` with both native
+  and static CRT. The real library still compiles; after a compilation failure
+  dispatch on `master` after the fix. Cancellation is ref-scoped. The offline
+  parity test checks `id: cache`, the hit guard and all eight Cargo invocations.
 - Workerd rejects `fetch` with `redirect: 'error'`; the admin feed uses `manual`
   and rejects non-2xx responses without forwarding bearer credentials. Website
   tests are scoped to `src` so MCP test files cannot pollute discovery.

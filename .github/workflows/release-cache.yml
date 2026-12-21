@@ -1,6 +1,6 @@
 name: Release Cache
 # Tag runs can only restore caches from master scope, so scheduled master runs keep
-# release-profile dependencies warm. Steps mirror the tag build; ci/test-release.py checks parity.
+# release-profile dependencies warm. ci/test-release.py checks target, feature and runtime parity.
 on:
   schedule:
     # After Thursday Rust releases, and often enough to beat the seven-day eviction.
@@ -67,36 +67,18 @@ jobs:
         uses: microsoft/setup-msbuild@v3
         if: ${{ contains(matrix.os, 'windows') }}
 
-      # An exact hit means the same lockfile and rustc are already cached.
-      - name: Build artifacts
-        if: ${{ steps.cache.outputs.cache-hit != 'true' && !matrix.installer }}
-        run: ci/make-release.sh
-        env:
-          FILE_NAME: ${{ matrix.application == 'desktop' && 'regressify-desktop' || 'regressify' }}
-          PACKAGE_NAME: ${{ matrix.application == 'desktop' && 'regressify-desktop' || 'regressify-cli' }}
-          CARGO_FEATURES: ${{ matrix.features }}
-          OS: ${{ matrix.os }}
-          TARGET: ${{ matrix.target }}
-          NO_DEFAULT_FEATURES: 1
+      # Both binaries use the library's dependency graph. Avoid final binary LTO
+      # and archives: rust-cache retains dependencies, not the application.
+      - name: Warm release dependencies
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         shell: bash
-
-      - name: Build Windows desktop release
-        if: ${{ steps.cache.outputs.cache-hit != 'true' && matrix.installer && matrix.application == 'desktop' }}
-        shell: pwsh
         env:
-          REGRESSIFY_UPDATE_ORIGIN: ${{ env.RELEASE_ORIGIN }}
-          BINARY_GIT_HASH: ${{ github.sha }}
-          RUSTFLAGS: -C target-feature=+crt-static
+          TARGET: ${{ matrix.target }}
+          CARGO_FEATURES: ${{ matrix.features }}
+          RUSTFLAGS: ${{ matrix.installer && '-C target-feature=+crt-static' || '' }}
         run: |
-          cargo build --locked --no-default-features --features gui --bin regressify-desktop --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed ($LASTEXITCODE)." }
-
-      - name: Build Windows CLI release
-        if: ${{ steps.cache.outputs.cache-hit != 'true' && matrix.installer && matrix.application == 'cli' }}
-        shell: pwsh
-        env:
-          BINARY_GIT_HASH: ${{ github.sha }}
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          cargo build --locked --no-default-features --bin regressify --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw "CLI build failed ($LASTEXITCODE)." }
+          args=(--locked --lib --release --target "$TARGET" --no-default-features)
+          if [[ -n "$CARGO_FEATURES" ]]; then
+            args+=(--features "$CARGO_FEATURES")
+          fi
+          cargo build "${args[@]}"
