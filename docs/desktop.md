@@ -1175,8 +1175,9 @@ git push origin v0.2.1
 ```
 
 Automatic tag pushes build the CLI and desktop app for every supported platform
-in parallel. A separate Windows packaging job waits for every build job,
-downloads the exact Windows executable artifacts and archives, and creates a
+in parallel. The matrices list desktop builds first; runner availability determines
+when they start. Windows packaging waits only for the two Windows payload builds,
+downloads their exact executable artifacts and archives, and creates a
 bootstrapper with their archive hashes baked in. Tagged Windows payloads are archived without UPX after their uncompressed
 executables are retained for the installer. Tags must be `vN.N.N` or `vN.N.N.N`, with
 each numeric component between 0 and 9999. The tag supplies the desktop version,

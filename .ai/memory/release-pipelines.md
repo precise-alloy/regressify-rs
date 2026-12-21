@@ -4,8 +4,8 @@ Verified: 2026-12-21
 
 - [GitHub](../../.github/workflows/tuyen-release.yml) publishes only automatic
   tags in `precise-alloy/regressify-rs`; Azure publishing is retired. Eight build
-  jobs and offline checks run independently. Publication waits for all of them
-  plus Windows packaging, then deployment waits for verified publication.
+  jobs and offline checks run independently. Only `windows-payloads` gates packaging;
+  publication waits for both matrices, checks and packaging, then deploy follows.
 - [Staging](../../ci/release_feed.py) requires all 16 archives, 16 checksums, and
   setup before writing output. The manifest is the 34th uploaded asset. Drafts
   become public only after exact names, sizes, uploaded state, URL, and GitHub
