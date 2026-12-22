@@ -125,16 +125,25 @@ to a proxy or an unrelated redirect origin. A failed credential challenge is not
 retried indefinitely. Do not commit literal passwords in suite files.
 
 Basic Auth also applies to popups opened by page scripts, even when the
-scenario has no tab actions. With Basic Auth alone, Regressify waits for
-popup setup and cleanup and the selected tab's pending requests before
-accepting a screenshot. Healthy background requests do not delay it.
-If setup fails, the handler stops, or its queue overflows, Regressify closes
-the affected popup. If Chromium rejects a command to continue a request or
-authentication challenge, the popup's screenshot fails even if the popup
-closes before the handler reads the error. The opener can still pass once
-Chromium confirms the background popup is gone,
-even if the failure arrived during screenshot confirmation. If cleanup
-cannot be confirmed, the scenario fails.
+scenario has no tab actions. With Basic Auth alone, Regressify checks popup
+setup and cleanup and processes the selected tab's queued Fetch events.
+It waits for Chromium to acknowledge commands to continue those requests,
+not for the server's responses. Healthy background requests do not delay it.
+If the screenshot depends on response data, add an explicit `wait` before
+capture, for example `wait: "#results-loaded"` for an element that appears
+once the data is displayed.
+
+If Chromium rejects a command to continue a request or authentication
+challenge, that tab's screenshot fails. A healthy selected popup can still
+pass after a rejection on the opener. Switching back exposes the opener's
+failure. Losing the original interception session fails the scenario
+regardless of which tab is selected. With request overrides, any tab's
+interception failure affects the capture.
+
+If popup setup fails, its handler stops, or its queue overflows, Regressify
+closes the affected popup. Its failure remains recorded after it closes.
+With Basic Auth alone, the opener can still pass once Chromium confirms
+the background popup is gone. If cleanup cannot be confirmed, the scenario fails.
 
 ### Required properties
 

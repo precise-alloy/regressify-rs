@@ -144,7 +144,7 @@ pub(super) struct TrackedEvents {
     events: EventQueue,
     checks: mpsc::Receiver<oneshot::Sender<()>>,
     pending: Option<(usize, oneshot::Sender<()>)>,
-    route: Option<(Arc<EventRouter>, Arc<str>)>,
+    route: Option<RequestRegistration>,
 }
 
 impl TrackedEvents {
@@ -159,6 +159,10 @@ impl TrackedEvents {
             },
             Checkpoint(sender),
         )
+    }
+
+    pub fn take_registration(&mut self) -> Option<RequestRegistration> {
+        self.route.take()
     }
 
     pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
@@ -181,17 +185,27 @@ impl TrackedEvents {
     }
 }
 
-impl Drop for TrackedEvents {
+pub(super) struct RequestRegistration {
+    router: Arc<EventRouter>,
+    session: Arc<str>,
+}
+
+impl RequestRegistration {
+    pub fn attached(&self) -> bool {
+        self.router.request_handler_active(&self.session)
+    }
+}
+
+impl Drop for RequestRegistration {
     fn drop(&mut self) {
-        if let Some((router, session)) = &self.route {
-            let route = router
-                .sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(session);
-            if route.and_then(|route| route.target) == Some(RequestTarget::Popup) {
-                router.popup_handler_lost(session);
-            }
+        let route = self
+            .router
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.session);
+        if route.and_then(|route| route.target) == Some(RequestTarget::Popup) {
+            self.router.popup_handler_lost(&self.session);
         }
     }
 }
@@ -255,8 +269,19 @@ impl EventRouter {
             },
         );
         let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Requests(receiver));
-        events.route = Some((self.clone(), session));
+        events.route = Some(RequestRegistration {
+            router: self.clone(),
+            session,
+        });
         Ok((events, checkpoint))
+    }
+
+    fn request_handler_active(&self, session: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session)
+            .is_some_and(|route| route.target.is_some())
     }
 
     fn popup_handler_lost(&self, session: &str) {
@@ -411,12 +436,7 @@ impl Client {
     }
 
     pub fn request_handler_active(&self, session: &str) -> bool {
-        self.events
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session)
-            .is_some_and(|route| route.target.is_some())
+        self.events.request_handler_active(session)
     }
 
     pub fn request_events(
