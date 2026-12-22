@@ -36,7 +36,7 @@ pub(super) struct Policy {
     failure: Arc<OnceLock<&'static str>>,
     // A document redirect can move from a child session to its parent before
     // the next pause. Network request IDs follow the chain across that swap.
-    redirects: Arc<tokio::sync::Mutex<HashMap<String, RedirectPolicy>>>,
+    redirects: Arc<tokio::sync::Mutex<Redirects>>,
 }
 
 impl Policy {
@@ -156,7 +156,7 @@ impl Policy {
                     }
                     "Network.loadingFinished" | "Network.loadingFailed" => {
                         if let Some(id) = event.params["requestId"].as_str() {
-                            redirects.lock().await.remove(id);
+                            redirects.lock().await.take(Some(id), None);
                         }
                     }
                     "Fetch.requestPaused" => {
@@ -304,11 +304,39 @@ enum RedirectPolicy {
     FilterSourceHeaders,
 }
 
-fn continuation(
-    event: &Value,
-    rules: &[Rule],
-    redirects: &mut HashMap<String, RedirectPolicy>,
-) -> Result<Value> {
+#[derive(Default)]
+struct Redirects {
+    by_fetch: HashMap<String, (RedirectPolicy, Option<String>)>,
+    by_network: HashMap<String, String>,
+}
+
+impl Redirects {
+    // Each hop replaces the prior Fetch ID. Keep the last known Network ID
+    // through Fetch-only hops so terminal events can still clear both indexes.
+    fn take(
+        &mut self,
+        network: Option<&str>,
+        prior: Option<&str>,
+    ) -> Option<(RedirectPolicy, Option<String>)> {
+        let fetch = network
+            .and_then(|id| self.by_network.get(id).map(String::as_str))
+            .or(prior)?;
+        let entry = self.by_fetch.remove(fetch)?;
+        if let Some(id) = &entry.1 {
+            self.by_network.remove(id);
+        }
+        Some(entry)
+    }
+
+    fn track(&mut self, fetch: &str, network: Option<String>, policy: RedirectPolicy) {
+        if let Some(id) = &network {
+            self.by_network.insert(id.clone(), fetch.to_owned());
+        }
+        self.by_fetch.insert(fetch.to_owned(), (policy, network));
+    }
+}
+
+fn continuation(event: &Value, rules: &[Rule], redirects: &mut Redirects) -> Result<Value> {
     let mut params = json!({"requestId":event["requestId"]});
     let request = &event["request"];
     let Some(source) = request["url"]
@@ -328,27 +356,24 @@ fn continuation(
     // A CORS redirect can start a new Fetch job without redirectedRequestId.
     // Its Network ID survives, even with intervening OPTIONS requests.
     let network = event["networkId"].as_str();
-    // Network tracking may become available only after the first pause.
-    let previous = network.and_then(|id| redirects.remove(id)).or_else(|| {
-        event["redirectedRequestId"]
-            .as_str()
-            .and_then(|id| redirects.remove(id))
-    });
-    let filter = previous == Some(RedirectPolicy::FilterSourceHeaders)
+    let previous = redirects.take(network, event["redirectedRequestId"].as_str());
+    let filter = matches!(previous, Some((RedirectPolicy::FilterSourceHeaders, _)))
         || url
             .as_ref()
             .is_some_and(|url| url.origin() != source.origin());
     if filter || previous.is_some() || headers.contains_key("referer") {
-        // Without a Network ID, link ordinary Fetch redirects by their previous job.
-        let id = network
-            .or_else(|| event["requestId"].as_str())
+        let fetch = event["requestId"]
+            .as_str()
             .ok_or_else(|| anyhow!("Missing Fetch request ID"))?;
         let policy = if filter {
             RedirectPolicy::FilterSourceHeaders
         } else {
             RedirectPolicy::ClearReferer
         };
-        redirects.insert(id.to_owned(), policy);
+        let network = network
+            .map(str::to_owned)
+            .or_else(|| previous.and_then(|(_, id)| id));
+        redirects.track(fetch, network, policy);
         // Unlike ordinary header overrides, an explicit Referer sticks across
         // redirects. Only a rule on this hop may set it again.
         headers.entry("referer".into()).or_insert(None);
@@ -460,7 +485,7 @@ mod tests {
             continuation(
                 &json!({"requestId":"id","request":{"url":url}}),
                 &rules,
-                &mut HashMap::new(),
+                &mut Redirects::default(),
             )
             .unwrap()
         };
@@ -486,7 +511,7 @@ mod tests {
         }});
         let params = continuation(&event, &rules(json!([{
             "from":"https://cdn.example/v2","to":"https://other.example/v1", "headers":{"X-Test":"one"}
-        }])), &mut HashMap::new()).unwrap();
+        }])), &mut Redirects::default()).unwrap();
         assert!(!params.to_string().contains("private"));
         let headers = params["headers"].as_array().unwrap();
         assert!(headers.contains(&json!({"name":"Content-Type","value":"text/plain"})));
@@ -498,10 +523,43 @@ mod tests {
                 &rules(json!([{
                     "from":".*","regex":true,"to":"http://other.example/"
                 }])),
-                &mut HashMap::new()
+                &mut Redirects::default()
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fetch_only_redirect_keeps_a_network_policy_for_subsequent_hops() {
+        let rules = rules(json!([
+            {"from":"https://first.example/a","to":"https://other.example/one"},
+            {"from":"https://first.example/b","headers":{"Referer":"https://ref.example/"}}
+        ]));
+        for (path, filtered) in [("a", true), ("b", false)] {
+            let mut state = Default::default();
+            let start = json!({"requestId":"first","networkId":"stable","request":{
+                "url":format!("https://first.example/{path}"),"headers":{}
+            }});
+            continuation(&start, &rules, &mut state).unwrap();
+            for event in [
+                json!({"requestId":"second","redirectedRequestId":"first"}),
+                json!({"requestId":"third","networkId":"stable"}),
+                json!({"requestId":"fourth","redirectedRequestId":"third","networkId":"changed"}),
+            ] {
+                let mut event = event;
+                event["request"] = json!({"url":"https://other.example/hop",
+                    "headers":{"X-Original":"custom","Referer":"old"}});
+                let params = continuation(&event, &rules, &mut state).unwrap();
+                let headers = params["headers"].as_array().expect("lost redirect policy");
+                assert!(headers.contains(&json!({"name":"Referer","value":""})));
+                assert_eq!(headers.iter().any(|h| h["name"] == "X-Original"), !filtered);
+                assert_eq!(state.by_network.len(), 1);
+                assert_eq!(state.by_fetch.len(), 1);
+            }
+            assert!(state.take(Some("stable"), None).is_none());
+            assert!(state.take(Some("changed"), None).is_some());
+            assert!(state.by_fetch.is_empty() && state.by_network.is_empty());
+        }
     }
 
     #[test]
@@ -511,7 +569,7 @@ mod tests {
             {"from":"https://first.example/c", "headers":{"Referer":"https://ref.example/"}}
         ]));
         for (path, filter) in [("a", true), ("c", false)] {
-            let mut state = HashMap::new();
+            let mut state = Redirects::default();
             let first = json!({"requestId":"fetch-1","request":{
                 "url":format!("https://first.example/{path}"),"headers":{}
             }});
@@ -524,7 +582,9 @@ mod tests {
                 assert!(headers.contains(&json!({"name":"Referer","value":""})));
                 assert_eq!(headers.iter().any(|h| h["name"] == "X-App"), !filter);
             }
-            assert!(!state.contains_key("fetch-1"));
+            assert!(!state.by_fetch.contains_key("fetch-1"));
+            assert!(state.take(Some("network"), None).is_some());
+            assert!(state.by_fetch.is_empty() && state.by_network.is_empty());
         }
     }
 
@@ -534,7 +594,7 @@ mod tests {
             {"from":"https://source.example/start","to":"https://other.example/one","headers":{"X-Hop":"first"}},
             {"from":"https://third.example/last","headers":{"X-Hop":"last"}}
         ]));
-        let mut restricted = HashMap::new();
+        let mut restricted = Redirects::default();
         let mut hop = |id: &str, parent: Option<&str>, url: &str| {
             let event = json!({"requestId":id,"redirectedRequestId":parent,"request":{
                 "url":url,"headers":{"X-Private":"private","Referer":"private"}
@@ -560,9 +620,10 @@ mod tests {
                 .contains("last")
         );
         assert_eq!(
-            restricted,
-            HashMap::from([("c".into(), RedirectPolicy::FilterSourceHeaders)])
+            restricted.take(None, Some("c")),
+            Some((RedirectPolicy::FilterSourceHeaders, None))
         );
+        assert!(restricted.by_fetch.is_empty() && restricted.by_network.is_empty());
     }
 
     #[test]
