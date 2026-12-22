@@ -1776,6 +1776,10 @@ just like `{}`. Opening, validating, and saving preserve their source text. Fiel
 can add the first setting, and undo restores the original text. Explicit `null`
 or `~` values remain invalid, as do blank suite, viewport, structured data, and JSON documents.
 
+In YAML data files, `.inf`, `-.inf`, and `.nan` appear as `null` in the
+parsed view. Saving unrelated edits keeps the original YAML values. This
+does not allow non-finite numbers in configuration or request overrides.
+
 Source has local YAML/JSON schema completion. Suggestions appear while typing
 property names, supported values, and documented examples; Ctrl+Space opens the menu
 explicitly (also Ctrl+Space on macOS). Arrow keys choose an item, Enter or Tab accepts,

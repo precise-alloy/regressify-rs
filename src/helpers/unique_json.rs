@@ -9,7 +9,36 @@ pub(crate) struct UniqueJsonValue(pub Value);
 
 impl<'de> Deserialize<'de> for UniqueJsonValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
+        Self::deserialize_value(deserializer, false)
+    }
+}
+
+impl UniqueJsonValue {
+    #[cfg(feature = "desktop")]
+    pub fn from_yaml_data(source: &str) -> Result<Self, serde_yaml::Error> {
+        Self::deserialize_value(serde_yaml::Deserializer::from_str(source), true)
+    }
+
+    fn deserialize_value<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+        data: bool,
+    ) -> Result<Self, D::Error> {
+        #[derive(Clone, Copy)]
+        struct Visitor {
+            data: bool,
+        }
+
+        impl<'de> serde::de::DeserializeSeed<'de> for Visitor {
+            type Value = Value;
+
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Value, D::Error> {
+                deserializer.deserialize_any(self)
+            }
+        }
+
         impl<'de> serde::de::Visitor<'de> for Visitor {
             type Value = Value;
 
@@ -34,6 +63,11 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
                 Ok(value.into())
             }
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+                // Data files keep their YAML source. Match the previous JSON
+                // view there, but never turn an invalid header into a removal.
+                if self.data && !value.is_finite() {
+                    return Ok(Value::Null);
+                }
                 serde_json::Number::from_f64(value)
                     .map(Value::Number)
                     .ok_or_else(|| E::custom("Invalid JSON number"))
@@ -49,8 +83,8 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
                 mut sequence: A,
             ) -> Result<Value, A::Error> {
                 let mut values = Vec::new();
-                while let Some(value) = sequence.next_element::<UniqueJsonValue>()? {
-                    values.push(value.0);
+                while let Some(value) = sequence.next_element_seed(self)? {
+                    values.push(value);
                 }
                 Ok(Value::Array(values))
             }
@@ -66,7 +100,10 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
                     }
                     // Suite profiles and desktop drafts read this tree before typed
                     // validation. A duplicate key inside a header can itself be private.
-                    let value = map.next_value::<UniqueJsonValue>().map_err(|error| {
+                    let child = Visitor {
+                        data: self.data && key != "requestOverrides",
+                    };
+                    let value = map.next_value_seed(child).map_err(|error| {
                         if key == "requestOverrides" {
                             serde::de::Error::custom(
                                 "invalid value or duplicate field in requestOverrides",
@@ -75,11 +112,11 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
                             error
                         }
                     })?;
-                    values.insert(key, value.0);
+                    values.insert(key, value);
                 }
                 Ok(Value::Object(values))
             }
         }
-        deserializer.deserialize_any(Visitor).map(Self)
+        deserializer.deserialize_any(Visitor { data }).map(Self)
     }
 }
