@@ -254,13 +254,11 @@ impl RunPanel {
         if artifacts.reference_count == 0 {
             return None;
         }
-        let requested = self.options["runId"].as_str().unwrap_or_default();
-        artifacts.runs.iter().find(|run| {
-            (requested.is_empty() || run.run_id == requested)
-                && match &run.scenario_ids {
-                    Some(ids) => ids.contains(scenario_id),
-                    None => run.default_candidate,
-                }
+        // Run name targets Approve and Compare; this action promises the newest result, so
+        // it ignores that setting.
+        artifacts.runs.iter().find(|run| match &run.scenario_ids {
+            Some(ids) => ids.contains(scenario_id),
+            None => run.default_candidate,
         })
     }
 

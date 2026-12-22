@@ -256,6 +256,20 @@ are historical evidence, not open implementation tasks.
   runs open unfiltered (`run_scenario_ids_treat_url_only_manifests_as_legacy`).
   The merge refuses linked suite, run, and `html_report` directories before
   writing, as viewport approval does (`scoped_cli_approval_refuses_a_linked_html_report_before_merging`).
+- Resolved (second PR review): the merge now records the full run's displaced capture
+  journal in `pendingLogs` before replacing its link, and cleanup attributes copied
+  links to their source run via `.merged-captures.json`
+  (`cleanup_removes_journals_displaced_or_copied_by_a_scoped_merge`). It also checks
+  full-run row thresholds, scoped rows' scenario IDs, the uncompared run's inventory,
+  and complete-report coverage before writing, and recompares with the bounded
+  default worker count. Restored Activity matches executed suites by membership,
+  Results no longer rebuilds a scenario scope from the previous catalog while
+  loading, and Open Scenario Report ignores Run name.
+- Open (pre-existing): approval, test captures, and the scoped merge write artifacts
+  under the shared artifact lease that snapshot/deploy readers also take, so a
+  concurrent reader in another process can combine an old report with new captures.
+  Desktop runs one command at a time; fixing it means an exclusive lease or staged
+  atomic replacement for the whole approval flow.
 - Open (pre-existing): CLI `compare` and the comparison inside `test`
   (`StagedSuiteComparison`) write `html_report/config.js` without refusing a
   linked `html_report`; only on-demand report generation and approvals check it.

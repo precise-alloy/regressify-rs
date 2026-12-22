@@ -35,7 +35,9 @@ description: 'Use when changing completed-run tracking, runs.json, clean command
    older full-suite run ([merge](../../../src/compare/report_gen.rs),
    `merge_approved_into_full_run`): copy over the same capture keys only, carry
    log links, update URL/threshold manifests, record the source in
-   `.merged-captures.json`, then recalculate that run's existing report. Never add
+   `.merged-captures.json`, then recalculate that run's existing report. Cleanup
+   attributes copied log links to their source run through that manifest; the merge
+   defers the displaced journal to `pendingLogs` first. Never add
    keys the full run lacks or replace a capture from a newer partial run. Running a
    partial Test must not touch the full run; Activity Open Report opens the
    executed run, and editor Open Scenario Report opens the newest run whose

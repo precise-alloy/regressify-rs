@@ -799,7 +799,11 @@ impl ResultsPanel {
     /// Lists only `scenario_id` in the report requested by `show_saved_reports`.
     pub(super) fn limit_to_scenario(&mut self, scenario_id: String, cx: &mut Context<Self>) {
         self.scenario_scope = Some(scenario_id);
-        self.rebuild_capture_filter(cx);
+        // While the requested report loads, the catalog still holds the previous one;
+        // refresh completion applies the scope to the new catalog.
+        if !self.loading {
+            self.rebuild_capture_filter(cx);
+        }
     }
 
     fn show_all_scenarios(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1160,6 +1164,9 @@ impl ResultsPanel {
                     }
                     Err(error) => {
                         this.catalog = Catalog::default();
+                        // Indices into the discarded catalog would hide the empty state.
+                        this.capture = None;
+                        this.visible_captures.clear();
                         this.status = format!("{error:#}");
                     }
                 }
@@ -5076,6 +5083,31 @@ mod pointer_tests {
         .unwrap();
         assert_eq!(visible(cx), vec![0, 1]);
 
+        // While the requested report loads, the list is not rebuilt from the previous
+        // catalog; completion applies the scope.
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |_, cx| {
+                    cx.emit(crate::desktop::ui::runs::RunEvent::ReviewSavedResults {
+                        root: output.clone(),
+                        targets: vec![("ui-test".into(), "full-run".into())],
+                        scenario_id: Some("anchor".into()),
+                    })
+                })
+            })
+        });
+        cx.update(|cx| assert!(results.read(cx).loading));
+        assert_eq!(
+            visible(cx),
+            Vec::<usize>::new(),
+            "no rows from the previous catalog"
+        );
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !results.read(cx).loading
+        })
+        .await;
+        assert_eq!(visible(cx), vec![0]);
+
         // Leaving Results by its tab, or by any path that only changes the shown view
         // (as the sidebar Overview and Git do), returns to every scenario.
         for via_tab in [true, false] {
@@ -5110,6 +5142,26 @@ mod pointer_tests {
             });
             assert_eq!(visible(cx), vec![0, 1], "via tab: {via_tab}");
         }
+
+        // A failed load drops rows of the discarded catalog so the empty state shows.
+        let not_a_directory = directory.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, b"file").unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            results.update(cx, |panel, cx| {
+                panel.refresh(not_a_directory.clone(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !results.read(cx).loading
+        })
+        .await;
+        cx.update(|cx| {
+            let panel = results.read(cx);
+            assert!(panel.visible_captures.is_empty());
+            assert!(panel.capture.is_none());
+            assert!(panel.status.contains("not a directory"), "{}", panel.status);
+        });
     }
 
     #[cfg(feature = "gui-tests")]

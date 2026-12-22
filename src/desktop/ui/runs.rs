@@ -419,13 +419,13 @@ impl RunPanel {
         self.can_open_saved_selection() || self.can_open_executed_report()
     }
     fn can_open_executed_report(&self) -> bool {
+        // Compare membership, not order: the selection follows catalog order while
+        // restored activity rebuilds executed suites in output-ID order.
+        let executed: BTreeSet<_> = self.executed_suites.iter().map(|(name, _)| name).collect();
+        let selected = self.selected_names();
         (self.selection.is_empty()
-            || self.selected_names()
-                == self
-                    .executed_suites
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>())
+            || selected.len() == executed.len()
+                && selected.iter().all(|name| executed.contains(name)))
             && self.executed_report_available()
     }
     fn opens_executed_test_run(&self) -> bool {
@@ -3096,6 +3096,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn restored_executed_suites_match_the_selection_in_any_order(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, view) = super::super::tests::editor(cx, directory.path());
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, cx| {
+                    // Catalog order (by file name) differs from output-ID order.
+                    let mut suites = panel.suites.clone();
+                    suites[0].output_id = "zulu".into();
+                    let mut second = suites[0].clone();
+                    second.name = "zz-suite".into();
+                    second.output_id = "alpha".into();
+                    suites.push(second);
+                    panel.update_catalog(suites, None, cx);
+                    panel.select_all(true, cx);
+                    assert_eq!(panel.selected_names(), ["ui-test", "zz-suite"]);
+                    panel.manager.request = Some(RunRequest {
+                        root: directory.path().canonicalize().unwrap(),
+                        command: RunCommand::Test,
+                        options: RunOptions {
+                            suites: vec!["ui-test".into(), "zz-suite".into()],
+                            run_id: "scoped".into(),
+                            ..Default::default()
+                        },
+                    });
+                    // Restored activity rebuilds executed suites in output-ID order.
+                    panel.executed_suites = vec![
+                        ("zz-suite".into(), "alpha".into()),
+                        ("ui-test".into(), "zulu".into()),
+                    ];
+                    panel.manager.outcome = Some(RunOutcome::Completed);
+                    assert!(panel.opens_executed_test_run());
+                    panel.executed_suites.pop();
+                    assert!(
+                        !panel.can_open_executed_report(),
+                        "a missing suite still differs"
+                    );
+                })
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn different_suite_selection_does_not_offer_an_unrelated_previous_report(
         cx: &mut TestAppContext,
     ) {
@@ -3732,6 +3775,19 @@ mod tests {
                 "full-run"
             );
             assert!(panel.scenario_run("ui-test", "never-captured").is_none());
+        });
+        // A Run name targets Approve/Compare; the newest result still wins here.
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, _| {
+                    panel.options["runId"] = serde_json::json!("full-run");
+                    assert_eq!(
+                        panel.scenario_run("ui-test", &first).unwrap().run_id,
+                        "scenario-a"
+                    );
+                    panel.options["runId"] = serde_json::json!("");
+                })
+            })
         });
         cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |this, cx| {
