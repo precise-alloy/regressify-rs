@@ -64,15 +64,23 @@ fn write_with_temporary_file(
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("Path '{}' has no parent directory", path.display()))?;
-    path.file_name()
+    let file_name = path
+        .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("Path '{}' has no valid file name", path.display()))?;
-    // A valid capture sidecar may already be near the filesystem component
-    // limit. Keep the same-directory temporary name independent of its length.
-    let temporary_path = parent.join(format!(
-        "{ATOMIC_TEMP_PREFIX}{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
+    // Older staging sweepers only recognize .owner.json.*.tmp. Both prefixes
+    // are fixed so long capture sidecars never inflate the temporary name.
+    let prefix = if file_name == "owner.json"
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".staging")
+    {
+        ".owner.json."
+    } else {
+        ATOMIC_TEMP_PREFIX
+    };
+    let temporary_path = parent.join(format!("{prefix}{}.tmp", uuid::Uuid::new_v4().simple()));
     let existing_permissions = fs::metadata(path)
         .ok()
         .map(|metadata| metadata.permissions());
@@ -200,6 +208,36 @@ mod tests {
             1,
             "temporary files must be cleaned up"
         );
+    }
+
+    #[test]
+    fn interrupted_staging_owner_write_keeps_the_legacy_cleanup_pattern() -> Result<()> {
+        let temp = TempDir::new()?;
+        let container = temp
+            .path()
+            .join(".staging")
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&container)?;
+        let owner = container.join("owner.json");
+        let mut staged = None;
+        let result = write_with_temporary_file(&owner, |file| {
+            file.write_all(b"partial")?;
+            staged = fs::read_dir(&container)?
+                .next()
+                .transpose()?
+                .map(|entry| entry.file_name());
+            Err(std::io::Error::other("interrupted owner write"))
+        });
+        assert!(result.is_err());
+        assert!(!owner.exists());
+        let name = staged.unwrap().into_string().unwrap();
+        // Older releases retain the entire container if this name is unknown.
+        assert!(
+            name.starts_with(".owner.json.") && name.ends_with(".tmp"),
+            "{name}"
+        );
+        assert_eq!(fs::read_dir(container)?.count(), 0);
+        Ok(())
     }
 
     #[test]

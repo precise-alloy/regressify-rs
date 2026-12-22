@@ -56,8 +56,9 @@ description: 'Use when changing completed-run tracking, runs.json, clean command
    content instead of deleting it. Never publish registries, locks, or staging.
    Hold the catalog lock during create, claim, sweep, and teardown, including
    the final owner-lock close/unlink interval; contention defers owned cleanup.
-   Recognize interrupted owner writes by the legacy `.owner.json.*.tmp` pattern
-   or the [atomic writer](../../../src/helpers/io.rs) name before owner publication.
+   Keep `.owner.json.*.tmp` for new owner writes so older sweepers can reclaim
+   them. Also recognize the short [atomic writer](../../../src/helpers/io.rs)
+   name from interrupted writes before owner publication.
 1. Keep cleanup file work off the UI thread, invalidate previews when inputs change,
    block dismissal while busy, preserve drafts, and refresh Results/inventory after
    deletion. The same dialog is reachable from Overview, Results, and root Fields.

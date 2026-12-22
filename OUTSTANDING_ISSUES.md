@@ -5,6 +5,8 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [staging owner writes](src/helpers/io.rs) retain the temporary
+  filename pattern recognized by older Desktop versions after an interruption.
 - Resolved: [terminal saves](src/test/test_scenario.rs) could be promoted
   before a closing hook triggered an interception failure. The final
   checkpoint now runs before confirmation without delaying earlier saves.
