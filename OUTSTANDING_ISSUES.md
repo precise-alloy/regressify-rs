@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [atomic writes](src/helpers/io.rs) could exceed the filename
+  limit when adding a temporary suffix to a valid screenshot marker. Short
+  temporary names now support long saves without changing published filenames.
 - Resolved: Chromium kept detached frames from a previous page alive in its
   back/forward cache, blocking the next capture. [Override jobs](src/test/browsers.rs)
   now reload history entries; the navigation fixture verifies a new frame session.

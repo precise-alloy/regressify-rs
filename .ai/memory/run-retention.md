@@ -44,6 +44,9 @@ Verified: 2026-12-21
   and ZIPs live below the owned payload, and the CLI optimizer skips `.staging`.
   `staging_catalog_lock_` reproduces claim/teardown bypasses; both now use the
   catalog lock through final lock-file deletion, deferring cleanup on contention.
+- [Atomic writes](../../src/helpers/io.rs) use destination-independent temporary
+  names. `staging_cleanup_recognizes_interrupted_owner_writes_only` checks legacy
+  and current names without sweeping unrelated files (verified 2026-12-22).
 - Focused evidence: `run_history`, `suite_run_completion_`, `completed_run_`,
   `run_retention_`, `cleanup_dialog_`, and exact deployment-inventory tests pass.
   GPUI and native Cleanup smoke cover pointer/keyboard controls at compact/large

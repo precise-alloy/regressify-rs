@@ -46,6 +46,17 @@ pub fn is_windows_reserved_path_component(component: &str) -> bool {
         })
 }
 
+const ATOMIC_TEMP_PREFIX: &str = ".regressify-";
+
+pub(crate) fn is_atomic_temporary_name(name: &str) -> bool {
+    name.strip_prefix(ATOMIC_TEMP_PREFIX)
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .is_some_and(|id| {
+            uuid::Uuid::parse_str(id)
+                .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.simple().to_string() == id)
+        })
+}
+
 fn write_with_temporary_file(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
@@ -53,22 +64,26 @@ fn write_with_temporary_file(
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("Path '{}' has no parent directory", path.display()))?;
-    let file_name = path
-        .file_name()
+    path.file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("Path '{}' has no valid file name", path.display()))?;
-    let temporary_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    // A valid capture sidecar may already be near the filesystem component
+    // limit. Keep the same-directory temporary name independent of its length.
+    let temporary_path = parent.join(format!(
+        "{ATOMIC_TEMP_PREFIX}{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     let existing_permissions = fs::metadata(path)
         .ok()
         .map(|metadata| metadata.permissions());
 
+    let mut temporary_file = fs::File::create_new(&temporary_path).with_context(|| {
+        format!(
+            "Failed to create temporary file '{}'",
+            temporary_path.display()
+        )
+    })?;
     let write_result = (|| -> Result<()> {
-        let mut temporary_file = fs::File::create(&temporary_path).with_context(|| {
-            format!(
-                "Failed to create temporary file '{}'",
-                temporary_path.display()
-            )
-        })?;
         write(&mut temporary_file).with_context(|| {
             format!(
                 "Failed to write temporary file '{}'",
@@ -185,6 +200,25 @@ mod tests {
             1,
             "temporary files must be cleaned up"
         );
+    }
+
+    #[test]
+    fn failed_atomic_write_keeps_destination_and_removes_only_its_temporary_file() {
+        let dir = TempDir::new().unwrap();
+        let destination = dir.path().join("a".repeat(255));
+        let peer = dir.path().join(".regressify-peer.tmp");
+        fs::write(&destination, b"original").unwrap();
+        fs::write(&peer, b"other").unwrap();
+        let result = write_with_temporary_file(&destination, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("fixture write failed"))
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("fixture write failed"));
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert_eq!(fs::read(peer).unwrap(), b"other");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        write_file_atomically(&destination, b"replacement").unwrap();
+        assert_eq!(fs::read(destination).unwrap(), b"replacement");
     }
 
     #[test]
