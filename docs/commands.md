@@ -793,7 +793,7 @@ Script details:
 - **Baseline links:** in `test` runs, reports link each scenario's baseline page. When a profile is active, Regressify runs it once more in `ref` mode (scripts included, `REGRESSIFY_MODE=ref`) to learn those URLs, so scripts must give the same result every time they run. If that extra run fails, reports link the tested pages and a warning is printed.
 - **Cancellation:** on timeout or output overflow the script and its descendants are stopped (found with `pgrep` on Unix, `taskkill /T` on Windows). Scripts share the run's process group, so desktop Stop and Ctrl-C also reach them. A script must not leave background processes holding its output; that fails the run.
 - **Authored suites:** the desktop editor validates the suite as authored, before any script runs. Scripts should transform valid values, such as placeholders, rather than fill in required fields.
-- **Invalid output:** if a script's output is not a valid suite, the error names the problem but hides the rejected values.
+- **Invalid output:** each script must return one JSON object with unique keys at every level. Duplicate keys, including repeated header names, fail the run instead of keeping the last value. Errors do not print script output.
 
 ## Browser request overrides
 

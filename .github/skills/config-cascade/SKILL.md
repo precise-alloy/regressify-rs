@@ -31,6 +31,7 @@ description: 'Use when changing workspace, suite, or scenario configuration, def
 1. Keep authentication origin-scoped and secrets out of serialized effective configuration, diagnostics, completion examples, and progress events.
 1. [Request overrides](../../../src/config/request_overrides.rs) match actual browser requests in both modes, not authored URLs. First match wins in scenario, suite, workspace order. Mask identical matchers before dropping disabled rules; stop at `[]`. Validate even shadowed scopes. Keep rules in `ResolvedConfig` for the browser but exclude them from serialized resolved config and errors.
 1. Reject null `User-Agent` and `Accept-Language` but allow replacement strings. Verify received headers in Chromium. Report malformed override entries by position and expected shape only. Redact nested duplicate-key errors in both typed parsing and the generic suite pre-parse.
+1. Parse each replacement script's raw stdout with `UniqueJsonValue`. Reject duplicate keys before another profile item sees the suite, and do not chain parser errors that can contain script output.
 
 ## Checks
 
