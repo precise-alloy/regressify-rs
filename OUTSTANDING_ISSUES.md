@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a late success or cancellation could retire an expired Fetch
+  command before the next timeout check. [CDP](src/test/cdp.rs) now records
+  expiry before releasing the pending entry on both reply and pruning.
 - Resolved: [confirmation](src/test/tabs.rs) could finish while a continuation
   from a removed popup or frame was still outstanding. A controlled late-reply
   fixture now covers rejection and normal cancellation for both targets.
