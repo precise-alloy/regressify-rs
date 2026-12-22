@@ -863,8 +863,10 @@ rules and invalid header names are configuration errors, even if shadowed.
 ### Headers and destinations
 
 Supply `to`, `headers`, or both. Header names ignore case. A string adds or
-replaces a header; `null` removes it. Use printable ASCII and quote numeric
-strings. Duplicate names differing only in case are invalid. Credentials,
+replaces a header; `null` removes it. **`User-Agent` and `Accept-Language`
+can only be replaced**, because Chromium restores them after removal.
+Use printable ASCII and quote numeric strings. Duplicate names differing
+only in case are invalid. Credentials,
 cookies, `Origin`, `Host`, `Sec-*`, `Proxy-*` and transport headers such as
 `Content-Length` are reserved. Use `basicAuth` for origin-scoped Basic Auth.
 Do not put secrets in rules. They are omitted from the page's hook configuration.

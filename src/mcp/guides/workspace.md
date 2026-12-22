@@ -231,7 +231,8 @@ Match the full URL including query, without a fragment. Exact by default;
 `regex: true` uses Rust regex with `$1`, `${name}` and `$$` in destination
 paths, queries and header values. The destination origin must be literal and
 the protocol must stay the same. Supply `to`, `headers`, or both. Header names
-ignore case; null removes a header. Credential and transport headers are
+ignore case; null removes a header. `User-Agent` and `Accept-Language` require
+replacement strings because Chromium restores them on removal. Credential and transport headers are
 reserved. Across origins, original custom headers and credentials are not
 copied. Chromium can still supply destination cookies.
 

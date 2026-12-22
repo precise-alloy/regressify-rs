@@ -499,7 +499,7 @@ pub struct RequestOverride {
         example = "https://cdn.example.com/v1.css"
     )]
     pub to: Option<String>,
-    /// Set request headers by case-insensitive name. A null value removes a header. Never include secrets.
+    /// Set request headers by case-insensitive name. Null removes a header except User-Agent and Accept-Language, which require strings. Never include secrets.
     #[serde(default, deserialize_with = "override_headers")]
     #[schemars(with = "std::collections::BTreeMap<String, Option<String>>")]
     pub headers: std::collections::BTreeMap<String, Option<String>>,

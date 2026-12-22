@@ -111,7 +111,9 @@ inherited rule. Set `requestOverrides: []` to clear inherited rules, or repeat
 one matcher with `disabled: true` instead of `to` and `headers` to disable it.
 
 Use `headers` without `to` to change only headers. Set a header to `null` to
-remove it. Exact URLs include the query. With `regex: true`, a Rust regex
+remove it. Chromium restores `User-Agent` and `Accept-Language`, so use a
+replacement string instead of `null` for those two headers.
+Exact URLs include the query. With `regex: true`, a Rust regex
 matches the entire URL; use `$1` or `${name}` in the new path, query or headers.
 Keep the protocol unchanged and the destination origin literal. Only use
 trusted destinations: even POST bodies go to the new server. Never put secrets

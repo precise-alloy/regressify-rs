@@ -122,6 +122,11 @@ impl Rule {
                     ),
                 "credential and browser-controlled headers cannot be overridden"
             );
+            // Chromium restores these defaults at the HTTP layer after Fetch.
+            ensure!(
+                value.is_some() || !matches!(name, "user-agent" | "accept-language"),
+                "User-Agent and Accept-Language cannot be removed; provide a replacement string"
+            );
             let template = value
                 .as_deref()
                 .map(|text| {
@@ -411,6 +416,21 @@ to: https://cdn.example/archive/$1.css
             .unwrap();
         assert!(got.url.is_none());
         assert_eq!(got.headers["x-text"].as_deref(), Some("literal$1"));
+    }
+
+    #[test]
+    fn browser_generated_headers_allow_replacement_but_not_removal() {
+        for name in ["UsEr-AgEnT", "accept-language"] {
+            let mut rule: RequestOverride = serde_json::from_value(json!({
+                "from":"https://example.com/", "headers":{(name):null}
+            }))
+            .unwrap();
+            let error = validate("workspace", Some(std::slice::from_ref(&rule))).unwrap_err();
+            assert!(error.to_string().contains("cannot be removed"));
+            rule.headers
+                .insert(name.to_owned(), Some("replacement".into()));
+            validate("workspace", Some(&[rule])).unwrap();
+        }
     }
 
     #[test]
