@@ -12,6 +12,7 @@ description: 'Use when changing desktop YAML/JSON or plain-text document edits, 
 ## Procedure and Invariants
 
 1. Preserve editable invalid source. Syntax parsing, schema diagnostics, and the save gate are distinct; schema-invalid but parseable source can still use Fields. Duplicate JSON keys are rejected by the raw parser before `Value` can collapse them; Fields must not rewrite such drafts, including nested/escaped-key duplicates.
+1. Parse structured Fields fragments through `UniqueJsonValue` before writing back to Source. Reject duplicate YAML/JSON keys and keep request override parser details out of field errors.
 1. Treat blank/comment-only workspace YAML as defaults through kind-aware document parsing, without rewriting its source. First-field edits and resetting the last field must round-trip and undo exactly. Explicit nulls and blank non-workspace or JSON documents remain invalid.
 1. For YAML structural edits preserve comments, quoting, anchors, and untouched formatting. Compare the resulting parsed value with the expected semantic edit; reject a lossy library rewrite without changing the user's draft.
 1. Removing the last nested mapping entry with yaml-edit 0.3.1 can leave an orphaned `INDENT` token before the next parent-level key. Preserve the targeted cleanup in `apply_yaml` and the starter-suite reset regression; never bypass the semantic guard to accept it.
