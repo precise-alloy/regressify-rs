@@ -284,6 +284,10 @@ pub(super) fn redact(message: &str) -> String {
 mod tests {
     use super::*;
 
+    // Cold Git startup and process-group teardown can exceed 5s on busy Windows
+    // runners. Keep this guard below the 30s sleeper, not the deadline under test.
+    const FIXTURE_BUDGET: Duration = Duration::from_secs(15);
+
     #[cfg(windows)]
     #[test]
     fn grouped_git_commands_do_not_create_a_console_window() {
@@ -401,7 +405,7 @@ mod tests {
                 .to_string()
                 .contains("timed out")
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < FIXTURE_BUDGET);
     }
 
     #[test]
@@ -439,7 +443,7 @@ mod tests {
                 error.contains(if cancelled { "cancelled" } else { "timed out" }),
                 "{error}"
             );
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < FIXTURE_BUDGET);
         }
     }
 
@@ -452,7 +456,7 @@ mod tests {
                 ["rev-parse", "--show-toplevel"],
                 None,
                 &Cancellation::default(),
-                Duration::from_secs(5),
+                FIXTURE_BUDGET,
             )
             .unwrap();
             output.ensure_success().unwrap();
@@ -472,7 +476,7 @@ mod tests {
                 ["init"],
                 None,
                 &Cancellation::default(),
-                Duration::from_secs(5),
+                FIXTURE_BUDGET,
             )
             .unwrap()
             .ensure_success()
