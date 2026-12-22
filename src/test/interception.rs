@@ -117,13 +117,13 @@ impl Policy {
         if commands.is_empty() {
             return Ok(None);
         }
-        let listener = self.listen(client.clone(), session, popup && self.overrides_requests())?;
+        let listener = self.listen(client.clone(), session, popup)?;
         client.call_all(session, commands).await?;
         listener.check()?;
         Ok(Some(listener))
     }
 
-    fn listen(&self, client: Client, session: &str, wait_for_popup: bool) -> Result<Interception> {
+    fn listen(&self, client: Client, session: &str, popup: bool) -> Result<Interception> {
         let Self {
             entries,
             rules,
@@ -136,8 +136,8 @@ impl Policy {
         // affects the listener for the tab that lost the event.
         let listener_failure = self.override_failure().unwrap_or_default();
         let failure = listener_failure.clone();
-        let (mut events, checkpoint) = client.request_events(id.clone(), failure.clone())?;
-        let (popup_ready, mut ready) = if wait_for_popup {
+        let (mut events, checkpoint) = client.request_events(id.clone(), failure.clone(), popup)?;
+        let (popup_ready, mut ready) = if popup && self.overrides_requests() {
             let (send, receive) = tokio::sync::oneshot::channel();
             (Some(send), Some(receive))
         } else {

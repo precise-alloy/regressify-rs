@@ -149,20 +149,25 @@ impl TrackedEvents {
 impl Drop for TrackedEvents {
     fn drop(&mut self) {
         if let Some((router, session)) = &self.route {
-            router
+            let route = router
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(session);
+            if let Some(popup) = route.and_then(|route| route.popup_session) {
+                router.popup_handler_lost(&popup);
+            }
         }
     }
 }
 
 const EVENT_CAPACITY: usize = 1024;
+pub(super) const POPUP_HANDLER_LOST: &str = "Regressify.popupHandlerLost";
 
 struct RequestRoute {
     sender: mpsc::Sender<Event>,
     failure: RequestFailure,
+    popup_session: Option<Arc<str>>,
 }
 
 struct EventRouter {
@@ -188,6 +193,7 @@ impl EventRouter {
         self: &Arc<Self>,
         session: Arc<str>,
         failure: RequestFailure,
+        watch_popup: bool,
     ) -> Result<(TrackedEvents, Checkpoint)> {
         let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         let mut sessions = self
@@ -198,10 +204,27 @@ impl EventRouter {
             !sessions.contains_key(&session),
             "Duplicate CDP request listener"
         );
-        sessions.insert(session.clone(), RequestRoute { sender, failure });
+        sessions.insert(
+            session.clone(),
+            RequestRoute {
+                sender,
+                failure,
+                popup_session: watch_popup.then(|| session.clone()),
+            },
+        );
         let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Requests(receiver));
         events.route = Some((self.clone(), session));
         Ok((events, checkpoint))
+    }
+
+    fn popup_handler_lost(&self, session: &str) {
+        // Queue local loss alongside detach events so the same target checkpoint
+        // waits for cleanup without draining healthy background requests.
+        let _ = self.targets.send(Event {
+            method: POPUP_HANDLER_LOST.into(),
+            session_id: None,
+            params: json!({"sessionId": session}),
+        });
     }
 
     fn dispatch(&self, event: Event) {
@@ -218,8 +241,8 @@ impl EventRouter {
         if let Some(id) = event.session_id.as_deref()
             && (event.method.starts_with("Fetch.") || event.method.starts_with("Network."))
         {
-            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(route) = sessions.get(id) {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(route) = sessions.get_mut(id) {
                 #[cfg(test)]
                 if event.method == "Fetch.requestPaused" && self.pauses.receiver_count() > 0 {
                     let _ = self.pauses.send(event.clone());
@@ -237,6 +260,9 @@ impl EventRouter {
                     // before it gets another chance to detect a full queue.
                     if let Err(mpsc::error::TrySendError::Full(_)) = route.sender.try_send(event) {
                         route.failure.record("Fetch event queue overflowed");
+                        if let Some(popup) = route.popup_session.take() {
+                            self.popup_handler_lost(&popup);
+                        }
                     }
                 }
                 return;
@@ -326,8 +352,9 @@ impl Client {
         &self,
         session: Arc<str>,
         failure: RequestFailure,
+        watch_popup: bool,
     ) -> Result<(TrackedEvents, Checkpoint)> {
-        self.events.request_events(session, failure)
+        self.events.request_events(session, failure, watch_popup)
     }
 
     #[cfg(test)]
@@ -518,16 +545,42 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[test]
+    fn popup_loss_notifies_the_tracker_once_on_exit_or_first_overflow() {
+        let router = Arc::new(EventRouter::new());
+        let mut targets = router.targets.subscribe();
+        for (id, overflow) in [("stopped", false), ("overloaded", true)] {
+            let (events, _) = router
+                .request_events(id.into(), RequestFailure::default(), true)
+                .unwrap();
+            if overflow {
+                for _ in 0..EVENT_CAPACITY + 3 {
+                    router.dispatch(Event {
+                        method: "Fetch.requestPaused".into(),
+                        session_id: Some(id.into()),
+                        params: Value::Null,
+                    });
+                }
+                assert_eq!(targets.len(), 1);
+            }
+            drop(events);
+            let loss = targets.try_recv().unwrap();
+            assert_eq!(loss.method, POPUP_HANDLER_LOST);
+            assert_eq!(loss.params["sessionId"], id);
+            assert!(targets.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn request_queue_ignores_busy_peers_and_preserves_checkpoint_order() {
         let router = Arc::new(EventRouter::new());
         let child_failure = RequestFailure::default();
         let peer_failure = RequestFailure::default();
         let (mut requests, checkpoint) = router
-            .request_events("child".into(), child_failure.clone())
+            .request_events("child".into(), child_failure.clone(), false)
             .unwrap();
         let (peer, _) = router
-            .request_events("peer".into(), peer_failure.clone())
+            .request_events("peer".into(), peer_failure.clone(), false)
             .unwrap();
         let mut general = router.general.subscribe();
         let mut targets = router.targets.subscribe();
@@ -575,13 +628,13 @@ mod tests {
         assert_eq!(targets.try_recv().unwrap().params["id"], 6);
         assert!(
             router
-                .request_events("child".into(), RequestFailure::default())
+                .request_events("child".into(), RequestFailure::default(), false)
                 .is_err()
         );
         drop(requests);
         assert!(
             router
-                .request_events("child".into(), RequestFailure::default())
+                .request_events("child".into(), RequestFailure::default(), false)
                 .is_ok()
         );
     }
