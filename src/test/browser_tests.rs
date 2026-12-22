@@ -2083,6 +2083,15 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
     let log = record(seen.clone());
     let other = Site::new(move |request| {
         let request = log(request);
+        if request.url() == "/popup-entry" {
+            let _ = request.respond(
+                Response::from_string("")
+                    .with_status_code(307)
+                    .with_header(Header::from_bytes("Location", "/popup-finish").unwrap())
+                    .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap()),
+            );
+            return;
+        }
         let (kind, body) = match request.url() {
             "/frame" => (
                 "text/html",
@@ -2098,6 +2107,9 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
         let _ = request.respond(
             Response::from_string(body)
                 .with_header(Header::from_bytes("Content-Type", kind).unwrap())
+                .with_header(
+                    Header::from_bytes("Access-Control-Allow-Headers", "X-Private").unwrap(),
+                )
                 .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap()),
         );
     })?;
@@ -2137,7 +2149,10 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
                 .with_header(Header::from_bytes("Content-Type", "text/css").unwrap()),
             "/popup-real" => {
                 html(r#"<link rel=stylesheet href='/popup-v2.css'><body>
-                    <button id="popup" onclick="setInterval(() => fetch('/busy?popup=' + performance.now()), 5)">start</button>"#.to_owned())
+                    <button onclick="setInterval(() => fetch('/busy?popup=' + performance.now()), 5)">start</button>
+                    <script>fetch('/popup-start',{headers:{'X-Private':'drop'}}).then(r => {
+                      if (r.ok) document.querySelector('button').id = 'popup';
+                    });</script>"#.to_owned())
             }
             "/redirect" => Response::from_string("")
                 .with_status_code(302)
@@ -2169,6 +2184,7 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
                 {"from":format!("{origin}/authored"),"to":format!("{origin}/page")},
                 {"from":format!("{origin}/v2.css"),"to":format!("{origin}/wrong")},
                 {"from":format!("{origin}/popup"),"to":format!("{origin}/popup-real")},
+                {"from":format!("{origin}/popup-start"),"to":format!("{cross}/popup-entry")},
                 {"from":format!("{origin}/popup-v2.css"),"to":format!("{origin}/popup-v1.css")},
                 {"from":format!("{cross}/frame-v2.css"),"to":format!("{cross}/frame-v1.css")}
             ]
@@ -2227,6 +2243,7 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
             "/submit/17",
             "/frame-v2.css",
             "/popup",
+            "/popup-start",
             "/popup-v2.css",
         ] {
             assert!(!paths.contains(&unexpected), "{mode}: {paths:?}");
@@ -2257,6 +2274,16 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
         find("/frame-v1.css");
         find("/popup-real");
         find("/popup-v1.css");
+        for hop in ["/popup-entry", "/popup-finish"] {
+            let get = requests
+                .iter()
+                .find(|r| r["url"] == hop && r["method"] == "GET")
+                .unwrap_or_else(|| panic!("missing popup GET {hop} in {mode}"));
+            assert!(
+                get["private"].is_null() && get["referer"].is_null(),
+                "{hop}"
+            );
+        }
     }
     let report: Value = serde_json::from_slice(&std::fs::read(
         path.join(".regressify/wire/bitmaps_test/test/report.json"),

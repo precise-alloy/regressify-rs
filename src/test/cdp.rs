@@ -118,23 +118,34 @@ impl Client {
     }
 
     #[cfg(test)]
-    pub(super) fn with_command_filter(
+    pub(super) fn with_rejected_command(
         mut self,
-        mut filter: impl FnMut(&'static str) -> Result<()> + Send + 'static,
-    ) -> Self {
-        // Exercise the real command queue, including batches, with a rejected setup reply.
+        method: &'static str,
+        mut observe: impl FnMut(&'static str) + Send + 'static,
+    ) -> (Self, oneshot::Sender<()>) {
+        // Hold one response without blocking later commands in the same CDP batch.
         let (sender, mut receiver) = mpsc::channel::<Request>(64);
         let downstream = std::mem::replace(&mut self.requests, sender);
+        let (reject, wait) = oneshot::channel();
         tokio::spawn(async move {
+            let mut wait = Some(wait);
             while let Some(request) = receiver.recv().await {
-                if let Err(error) = filter(request.method) {
-                    let _ = request.reply.send(Err(error));
+                observe(request.method);
+                if request.method == method
+                    && let Some(wait) = wait.take()
+                {
+                    tokio::spawn(async move {
+                        let _ = wait.await;
+                        let _ = request.reply.send(Err(anyhow!(
+                            "CDP command failed: fixture rejected {method}"
+                        )));
+                    });
                 } else if downstream.send(request).await.is_err() {
                     break;
                 }
             }
         });
-        self
+        (self, reject)
     }
 
     pub async fn execute<C: Command>(&self, session: &str, command: C) -> Result<C::Response> {

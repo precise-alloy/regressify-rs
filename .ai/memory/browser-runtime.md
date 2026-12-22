@@ -95,15 +95,15 @@ Verified: 2026-12-22
   direct popup of the active page (including iframe openers and `noopener`),
   `previous` steps through selection history, and `original` selects the initial
   page. URL filters share wait matching/replacements; multiple matches fail.
-- Confirm `Fetch.enable` before resuming a popup, but batch `Page.enable` and
-  `Network.enable` with resume: both can block while paused. Chromiumoxide reapplies
+- Confirm `Fetch.enable` before resuming a popup. Batch Page and Network with
+  resume; the initial document needs its matching Network event to proceed
+  before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
+  Chromiumoxide reapplies
   launch emulation to popups, so each capture's launch viewport must match.
-  The live tab fixtures verify first-script dimensions, redirects, and nested tabs.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.
-  Desktop schema/completion checks and the native `switch_tab_can_be_added_from_navigation_menu`
-  regression verify authoring the same action in the app.
+  The native `switch_tab_can_be_added_from_navigation_menu` test verifies authoring.
 - [Expanded actions](../../src/test/gestures.rs) use complete CDP gestures with
   owned input cleanup; the pinned bindings need explicit empty touchPoints and
   drag items arrays. Native HTML5 data and confined regular file drops are distinct.

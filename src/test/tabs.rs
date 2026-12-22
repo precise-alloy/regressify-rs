@@ -120,7 +120,7 @@ impl Tabs {
                         }
                         // Confirm interception before queuing any resume. Page.enable
                         // can block while paused, so keep it in the later resume batch.
-                        let listener = if owned || intercept {
+                        let mut listener = if owned || intercept {
                             policy
                                 .install_session(connection.clone(), session, owned)
                                 .await?
@@ -155,6 +155,9 @@ impl Tabs {
                             has_touch,
                         )?;
                         connection.call_all(session, commands).await?;
+                        if let Some(listener) = &mut listener {
+                            listener.confirm_popup_setup()?;
+                        }
                         Ok(listener)
                     })
                     .await
@@ -534,10 +537,11 @@ fn popup_commands(
     intercept: bool,
     has_touch: bool,
 ) -> Result<Vec<(&'static str, Value)>> {
-    let mut commands = vec![("Page.enable", json!({}))];
+    let mut commands = Vec::new();
     if intercept {
         commands.push(("Network.enable", json!({})));
     }
+    commands.push(("Page.enable", json!({})));
     commands.push((
         "Emulation.setTouchEmulationEnabled",
         touch_emulation_params(has_touch)?,
@@ -604,6 +608,7 @@ mod tests {
     #[ignore = "requires managed Chromium and loopback targets"]
     async fn rejected_fetch_setup_never_releases_a_protected_child() -> Result<()> {
         use super::super::browser_tests::{Site, launch_browser};
+        use futures::FutureExt;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tiny_http::{Header, Response};
 
@@ -619,31 +624,46 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("paused-child", Default::default()).await?;
         let result: Result<()> = async {
-            for script in [
-                format!("setTimeout(() => window.open('{child}'), 0); true"),
-                format!("setTimeout(() => document.body.appendChild(document.createElement('iframe')).src = '{child}', 0); true"),
+            let popup = format!("setTimeout(() => window.open('{child}'), 0); true");
+            for (script, reject_method, close_popup) in [
+                (popup.clone(), "Fetch.enable", true),
+                (format!("setTimeout(() => document.body.appendChild(document.createElement('iframe')).src = '{child}', 0); true"), "Fetch.enable", false),
+                (popup, "Network.enable", true),
             ] {
                 let page = browser.new_page("about:blank").await?;
-                let rejected = Arc::new(AtomicBool::new(false));
                 let resumed = Arc::new(AtomicBool::new(false));
-                let (reject, resume) = (rejected.clone(), resumed.clone());
-                let client = Client::connect(&browser).await?.with_command_filter(move |method| {
-                    if method == "Fetch.enable" {
-                        reject.store(true, Ordering::SeqCst);
-                        bail!("CDP command failed: fixture rejected Fetch.enable");
-                    }
+                let continued = Arc::new(tokio::sync::Notify::new());
+                let closed = Arc::new(AtomicBool::new(false));
+                let resume = resumed.clone();
+                let (sent, close) = (continued.clone(), closed.clone());
+                let (client, reject) = Client::connect(&browser).await?.with_rejected_command(reject_method, move |method| {
                     if method == "Runtime.runIfWaitingForDebugger" {
                         resume.store(true, Ordering::SeqCst);
                     }
-                    Ok(())
+                    if method == "Fetch.continueRequest" {
+                        sent.notify_one();
+                    }
+                    if method == "Target.closeTarget" {
+                        close.store(true, Ordering::SeqCst);
+                    }
                 });
                 let storage = Arc::new(StorageState::install_with_client(client.clone(), &page, None, &site.origin).await?);
                 let tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy.clone()).await?;
                 page.goto(site.origin.as_str()).await?;
+                let mut events = client.subscribe();
                 page.evaluate(script).await?;
+                if reject_method == "Network.enable" {
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while events.recv().await?.method != "Fetch.requestPaused" {}
+                        Ok::<_,anyhow::Error>(())
+                    }).await??;
+                    ensure!(tokio::time::timeout(Duration::from_millis(200), continued.notified()).await.is_err(),
+                        "continued a request before Network.enable was acknowledged");
+                }
+                reject.send(()).map_err(|_| anyhow!("setup command was not held"))?;
                 let error = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
-                        if let Err(error) = tabs.check().await {
+                        if let Err(error) = tabs.check().await && (!close_popup || closed.load(Ordering::SeqCst)) {
                             break error;
                         }
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -651,8 +671,9 @@ mod tests {
                 }).await?;
                 // Drain any resume already queued after the rejected command.
                 client.call(None, "Target.getTargets", json!({})).await?;
-                ensure!(rejected.load(Ordering::SeqCst) && error.to_string().contains("interception"));
-                ensure!(!resumed.load(Ordering::SeqCst), "released an unprotected child");
+                ensure!(error.to_string().contains("interception"));
+                ensure!(resumed.load(Ordering::SeqCst) == (reject_method == "Network.enable"), "wrong child release order");
+                ensure!(continued.notified().now_or_never().is_none(), "sent a popup request despite rejected {reject_method}");
                 page.close().await?;
             }
             Ok(())
