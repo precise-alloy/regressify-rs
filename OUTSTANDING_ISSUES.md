@@ -5,6 +5,15 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a failed override during a selector screenshot could leave a PNG
+  that `ref` promoted and reported as passing. [Scenario capture](src/test/test_scenario.rs)
+  now invalidates just the pending target. The `request_overrides_late_errors`
+  regression covers terminal saves, finals, multiple selectors and prior baselines.
+- Resolved: popup requests could continue without Network tracking, and a
+  redirect gaining a Network ID could lose its previous Fetch-only policy.
+  [Interception](src/test/interception.rs) now waits for tracking and checks
+  the prior Fetch ID on a miss. Chromium restores `User-Agent` and
+  `Accept-Language`, so preflight now rejects removal of these two headers.
 - Resolved: [child setup](src/test/tabs.rs) could resume a popup or frame
   without confirming interception. A rejected `Fetch.enable` now fails the
   scenario without releasing that child. The iframe document redirect test

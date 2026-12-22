@@ -23,6 +23,7 @@ pub(super) struct Interception {
     pub session: Arc<str>,
     task: tokio::task::JoinHandle<Result<()>>,
     failure: Arc<OnceLock<&'static str>>,
+    popup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 // Fetch is session-scoped. Authentication and rewrites must share one listener:
@@ -107,13 +108,13 @@ impl Policy {
         if commands.is_empty() {
             return Ok(None);
         }
-        let listener = self.listen(client.clone(), session);
+        let listener = self.listen(client.clone(), session, popup && self.overrides_requests());
         client.call_all(session, commands).await?;
         listener.check()?;
         Ok(Some(listener))
     }
 
-    fn listen(&self, client: Client, session: &str) -> Interception {
+    fn listen(&self, client: Client, session: &str, wait_for_popup: bool) -> Interception {
         let Self {
             entries,
             rules,
@@ -123,7 +124,14 @@ impl Policy {
         let id: Arc<str> = session.into();
         let session = id.clone();
         let mut events = client.subscribe();
+        let (popup_ready, mut ready) = if wait_for_popup {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            (Some(send), Some(receive))
+        } else {
+            (None, None)
+        };
         let task = tokio::spawn(async move {
+            let mut document_id = None;
             let mut attempted = HashSet::new();
             loop {
                 let event = events
@@ -134,12 +142,30 @@ impl Policy {
                     continue;
                 }
                 match event.method.as_str() {
+                    "Network.requestWillBeSent"
+                        if ready.is_some()
+                            && document_id.is_none()
+                            && event.params["type"] == "Document" =>
+                    {
+                        document_id = event.params["requestId"].as_str().map(str::to_owned);
+                    }
                     "Network.loadingFinished" | "Network.loadingFailed" => {
                         if let Some(id) = event.params["requestId"].as_str() {
                             redirects.lock().await.remove(id);
                         }
                     }
                     "Fetch.requestPaused" => {
+                        // Chromium can defer Network.enable's reply until the initial
+                        // document commits. Only that document may use its matching
+                        // Network event as proof that tracking is already active.
+                        let tracked_document = event.params["resourceType"] == "Document"
+                            && document_id
+                                .as_deref()
+                                .is_some_and(|id| event.params["networkId"] == id);
+                        if !tracked_document && let Some(ack) = ready.take() {
+                            ack.await
+                                .map_err(|_| anyhow!("Popup setup was cancelled"))?;
+                        }
                         let params =
                             continuation(&event.params, &rules, &mut *redirects.lock().await);
                         let pass_through = params.as_ref().is_ok_and(|params| {
@@ -209,11 +235,21 @@ impl Policy {
             session: id,
             task,
             failure: self.failure.clone(),
+            popup_ready,
         }
     }
 }
 
 impl Interception {
+    pub fn confirm_popup_setup(&mut self) -> Result<()> {
+        if let Some(ready) = self.popup_ready.take() {
+            ready
+                .send(())
+                .map_err(|_| anyhow!("Popup request handler stopped during setup"))?;
+        }
+        self.check()
+    }
+
     pub fn check(&self) -> Result<()> {
         if let Some(message) = self.failure.get() {
             return Err(anyhow!("{message}"));
