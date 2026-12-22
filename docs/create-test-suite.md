@@ -133,9 +133,11 @@ If the screenshot depends on response data, add an explicit `wait` before
 capture, for example `wait: "#results-loaded"` for an element that appears
 once the data is displayed.
 
-If Chromium rejects a command to continue a request or authentication
-challenge, that tab's screenshot fails. A healthy selected popup can still
-pass after a rejection on the opener. Returning to the failed opener with
+Chromium can cancel a paused request during navigation. A timely cancellation
+does not fail the screenshot. Other rejections and timeouts when continuing
+a request or authentication challenge fail that tab's screenshot.
+A healthy selected popup can still pass after a rejection on the opener.
+Returning to the failed opener with
 `switchTab` or `closeTab: current` fails that action before the opener's
 ready hooks run. Losing the original interception session fails the scenario
 regardless of which tab is selected. With request overrides, any tab's
