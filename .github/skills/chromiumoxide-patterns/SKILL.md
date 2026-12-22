@@ -32,6 +32,7 @@ description: 'Use when changing Chromium launch, CDP commands, request intercept
 1. Touch capability does not propagate to OOPIF targets. Touch jobs install the tab tracker even without switchTab; recursively pause/configure iframe targets before scripts, including popup children. Keep failed setup visible through tracker health rather than enabling touch only when an action starts.
 1. [Interception](../../../src/test/interception.rs) shares one Fetch listener per session for Basic Auth and request overrides. Enable Network on every covered target for CORS redirect IDs. Carry filtering across sessions and preserve preflight fields. Clearing `Referer` requires an explicit empty value and reasserting the URL on same-job redirects. Test what the server receives, not just the CDP payload.
 1. Gate popup requests until setup succeeds. The initial document can block the Network reply; only let it through early with a matching `Network.requestWillBeSent` ID. Look up redirect policy by Network ID, then by prior Fetch ID on a miss.
+1. Before confirming a capture, checkpoint the serial target tracker and then the Fetch listeners. Include queued and in-flight work for unselected owned popups and frames. Bound the wait by the existing timeouts; drain a fixed backlog, not future network traffic.
 
 The runtime uses a vendored selector engine for CSS/text/XPath/shadow DOM and CDP contexts for cross-origin frames. Preserve that contract rather than substituting raw querySelector. All user scripts execute inside Chromium; do not launch Node or attach Playwright. Use explicit expression evaluation for classic scripts rather than implicit function-call detection.
 
@@ -44,6 +45,7 @@ cargo test --lib test::runtime::tests
 cargo test --lib test::interception::tests
 cargo test --lib test::browser_tests::request_overrides_ -- --ignored
 cargo test --lib rejected_fetch_setup_never_releases -- --ignored
+cargo test --lib capture_waits_for_in_flight_and_queued -- --ignored
 ```
 
 Run `cargo test --lib test::browser_tests::navigation_ -- --ignored` with managed Chromium to cover a 31-second document response, explicit timeout expiry, full load, and network idle. The slow-document fixture must cross the ordinary CDP command deadline; do not shorten its delay below 30 seconds.

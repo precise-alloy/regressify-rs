@@ -17,10 +17,11 @@ use crate::{
     types::{BasicAuth, RequestOverride},
 };
 
-use super::cdp::Client;
+use super::cdp::{Checkpoint, Client};
 
 pub(super) struct Interception {
     pub session: Arc<str>,
+    pub checkpoint: Checkpoint,
     task: tokio::task::JoinHandle<Result<()>>,
     failure: Arc<OnceLock<&'static str>>,
     popup_ready: Option<tokio::sync::oneshot::Sender<()>>,
@@ -123,7 +124,7 @@ impl Policy {
         } = self.clone();
         let id: Arc<str> = session.into();
         let session = id.clone();
-        let mut events = client.subscribe();
+        let (mut events, checkpoint) = client.tracked_events();
         let (popup_ready, mut ready) = if wait_for_popup {
             let (send, receive) = tokio::sync::oneshot::channel();
             (Some(send), Some(receive))
@@ -233,6 +234,7 @@ impl Policy {
         });
         Interception {
             session: id,
+            checkpoint,
             task,
             failure: self.failure.clone(),
             popup_ready,

@@ -367,6 +367,17 @@ impl ScenarioPage<'_> {
         Ok(())
     }
 
+    async fn confirm_capture(&mut self) -> Result<()> {
+        if let Some(tabs) = &self.tabs {
+            tabs.confirm_capture(self.interception.as_ref()).await?;
+        }
+        if let Some(listener) = &self.interception {
+            listener.check()?;
+        }
+        *self.pending = None;
+        Ok(())
+    }
+
     async fn exec(
         &mut self,
         browser: &Browser,
@@ -472,8 +483,7 @@ impl ScenarioPage<'_> {
         )
         .await?;
         if self.pending.is_some() {
-            self.check_interception().await?;
-            *self.pending = None;
+            self.confirm_capture().await?;
         }
         Ok(())
     }
@@ -909,8 +919,7 @@ async fn run_scenario_capture_inner(
             )
             .await?;
             if index + 1 < screenshot_types.len() {
-                active.check_interception().await?;
-                *active.pending = None;
+                active.confirm_capture().await?;
             }
         }
         Ok(())
@@ -918,9 +927,7 @@ async fn run_scenario_capture_inner(
     .await;
     restore_after(simplifier.as_ref(), &active.page, captured).await?;
     // Requests can start while Chromium is rendering the final screenshot.
-    active.check_interception().await?;
-    *active.pending = None;
-    Ok(())
+    active.confirm_capture().await
 }
 
 /// Apply urlReplacements from the test suite to a URL.
@@ -1543,6 +1550,86 @@ mod tests {
                     assert_eq!(offsets, json!([0, 0]), "{id}");
                     page.close().await?;
                 }
+            }
+            Ok(())
+        }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium; delayed request continuation on loopback"]
+    async fn capture_waits_for_in_flight_and_queued_request_overrides() -> Result<()> {
+        use super::super::{
+            browser_tests::{Site, launch_browser},
+            cdp::Client,
+            interception::Policy,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let _ = request.respond(
+                Response::from_string("<link rel=icon href='data:,'><body>fixture</body>")
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("pending-request", Default::default()).await?;
+        let result: Result<()> = async {
+            for (kind, queued, reject) in [
+                (ScreenshotType::Final, false, true),
+                (ScreenshotType::Step("late".into()), true, false),
+                (ScreenshotType::Viewport, false, false),
+            ] {
+                let page = browser.new_page("about:blank").await?;
+                page.goto(site.origin.as_str()).await?;
+                let held = Arc::new(tokio::sync::Notify::new());
+                let started = held.clone();
+                let (client, release) = Client::connect(&browser).await?.with_held_command("Fetch.continueRequest", move |method| {
+                    if method == "Fetch.continueRequest" { started.notify_one(); }
+                });
+                let runtime = super::super::runtime::Runtime::with_client(client.clone(), &page).await?;
+                let storage = Arc::new(super::super::storage_state::StorageState::install_with_client(
+                    client.clone(), &page, None, &site.origin).await?);
+                let rules = serde_json::from_value::<Vec<_>>(json!([
+                    {"from":format!("{}/held",site.origin),"headers":{"X-Test":"one"}},
+                    {"from":format!("{}/queued",regex::escape(&site.origin)),"regex":true,"to":"https://localhost/blocked"}
+                ]))?;
+                let policy = Policy::new(&[], &rules)?;
+                let interception = policy.install_with_client(client.clone(), &page).await?;
+                let tabs = super::super::tabs::Tabs::install(&page, storage.clone(), &Default::default(), None, false, policy).await?;
+                let mut pending = Some(kind);
+                let mut active = ScenarioPage { page, runtime, storage, interception, tabs:Some(tabs), pending:&mut pending };
+                active.page.evaluate("fetch('/held').catch(() => {}); true").await?;
+                tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
+                if queued {
+                    let mut events = client.subscribe();
+                    active.page.evaluate("fetch('/queued').catch(() => {}); true").await?;
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while events.recv().await?.method != "Fetch.requestPaused" {}
+                        Ok::<_,anyhow::Error>(())
+                    }).await??;
+                }
+                active.page.screenshot(chromiumoxide::page::ScreenshotParams::builder().build()).await?;
+                {
+                    let mut confirmation = std::pin::pin!(active.confirm_capture());
+                    anyhow::ensure!(tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut()).await.is_err(),
+                        "confirmed a capture with a paused request");
+                    let reply = if reject { Err(anyhow!("CDP command failed: rejected continuation")) } else { Ok(()) };
+                    release.send(reply).map_err(|_| anyhow!("continuation was not held"))?;
+                    if queued || reject {
+                        let error = confirmation.await.unwrap_err();
+                        anyhow::ensure!(error.to_string().contains("request override"), "{error}");
+                    } else {
+                        confirmation.await?;
+                    }
+                }
+                anyhow::ensure!(active.pending.is_some() == (queued || reject));
+                active.page.close().await?;
             }
             Ok(())
         }.await;
