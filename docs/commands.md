@@ -808,7 +808,9 @@ Chromium, including navigations, stylesheets, fonts, scripts, fetch/XHR,
 frames, and popup pages. A stylesheet's font files are separate requests:
 add matching rules if they also need a header. If Chromium cannot enable
 interception on an owned popup or frame, the scenario fails even if you
-never switch to it. Before accepting a screenshot, Regressify waits for
+never switch to it. Only a popup's main document may start while Chromium
+acknowledges network tracking. An iframe in a blank popup must wait for
+setup like other resources. Before accepting a screenshot, Regressify waits for
 pending override setup and request handling, including replacement frame
 sessions, within `elementTimeout` and the overall scenario deadline. It does
 not wait for the site to become idle.

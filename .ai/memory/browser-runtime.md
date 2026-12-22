@@ -96,7 +96,7 @@ Verified: 2026-12-22
   `previous` steps through selection history, and `original` selects the initial
   page. URL filters share wait matching/replacements; multiple matches fail.
 - Confirm `Fetch.enable` before resuming a popup. Batch Page and Network with
-  resume; the initial document needs its matching Network event to proceed
+  resume; only the popup main frame with a matching Network ID may proceed
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
   Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
 - [CDP](../../src/test/cdp.rs) latches original Fetch detach and records rejections before reply delivery; rendering uses another session.

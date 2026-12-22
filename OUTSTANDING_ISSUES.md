@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a blank popup's first iframe document could bypass setup.
+  [Fetch](src/test/interception.rs) now checks both the main frame and
+  request ID before allowing an initial document through early.
 - Resolved: [YAML Data](src/helpers/unique_json.rs) no longer treats nested
   keys named `requestOverrides` as configuration. Same-format saves retain
   non-finite values in these mappings and lists. JSON conversion rejects
