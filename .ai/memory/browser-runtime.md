@@ -99,8 +99,8 @@ Verified: 2026-12-22
   resume; the initial document needs its matching Network event to proceed
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
   Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
-- [CDP checkpoints](../../src/test/cdp.rs) drain bounded queues filtered per session.
-  [Tab confirmation](../../src/test/tabs.rs) waits for popup cleanup even with Basic Auth alone.
+- [CDP](../../src/test/cdp.rs) records override queue overflow before detach can
+  hide it. [Tab confirmation](../../src/test/tabs.rs) waits for cleanup after popup session loss.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.

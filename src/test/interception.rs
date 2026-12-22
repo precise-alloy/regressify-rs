@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use anyhow::{Result, anyhow};
@@ -17,13 +17,13 @@ use crate::{
     types::{BasicAuth, RequestOverride},
 };
 
-use super::cdp::{Checkpoint, Client};
+use super::cdp::{Checkpoint, Client, RequestFailure};
 
 pub(super) struct Interception {
     pub session: Arc<str>,
     pub checkpoint: Checkpoint,
     task: tokio::task::JoinHandle<Result<()>>,
-    failure: Arc<OnceLock<&'static str>>,
+    failure: RequestFailure,
     popup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -33,7 +33,7 @@ pub(super) struct Interception {
 pub(super) struct Policy {
     entries: Arc<[BasicAuth]>,
     rules: Arc<[Rule]>,
-    failure: Arc<OnceLock<&'static str>>,
+    failure: RequestFailure,
     // A document redirect can move from a child session to its parent before
     // the next pause. Network request IDs follow the chain across that swap.
     redirects: Arc<tokio::sync::Mutex<Redirects>>,
@@ -73,6 +73,10 @@ impl Policy {
 
     pub fn overrides_requests(&self) -> bool {
         !self.rules.is_empty()
+    }
+
+    pub fn override_failure(&self) -> Option<RequestFailure> {
+        self.overrides_requests().then(|| self.failure.clone())
     }
 
     pub fn enabled(&self) -> bool {
@@ -123,12 +127,16 @@ impl Policy {
         let Self {
             entries,
             rules,
-            failure,
             redirects,
+            ..
         } = self.clone();
         let id: Arc<str> = session.into();
         let session = id.clone();
-        let (mut events, checkpoint) = client.request_events(id.clone())?;
+        // Override failures outlive child sessions. Basic Auth alone only
+        // affects the listener for the tab that lost the event.
+        let listener_failure = self.override_failure().unwrap_or_default();
+        let failure = listener_failure.clone();
+        let (mut events, checkpoint) = client.request_events(id.clone(), failure.clone())?;
         let (popup_ready, mut ready) = if wait_for_popup {
             let (send, receive) = tokio::sync::oneshot::channel();
             (Some(send), Some(receive))
@@ -142,7 +150,7 @@ impl Policy {
                 let event = events
                     .recv()
                     .await
-                    .map_err(|_| anyhow!("Fetch event stream closed or overflowed"))?;
+                    .map_err(|_| anyhow!("Fetch event stream closed"))?;
                 match event.method.as_str() {
                     "Network.requestWillBeSent"
                         if ready.is_some()
@@ -193,7 +201,7 @@ impl Policy {
                                 return Err(error);
                             }
                             // Do not send the original request on failure or leave navigation paused.
-                            failure.get_or_init(|| "Cannot apply browser request override");
+                            failure.record("Cannot apply browser request override");
                             let failed = json!({"requestId":event.params["requestId"],"errorReason":"Failed"});
                             if let Err(error) = client
                                 .call(Some(&session), "Fetch.failRequest", failed)
@@ -241,7 +249,7 @@ impl Policy {
             session: id,
             checkpoint,
             task,
-            failure: self.failure.clone(),
+            failure: listener_failure,
             popup_ready,
         })
     }
@@ -258,9 +266,7 @@ impl Interception {
     }
 
     pub fn check(&self) -> Result<()> {
-        if let Some(message) = self.failure.get() {
-            return Err(anyhow!("{message}"));
-        }
+        self.failure.check()?;
         if self.task.is_finished() {
             return Err(anyhow!(
                 "Browser request handler stopped before the scenario completed"

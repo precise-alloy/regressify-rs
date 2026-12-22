@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -65,15 +65,55 @@ impl Checkpoint {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RequestFailure(Arc<OnceLock<&'static str>>);
+
+impl RequestFailure {
+    pub fn record(&self, message: &'static str) {
+        let _ = self.0.set(message);
+    }
+
+    pub fn check(&self) -> Result<()> {
+        match self.0.get() {
+            Some(message) => Err(anyhow!("{message}")),
+            None => Ok(()),
+        }
+    }
+}
+
+enum EventQueue {
+    Targets(broadcast::Receiver<Event>),
+    Requests(mpsc::Receiver<Event>),
+}
+
+impl EventQueue {
+    fn len(&self) -> usize {
+        match self {
+            Self::Targets(events) => events.len(),
+            Self::Requests(events) => events.len(),
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
+        match self {
+            Self::Targets(events) => events.recv().await,
+            Self::Requests(events) => events
+                .recv()
+                .await
+                .ok_or(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
 pub(super) struct TrackedEvents {
-    events: broadcast::Receiver<Event>,
+    events: EventQueue,
     checks: mpsc::Receiver<oneshot::Sender<()>>,
     pending: Option<(usize, oneshot::Sender<()>)>,
     route: Option<(Arc<EventRouter>, Arc<str>)>,
 }
 
 impl TrackedEvents {
-    fn new(events: broadcast::Receiver<Event>) -> (Self, Checkpoint) {
+    fn new(events: EventQueue) -> (Self, Checkpoint) {
         let (sender, checks) = mpsc::channel(1);
         (
             Self {
@@ -120,10 +160,15 @@ impl Drop for TrackedEvents {
 
 const EVENT_CAPACITY: usize = 1024;
 
+struct RequestRoute {
+    sender: mpsc::Sender<Event>,
+    failure: RequestFailure,
+}
+
 struct EventRouter {
     general: broadcast::Sender<Event>,
     targets: broadcast::Sender<Event>,
-    sessions: Mutex<HashMap<Arc<str>, broadcast::Sender<Event>>>,
+    sessions: Mutex<HashMap<Arc<str>, RequestRoute>>,
     #[cfg(test)]
     pauses: broadcast::Sender<Event>,
 }
@@ -139,8 +184,12 @@ impl EventRouter {
         }
     }
 
-    fn request_events(self: &Arc<Self>, session: Arc<str>) -> Result<(TrackedEvents, Checkpoint)> {
-        let (sender, receiver) = broadcast::channel(EVENT_CAPACITY);
+    fn request_events(
+        self: &Arc<Self>,
+        session: Arc<str>,
+        failure: RequestFailure,
+    ) -> Result<(TrackedEvents, Checkpoint)> {
+        let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         let mut sessions = self
             .sessions
             .lock()
@@ -149,8 +198,8 @@ impl EventRouter {
             !sessions.contains_key(&session),
             "Duplicate CDP request listener"
         );
-        sessions.insert(session.clone(), sender);
-        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        sessions.insert(session.clone(), RequestRoute { sender, failure });
+        let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Requests(receiver));
         events.route = Some((self.clone(), session));
         Ok((events, checkpoint))
     }
@@ -170,7 +219,7 @@ impl EventRouter {
             && (event.method.starts_with("Fetch.") || event.method.starts_with("Network."))
         {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sender) = sessions.get(id) {
+            if let Some(route) = sessions.get(id) {
                 #[cfg(test)]
                 if event.method == "Fetch.requestPaused" && self.pauses.receiver_count() > 0 {
                     let _ = self.pauses.send(event.clone());
@@ -184,7 +233,11 @@ impl EventRouter {
                 ) || (event.method == "Network.requestWillBeSent"
                     && event.params["type"] == "Document")
                 {
-                    let _ = sender.send(event);
+                    // Record loss at enqueue time. Detach can abort a listener
+                    // before it gets another chance to detect a full queue.
+                    if let Err(mpsc::error::TrySendError::Full(_)) = route.sender.try_send(event) {
+                        route.failure.record("Fetch event queue overflowed");
+                    }
                 }
                 return;
             }
@@ -266,16 +319,33 @@ impl Client {
     }
 
     pub fn target_events(&self) -> (TrackedEvents, Checkpoint) {
-        TrackedEvents::new(self.events.targets.subscribe())
+        TrackedEvents::new(EventQueue::Targets(self.events.targets.subscribe()))
     }
 
-    pub fn request_events(&self, session: Arc<str>) -> Result<(TrackedEvents, Checkpoint)> {
-        self.events.request_events(session)
+    pub fn request_events(
+        &self,
+        session: Arc<str>,
+        failure: RequestFailure,
+    ) -> Result<(TrackedEvents, Checkpoint)> {
+        self.events.request_events(session, failure)
     }
 
     #[cfg(test)]
     pub fn observe_pauses(&self) -> broadcast::Receiver<Event> {
         self.events.pauses.subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn overflow_request_queue(&self, session: &str) {
+        // No yield on the single-threaded test runtime: the listener cannot
+        // consume any of these events before its capacity is exceeded.
+        for _ in 0..=EVENT_CAPACITY {
+            self.events.dispatch(Event {
+                method: "Network.loadingFinished".into(),
+                session_id: Some(session.into()),
+                params: json!({"requestId":"fixture"}),
+            });
+        }
     }
 
     #[cfg(test)]
@@ -451,8 +521,14 @@ mod tests {
     #[tokio::test]
     async fn request_queue_ignores_busy_peers_and_preserves_checkpoint_order() {
         let router = Arc::new(EventRouter::new());
-        let (mut requests, checkpoint) = router.request_events("child".into()).unwrap();
-        let (mut peer, _) = router.request_events("peer".into()).unwrap();
+        let child_failure = RequestFailure::default();
+        let peer_failure = RequestFailure::default();
+        let (mut requests, checkpoint) = router
+            .request_events("child".into(), child_failure.clone())
+            .unwrap();
+        let (peer, _) = router
+            .request_events("peer".into(), peer_failure.clone())
+            .unwrap();
         let mut general = router.general.subscribe();
         let mut targets = router.targets.subscribe();
         let send = |session: &str, method: &str, id: u32| {
@@ -473,10 +549,15 @@ mod tests {
             send("peer", "Network.loadingFinished", id);
         }
         send("child", "Network.loadingFinished", 3);
-        assert!(matches!(
-            peer.recv().await,
-            Err(broadcast::error::RecvError::Lagged(_))
-        ));
+        drop(peer);
+        assert!(
+            peer_failure
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        child_failure.check().unwrap();
         let mut done = std::pin::pin!(checkpoint.wait());
         assert!(futures::poll!(&mut done).is_pending());
         assert_eq!(requests.recv().await.unwrap().params["id"], 2);
@@ -492,15 +573,23 @@ mod tests {
         send("child", "Target.detachedFromTarget", 6);
         assert_eq!(general.try_recv().unwrap().params["id"], 5);
         assert_eq!(targets.try_recv().unwrap().params["id"], 6);
-        assert!(router.request_events("child".into()).is_err());
+        assert!(
+            router
+                .request_events("child".into(), RequestFailure::default())
+                .is_err()
+        );
         drop(requests);
-        assert!(router.request_events("child".into()).is_ok());
+        assert!(
+            router
+                .request_events("child".into(), RequestFailure::default())
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn capture_checkpoint_drains_the_backlog_without_waiting_for_idle() {
         let (sender, receiver) = broadcast::channel(4);
-        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Targets(receiver));
         let send = |id| {
             sender
                 .send(Event {
@@ -528,7 +617,7 @@ mod tests {
     #[tokio::test]
     async fn capture_checkpoint_fails_if_the_listener_loses_events() {
         let (sender, receiver) = broadcast::channel(1);
-        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Targets(receiver));
         let mut done = std::pin::pin!(checkpoint.wait());
         assert!(futures::poll!(&mut done).is_pending());
         for _ in 0..2 {
