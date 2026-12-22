@@ -520,6 +520,31 @@ replacementProfile: staging
 
 {% spoiler() %}
 
+requestOverrides
+
+:::::
+
+Type: `RequestOverride[]`. Default: inherit workspace rules.
+
+Change outgoing requests in both `ref` and `test`, including requests made by
+the page. Suite rules precede workspace rules; scenario rules come first.
+The first match wins. Use `[]` to clear inherited rules.
+
+```yaml
+requestOverrides:
+  - from: https://cdn.example/fonts/v2.css
+    to: https://cdn.example/fonts/v1.css
+    headers:
+      Referer: https://reference.example/
+```
+
+See [browser request overrides](commands.md#browser-request-overrides) for
+regex captures, header-only rules, and cross-origin body forwarding.
+
+{% end %}
+
+{% spoiler() %}
+
 urlReplacements
 
 :::::

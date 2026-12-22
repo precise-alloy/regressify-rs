@@ -7,7 +7,7 @@ description: 'Use when changing persist/restore, cookies, origin-scoped localSto
 
 ## Start Here
 
-[Origin tracking](../../../src/test/storage_state.rs), [state paths and files](../../../src/test/capture.rs), and [authentication](../../../src/test/authentication.rs).
+[Origin tracking](../../../src/test/storage_state.rs), [state paths and files](../../../src/test/capture.rs), and [request interception and authentication](../../../src/test/interception.rs).
 
 ## Procedure and Invariants
 

@@ -17,8 +17,8 @@ use tiny_http::{HTTPVersion, Header, Method, Response, StatusCode};
 use crate::types::BasicAuth;
 
 use super::{
-    authentication::Authentication,
     browsers::{LaunchOptions, prepare_browser},
+    interception::Policy,
 };
 
 pub(crate) async fn launch_browser(
@@ -1355,7 +1355,7 @@ async fn expanded_actions_dispatch_trusted_events_and_preserve_frames() -> Resul
         // Positive-path bounds are hang guards: frame loads and tab setup can exceed
         // a few seconds under parallel browser tests. Timeout behavior uses `short` below.
         let touch_config = ResolvedConfig { element_timeout_ms: 30_000, ..Default::default() };
-        let touch_tabs = super::tabs::Tabs::install(&page, storage.clone(), &touch_config, None, true).await?;
+        let touch_tabs = super::tabs::Tabs::install(&page, storage.clone(), &touch_config, None, true, Policy::default()).await?;
         page.goto(outer.origin.as_str()).await?;
         let child = inner.origin.replace("127.0.0.1", "localhost");
         super::runtime::evaluate_main_document(&page, format!("(() => {{ const frame = document.createElement('iframe'); frame.id = 'frame'; frame.width = 1000; frame.height = 600; frame.src = {}; document.body.append(frame); }})()", serde_json::to_string(&child)?)).await?;
@@ -2038,6 +2038,395 @@ target.onclick = async () => {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires managed Chromium; isolated child owns CLI workspace"]
+async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
+    use clap::Parser;
+    use serde_json::{Value, json};
+    if let Some(root) = std::env::var_os("REGRESSIFY_OVERRIDE_FIXTURE") {
+        let mode = std::env::var("REGRESSIFY_OVERRIDE_MODE")?;
+        let args: Vec<std::ffi::OsString> = vec![
+            "regressify".into(),
+            "--root".into(),
+            root,
+            "--run-id".into(),
+            mode.clone().into(),
+            mode.into(),
+            "--fetch-browser".into(),
+            "false".into(),
+        ];
+        return crate::application::execute(crate::cli::Cli::try_parse_from(args)?).await;
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = |seen: Arc<Mutex<Vec<_>>>| {
+        move |mut request: Request| {
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            let header = |name| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.equiv(name))
+                    .map(|header| header.value.as_str().to_owned())
+            };
+            let facts = json!({
+                "url":request.url(), "method":request.method().as_str(), "body":body,
+                "referer":header("Referer"), "marker":header("X-Marker"), "private":header("X-Private"),
+                "authorized":header("Authorization").is_some(), "cookie":header("Cookie").is_some(),
+            });
+            seen.lock().unwrap().push(facts);
+            request
+        }
+    };
+    let log = record(seen.clone());
+    let other = Site::new(move |request| {
+        let request = log(request);
+        let (kind, body) = match request.url() {
+            "/frame" => (
+                "text/html",
+                r#"<link rel=stylesheet href='/frame-v2.css'><body>frame
+                   <script>window.onload = () => {
+                     for (let i=0; i<32; ++i) fetch('/busy?frame=' + i);
+                     parent.postMessage('remove-frame', '*');
+                   };</script>"#,
+            ),
+            "/frame-v1.css" => ("text/css", "body{color:green}"),
+            _ => ("text/plain", "ok"),
+        };
+        let _ = request.respond(
+            Response::from_string(body)
+                .with_header(Header::from_bytes("Content-Type", kind).unwrap())
+                .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap()),
+        );
+    })?;
+    let cross = other.origin.replace("127.0.0.1", "localhost");
+    let frame = cross.clone();
+    let log = record(seen.clone());
+    let site = Site::new(move |request| {
+        let request = log(request);
+        let html = |body| {
+            Response::from_string(body)
+                .with_header(Header::from_bytes("Content-Type", "text/html").unwrap())
+        };
+        let response = match request.url() {
+            "/page" => html(format!(
+                r#"<!DOCTYPE html><link rel="stylesheet" href="/v2.css">
+                <body><iframe src="{frame}/frame"></iframe><a id="open" target="_blank" href="/popup">Open</a>
+                <script>
+                  document.cookie = 'fixture=one; Path=/';
+                  const removed = new Promise(resolve => addEventListener('message', event => {{
+                    if (event.data === 'remove-frame') {{
+                      document.querySelector('iframe').remove();
+                      resolve();
+                    }}
+                  }}));
+                  Promise.all([
+                    removed,
+                    fetch('/headers', {{headers:{{'X-Marker':'old', 'X-Private':'keep'}}}}),
+                    fetch('/submit/17', {{method:'POST',body:'payload',headers:{{'X-Private':'drop','Authorization':'fixture'}}}}),
+                    fetch('/redirect'), fetch('/protected')
+                  ]).then(() => {{
+                    if (location.pathname === '/authored' && document.querySelector('link').href.endsWith('/v2.css')
+                        && getComputedStyle(document.body).color === 'rgb(0, 128, 0)') document.body.id = 'ready';
+                  }});
+                </script>"#
+            )),
+            "/v1.css" | "/popup-v1.css" => Response::from_string("body{color:green}")
+                .with_header(Header::from_bytes("Content-Type", "text/css").unwrap()),
+            "/popup-real" => {
+                html(r#"<link rel=stylesheet href='/popup-v2.css'><body>
+                    <button id="popup" onclick="setInterval(() => fetch('/busy?popup=' + performance.now()), 5)">start</button>"#.to_owned())
+            }
+            "/redirect" => Response::from_string("")
+                .with_status_code(302)
+                .with_header(Header::from_bytes("Location", "/next").unwrap()),
+            "/protected"
+                if !request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Authorization")) =>
+            {
+                Response::from_string("").with_status_code(401).with_header(
+                    Header::from_bytes("WWW-Authenticate", "Basic realm=\"fixture\"").unwrap(),
+                )
+            }
+            _ => Response::from_string("ok"),
+        };
+        let _ = request.respond(response);
+    })?;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    std::fs::create_dir(path.join("visual_tests"))?;
+    let origin = &site.origin;
+    std::fs::write(
+        path.join("regressify.yaml"),
+        serde_yaml::to_string(&json!({
+            "delay":0,"postInteractionWait":0,"noScrollTop":true,
+            "basicAuth":{"origin":origin,"username":"user","password":"pass"},
+            "requestOverrides":[
+                {"from":format!("{origin}/authored"),"to":format!("{origin}/page")},
+                {"from":format!("{origin}/v2.css"),"to":format!("{origin}/wrong")},
+                {"from":format!("{origin}/popup"),"to":format!("{origin}/popup-real")},
+                {"from":format!("{origin}/popup-v2.css"),"to":format!("{origin}/popup-v1.css")},
+                {"from":format!("{cross}/frame-v2.css"),"to":format!("{cross}/frame-v1.css")}
+            ]
+        }))?,
+    )?;
+    let suite = json!({
+        "requestOverrides":[
+            {"from":format!("{origin}/headers"),"headers":{"X-Marker":"new","Referer":null}},
+            {"from":format!("{origin}/redirect"),"headers":{"X-Marker":"hop"}},
+            {"from":format!("{origin}/next"),"to":format!("{origin}/last")},
+            {"from":format!("{}/submit/([0-9]+)",regex::escape(origin)),"regex":true,
+                "to":format!("{cross}/receive/$1"),"headers":{"X-Marker":"job-$1"}}
+        ],
+        "scenarios":[{"id":"wire","url":format!("{origin}/authored"),"readySelector":"#ready",
+            "requestOverrides":[{"from":format!("{origin}/v2.css"), "to":format!("{origin}/v1.css"),
+                "headers":{"rEfErEr":"https://reference.example/"}}],
+            "actions":[{"click":"#open"},{"switchTab":"new"},{"click":"#popup"},{"closeTab":"current"},{"wait":"#ready"}]}]
+    });
+    std::fs::write(
+        path.join("visual_tests/wire.tests.json"),
+        serde_json::to_vec(&suite)?,
+    )?;
+    for mode in ["ref", "test"] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "test::browser_tests::request_overrides_reach_the_wire_in_ref_and_test",
+                "--nocapture",
+            ])
+            .env("REGRESSIFY_OVERRIDE_FIXTURE", path)
+            .env("REGRESSIFY_OVERRIDE_MODE", mode)
+            .env_remove("REPLACEMENT_PROFILE")
+            .output()?;
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        let paths = requests
+            .iter()
+            .map(|r| r["url"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        ensure!(
+            output.status.success(),
+            "{mode} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let find = |url: &str| {
+            requests
+                .iter()
+                .find(|r| r["url"] == url)
+                .unwrap_or_else(|| panic!("missing {url} in {mode}: {paths:?}"))
+        };
+        for unexpected in [
+            "/authored",
+            "/v2.css",
+            "/wrong",
+            "/next",
+            "/submit/17",
+            "/frame-v2.css",
+            "/popup",
+            "/popup-v2.css",
+        ] {
+            assert!(!paths.contains(&unexpected), "{mode}: {paths:?}");
+        }
+        assert_eq!(find("/v1.css")["referer"], "https://reference.example/");
+        let headers = find("/headers");
+        assert_eq!(headers["marker"], "new");
+        assert_eq!(headers["private"], "keep");
+        assert_eq!(headers["cookie"], true);
+        assert!(headers["referer"].is_null(), "Referer was not removed");
+        let post = find("/receive/17");
+        assert!(post["referer"].is_null());
+        assert!(
+            post["method"] == "POST" && post["body"] == "payload" && post["marker"] == "job-17"
+        );
+        assert!(
+            post["private"].is_null() && post["authorized"] == false && post["cookie"] == false
+        );
+        assert_eq!(find("/redirect")["marker"], "hop");
+        assert!(find("/last")["marker"].is_null());
+        assert!(
+            requests
+                .iter()
+                .any(|r| r["url"] == "/protected" && r["authorized"] == true)
+        );
+        find("/frame-v1.css");
+        find("/popup-real");
+        find("/popup-v1.css");
+    }
+    let report: Value = serde_json::from_slice(&std::fs::read(
+        path.join(".regressify/wire/bitmaps_test/test/report.json"),
+    )?)?;
+    assert_eq!(report["tests"][0]["status"], "pass");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires managed Chromium and isolated loopback origins"]
+async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> Result<()> {
+    use serde_json::json;
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let inspect = |observed: Arc<Mutex<Vec<_>>>| {
+        move |request: &Request| {
+            let header = |name| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str())
+                    .unwrap_or_default()
+            };
+            observed.lock().unwrap().push((
+                request.url().to_owned(),
+                request.method().clone(),
+                !header("X-Private").is_empty(),
+                header("Referer").contains("/page"),
+            ));
+        }
+    };
+    let cors = |response: Response<std::io::Cursor<Vec<u8>>>| {
+        response
+            .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+            .with_header(
+                Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap(),
+            )
+            .with_header(
+                Header::from_bytes("Access-Control-Allow-Headers", "content-type, x-private")
+                    .unwrap(),
+            )
+    };
+    let log = inspect(observed.clone());
+    let final_site = Site::new(move |request| {
+        log(&request);
+        let _ = request.respond(cors(Response::from_string("ok")));
+    })?;
+    let last = format!("{}/last", final_site.origin);
+    let log = inspect(observed.clone());
+    let destination = Site::new(move |request| {
+        log(&request);
+        let mut response = Response::from_string("ok");
+        if request.method() == &Method::Options {
+            if request.url() == "/strict"
+                && !(request.headers().iter().any(|h| {
+                    h.field.equiv("Access-Control-Request-Method") && h.value.as_str() == "POST"
+                }) && request.headers().iter().any(|h| {
+                    h.field.equiv("Access-Control-Request-Headers")
+                        && h.value.as_str().contains("content-type")
+                }))
+            {
+                response = response.with_status_code(400);
+            }
+        } else if request.url() == "/entry" {
+            response = response
+                .with_status_code(307)
+                .with_header(Header::from_bytes("Location", "/again").unwrap());
+        } else if request.url() == "/again" {
+            response = response
+                .with_status_code(302)
+                .with_header(Header::from_bytes("Location", last.as_str()).unwrap());
+        }
+        let _ = request.respond(cors(response));
+    })?;
+    let landing = format!("{}/landing", destination.origin);
+    let explicit = format!("{}/explicit-landing", destination.origin);
+    let rejected = Arc::new(AtomicBool::new(false));
+    let received = rejected.clone();
+    let site = Site::new(move |request| {
+        if request.url() == "/reject" {
+            received.store(true, Ordering::Relaxed);
+        }
+        let body = if request.url() == "/frame" {
+            r#"<script>fetch('/start', {headers:{'X-Private':'frame'}})
+               .then(r => parent.postMessage(r.ok,'*'), () => parent.postMessage(false,'*'))</script>"#
+        } else {
+            "<body>test</body>"
+        };
+        let mut response = Response::from_string(body)
+            .with_header(Header::from_bytes("Content-Type", "text/html").unwrap());
+        if request.url() == "/hop" {
+            response = response
+                .with_status_code(302)
+                .with_header(Header::from_bytes("Location", landing.as_str()).unwrap());
+        } else if request.url() == "/explicit" {
+            response = response
+                .with_status_code(302)
+                .with_header(Header::from_bytes("Location", explicit.as_str()).unwrap());
+        }
+        let _ = request.respond(response);
+    })?;
+    let frame_origin = site.origin.replace("127.0.0.1", "localhost");
+    let rules = serde_json::from_value::<Vec<_>>(json!([
+        {"from":format!("{}/start",site.origin),"to":format!("{}/entry",destination.origin)},
+        {"from":format!("{frame_origin}/start"),"to":format!("{}/entry",destination.origin)},
+        {"from":format!("{}/hop",site.origin),"headers":{"X-Version":"1"}},
+        {"from":format!("{}/explicit",site.origin),"headers":{"Referer":"https://reference.example/page"}},
+        {"from":format!("{}/reject",regex::escape(&site.origin)),"regex":true,"to":"https://localhost/reject"},
+        {"from":format!("{}/api",final_site.origin),"to":format!("{}/strict",destination.origin)}
+    ]))?;
+    let (mut browser, handler, directory) = launch_browser("redirects", Default::default()).await?;
+    let result: Result<()> = async {
+        let page = browser.new_page("about:blank").await?;
+        let storage = Arc::new(super::storage_state::StorageState::install(&browser, &page, None, &site.origin).await?);
+        let client = storage.client();
+        let policy = Policy::new(&[], &rules)?;
+        let listener = policy.install_with_client(client.clone(), &page).await?.unwrap();
+        let tabs = super::tabs::Tabs::install(&page, storage, &Default::default(), None, false, policy).await?;
+        page.goto(format!("{}/page?detail=one",site.origin)).await?;
+        let success: Vec<bool> = page.evaluate(format!(r#"Promise.all([
+            fetch('/start', {{headers:{{'X-Private':'one'}}}}),
+            fetch('/hop'),
+            fetch('/explicit'),
+            fetch('{}/api', {{method:'POST', headers:{{'Content-Type':'application/json'}},body:'{{}}'}})
+        ].map(p => p.then(r => r.ok, () => false)))"#, final_site.origin)).await?.into_value()?;
+        listener.check()?;
+        let log = std::mem::take(&mut *observed.lock().unwrap());
+        // Exercise the same chain in an actual OOPIF, whose CDP domains are independent.
+        let frame_success: bool = page.evaluate(format!(r#"new Promise(resolve => {{
+            const frame = document.createElement('iframe');
+            addEventListener('message', event => {{
+                if (event.source === frame.contentWindow) resolve(event.data);
+            }});
+            frame.src = '{frame_origin}/frame';
+            document.body.appendChild(frame);
+        }})"#)).await?.into_value()?;
+        let targets = client.call(None, "Target.getTargets", json!({})).await?;
+        ensure!(targets["targetInfos"].as_array().unwrap().iter().any(|info|
+            info["type"] == "iframe" && info["url"] == format!("{frame_origin}/frame")
+        ), "fixture did not exercise a separate iframe target");
+        tabs.check().await?;
+        let frame_log = std::mem::take(&mut *observed.lock().unwrap());
+        for path in ["/entry", "/again", "/last"] {
+            ensure!(frame_success && frame_log.iter().any(|(url, method, private, _)|
+                url == path && *method == Method::Get && !private), "failed frame hop {path}: {frame_log:?}");
+        }
+        // A regex can match the wrong protocol at runtime. Fail that request,
+        // keep the loop responsive, and surface the failure even if the page hides it.
+        let blocked: bool = page.evaluate(r#"fetch('/reject').then(() => false,
+            () => fetch('/untouched').then(r => r.ok))"#).await?.into_value()?;
+        ensure!(blocked && !rejected.load(Ordering::Relaxed));
+        ensure!(listener.check().unwrap_err().to_string().contains("request override"));
+        let mut failed = Vec::new();
+        for path in ["/entry","/again","/last","/landing","/explicit-landing"] {
+            if !log.iter().any(|(url, method, private, full_referrer)|
+                url == path && method == &Method::Get && !private && !full_referrer) {
+                failed.push(path);
+            }
+        }
+        for verb in [Method::Options, Method::Post] {
+            ensure!(log.iter().any(|(url, method, _, _)| url == "/strict" && *method == verb),
+                "missing {verb} at the preflight destination: {log:?}");
+        }
+        ensure!(failed.is_empty() && success == [true,true,true,true], "failed hops {failed:?}, fetches {success:?}, observed {log:?}");
+        Ok(())
+    }.await;
+    browser.close().await?;
+    handler.await?;
+    let _ = std::fs::remove_dir_all(directory);
+    result
+}
+
 fn auth_site(
     expected: &'static str,
     credentials_seen: Arc<AtomicBool>,
@@ -2105,9 +2494,7 @@ async fn basic_auth_is_origin_scoped_and_cancels_bad_credentials() -> Result<()>
                 password: "pass".into(),
             },
         ];
-        let authentication = Authentication::install(&browser, &page, &entries)
-            .await?
-            .unwrap();
+        let authentication = Policy::install(&browser, &page, &entries).await?.unwrap();
         for site in [&first, &second] {
             page.goto(site.origin.as_str()).await?;
             let text: String = page
@@ -2140,7 +2527,7 @@ async fn basic_auth_is_origin_scoped_and_cancels_bad_credentials() -> Result<()>
         );
         authentication.check()?;
         let wrong_page = browser.new_page("about:blank").await?;
-        let _wrong_authentication = Authentication::install(
+        let _wrong_authentication = Policy::install(
             &browser,
             &wrong_page,
             &[BasicAuth {

@@ -1,5 +1,4 @@
 pub mod actionability;
-mod authentication;
 mod browsers;
 pub mod capture;
 mod cdp;
@@ -7,6 +6,7 @@ mod dialogs;
 mod gestures;
 mod hooks;
 pub(crate) mod image_simplification;
+mod interception;
 mod keyboard;
 mod page_stability;
 pub mod runtime;

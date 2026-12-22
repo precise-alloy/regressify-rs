@@ -1,6 +1,6 @@
 ---
 name: chromiumoxide-patterns
-description: 'Use when changing Chromium launch, CDP commands, browser handler polling, page ownership, debug/headless behavior, or browser cleanup.'
+description: 'Use when changing Chromium launch, CDP commands, request interception, browser handler polling, page ownership, debug/headless behavior, or browser cleanup.'
 ---
 
 # Chromium and CDP
@@ -30,6 +30,7 @@ description: 'Use when changing Chromium launch, CDP commands, browser handler p
 1. Track popup targets before triggering actions. Use CDP opener identity even when `window.opener` is null. Queue paused-target setup before `Runtime.runIfWaitingForDebugger`, then await replies; awaiting `Page.enable` first can deadlock. Install storage/auth listeners before releasing the target.
 1. Keep launch-time emulation aligned with the capture viewport: chromiumoxide applies it to every new page and can overwrite a separately configured popup. Disable `chromiumoxide`'s automatic `session_recovery` and child-target domain initialization (`disable_session_recovery().disable_child_target_init()`) so closing popup tabs or loading cross-origin iframes never triggers background CDP sessions against Regressify's per-session state.
 1. Touch capability does not propagate to OOPIF targets. Touch jobs install the tab tracker even without switchTab; recursively pause/configure iframe targets before scripts, including popup children. Keep failed setup visible through tracker health rather than enabling touch only when an action starts.
+1. [Interception](../../../src/test/interception.rs) shares one Fetch listener per session for Basic Auth and request overrides. For overrides enable Network before Fetch on pages, owned popups and out-of-process frames so CORS redirects retain `networkId`. Carry header filtering across redirects, preserve preflight fields and send an explicit empty `Referer` for removal. Test what the server receives, not just the CDP payload.
 
 The runtime uses a vendored selector engine for CSS/text/XPath/shadow DOM and CDP contexts for cross-origin frames. Preserve that contract rather than substituting raw querySelector. All user scripts execute inside Chromium; do not launch Node or attach Playwright. Use explicit expression evaluation for classic scripts rather than implicit function-call detection.
 
@@ -39,6 +40,8 @@ The runtime uses a vendored selector engine for CSS/text/XPath/shadow DOM and CD
 cargo test --lib test::browsers::tests
 cargo test --lib test::actionability::tests
 cargo test --lib test::runtime::tests
+cargo test --lib test::interception::tests
+cargo test --lib test::browser_tests::request_overrides_ -- --ignored
 ```
 
 Run `cargo test --lib test::browser_tests::navigation_ -- --ignored` with managed Chromium to cover a 31-second document response, explicit timeout expiry, full load, and network idle. The slow-document fixture must cross the ordinary CDP command deadline; do not shorten its delay below 30 seconds.

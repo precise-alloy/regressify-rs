@@ -795,6 +795,87 @@ Script details:
 - **Authored suites:** the desktop editor validates the suite as authored, before any script runs. Scripts should transform valid values, such as placeholders, rather than fill in required fields.
 - **Invalid output:** if a script's output is not a valid suite, the error names the problem but hides the rejected values.
 
+## Browser request overrides
+
+Use `requestOverrides` when the page itself requests the wrong version of a
+resource. For example, if the reference site already loads `v1.css`, this
+rule makes a site that requests `v2.css` load the same stylesheet:
+
+```yaml
+requestOverrides:
+  - from: https://cdn.example/fonts/v2.css
+    to: https://cdn.example/fonts/v1.css
+    headers:
+      Referer: https://reference.example/
+```
+
+Chromium sends the request directly to `v1.css`, not to `v2.css` first.
+The page's link, browser-visible URL, and report links do not change. Use
+`urlReplacements` or a replacement profile instead to change the scenario
+or action URL itself.
+
+Rules apply in **both `ref` and `test`** to HTTP(S) requests intercepted by
+Chromium, including navigations, stylesheets, fonts, scripts, fetch/XHR,
+frames, and popup pages. A stylesheet's font files are separate requests:
+add matching rules if they also need a header. Rules do not edit responses,
+rewrite CSS contents, or bypass browser policies such as integrity checks.
+Do not rely on interception for requests served from cache or by service workers.
+
+### Matching and inheritance
+
+Put the same list in `regressify.yaml`, a suite, or a scenario. For each
+request, the first match wins in **scenario, suite, workspace** order, top
+to bottom within each list. There is no chaining. A redirect is a new request
+and its URL is matched separately. An explicit `Referer` is cleared on the
+next hop unless that hop has its own rule setting it.
+
+- A more specific rule with the same matcher replaces the entire inherited
+  rule, not just individual headers. Other rules remain active.
+- Omit the setting to inherit. `requestOverrides: []` clears all inherited
+  rules. To suppress just one, repeat its `from` and `regex` with
+  `disabled: true` instead of `to` or `headers`. Other patterns can still match.
+- Exact `from` URLs include the query. Use absolute HTTP(S) URLs without
+  credentials or fragments. Normal URL parsing applies, including host case
+  and default ports. A regex must match the **whole** URL. Identical regex
+  text identifies an inherited pattern.
+
+```yaml
+requestOverrides:
+  - from: 'https://cdn\.example/fonts/v2/(?P<family>[^/?]+)\.css\?rev=(\d+)'
+    regex: true
+    to: https://static.example/fonts/v1/${family}.css?rev=$2
+    headers:
+      X-Font: '${family}'
+      Referer: null
+```
+
+Use Rust regex syntax (no lookaround or pattern backreferences). With
+`regex: true`, `$1` and `${name}` insert captured text once in the destination
+path, query or header values. Use `${1}` before letters, digits or underscores,
+and `$$` for a literal dollar. An unmatched optional group inserts an empty
+string. Without regex, dollar signs are literal. Unknown groups, invalid
+rules and invalid header names are configuration errors, even if shadowed.
+
+### Headers and destinations
+
+Supply `to`, `headers`, or both. Header names ignore case. A string adds or
+replaces a header; `null` removes it. Use printable ASCII and quote numeric
+strings. Duplicate names differing only in case are invalid. Credentials,
+cookies, `Origin`, `Host`, `Sec-*`, `Proxy-*` and transport headers such as
+`Content-Length` are reserved. Use `basicAuth` for origin-scoped Basic Auth.
+Do not put secrets in rules. They are omitted from the page's hook configuration.
+
+The destination must have a fixed origin and the **same protocol** as the
+request. A regex that matches the wrong protocol fails the scenario rather
+than sending the original request. Use narrow patterns and trusted destinations:
+**all HTTP methods and bodies are preserved, even across origins**. A POST
+can therefore send form data to the new server. Across origins Regressify
+retains standard content and browser metadata (including CORS preflight fields),
+drops the original credentials, custom headers and referrer, then applies the
+configured headers. That filtering continues through redirects, even when the
+next URL matches no rule. Each hop uses only its own configured overrides. Chromium
+can still supply cookies or authentication for the destination itself.
+
 ## Optimize
 
 `optimize` compresses PNGs only under the active Regressify output directory (`.regressify` or `.regressify__<site-env>`). It is lossless: it does not quantize colors, resize images, or remove color data, so decoded screenshot pixels remain unchanged.

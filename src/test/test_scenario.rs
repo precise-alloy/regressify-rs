@@ -326,7 +326,7 @@ struct ScenarioPage {
     page: chromiumoxide::Page,
     runtime: super::runtime::Runtime,
     storage: Arc<super::storage_state::StorageState>,
-    authentication: Option<super::authentication::Authentication>,
+    interception: Option<super::interception::Interception>,
     tabs: Option<super::tabs::Tabs>,
 }
 
@@ -334,6 +334,7 @@ async fn install_tab_tracker_for_actions<'a>(
     page: &chromiumoxide::Page,
     storage: Arc<super::storage_state::StorageState>,
     resolved: &ResolvedConfig,
+    policy: super::interception::Policy,
     viewport: Option<&config::viewports::ViewportDef>,
     actions: impl Iterator<Item = &'a TestAction>,
 ) -> Result<Option<super::tabs::Tabs>> {
@@ -344,9 +345,10 @@ async fn install_tab_tracker_for_actions<'a>(
         needs_tabs |= matches!(action, TestAction::SwitchTab(_) | TestAction::CloseTab(_));
         has_touch |= action.uses_touch();
     }
-    if needs_tabs || has_touch {
+    if needs_tabs || has_touch || policy.overrides_requests() {
         Ok(Some(
-            super::tabs::Tabs::install(page, storage, resolved, viewport, has_touch).await?,
+            super::tabs::Tabs::install(page, storage, resolved, viewport, has_touch, policy)
+                .await?,
         ))
     } else {
         Ok(None)
@@ -354,6 +356,16 @@ async fn install_tab_tracker_for_actions<'a>(
 }
 
 impl ScenarioPage {
+    async fn check_interception(&self) -> Result<()> {
+        if let Some(tabs) = &self.tabs {
+            tabs.check().await?;
+        }
+        if let Some(interception) = &self.interception {
+            interception.check()?;
+        }
+        Ok(())
+    }
+
     async fn exec(
         &mut self,
         browser: &Browser,
@@ -438,12 +450,7 @@ impl ScenarioPage {
             }
             return Ok(());
         }
-        if let Some(tabs) = &self.tabs {
-            tabs.check().await?;
-        }
-        if let Some(authentication) = &self.authentication {
-            authentication.check()?;
-        }
+        self.check_interception().await?;
         hooks.apply(&self.page).await?;
         exec_test_action(
             ActionExecutionContext {
@@ -697,12 +704,9 @@ async fn run_scenario_capture_inner(
     // navigate so layout is computed at the intended size from the first paint.
     let page = browser.new_page("about:blank").await?;
     let runtime = super::runtime::Runtime::new(browser, &page).await?;
-    let authentication = super::authentication::Authentication::install_with_client(
-        runtime.client(),
-        &page,
-        &resolved.basic_auth,
-    )
-    .await?;
+    let policy =
+        super::interception::Policy::new(&resolved.basic_auth, &resolved.request_overrides)?;
+    let interception = policy.install_with_client(runtime.client(), &page).await?;
     if resolved.bypass_csp {
         let cmd = chromiumoxide::cdp::browser_protocol::page::SetBypassCspParams::builder()
             .enabled(true)
@@ -747,6 +751,7 @@ async fn run_scenario_capture_inner(
         &page,
         storage.clone(),
         resolved,
+        policy,
         viewport,
         needs_actions
             .iter()
@@ -758,7 +763,7 @@ async fn run_scenario_capture_inner(
         page,
         runtime,
         storage,
-        authentication,
+        interception,
         tabs,
     };
 
@@ -854,13 +859,7 @@ async fn run_scenario_capture_inner(
 
     active.runtime.ensure_no_pending_dialog()?;
     if screenshot_types.is_empty() {
-        if let Some(tabs) = &active.tabs {
-            tabs.check().await?;
-        }
-        if let Some(authentication) = &active.authentication {
-            authentication.check()?;
-        }
-        return Ok(());
+        return active.check_interception().await;
     }
 
     // Apply postInteractionWait from resolved config
@@ -882,12 +881,7 @@ async fn run_scenario_capture_inner(
         prepare_screenshot(&active.page, &active.runtime, resolved, log_prefix).await?;
         for screenshot_type in screenshot_types {
             hooks.apply(&active.page).await?;
-            if let Some(tabs) = &active.tabs {
-                tabs.check().await?;
-            }
-            if let Some(authentication) = &active.authentication {
-                authentication.check()?;
-            }
+            active.check_interception().await?;
             save_screenshot(
                 test_suite,
                 scenario,
@@ -902,7 +896,9 @@ async fn run_scenario_capture_inner(
         Ok(())
     }
     .await;
-    restore_after(simplifier.as_ref(), &active.page, captured).await
+    restore_after(simplifier.as_ref(), &active.page, captured).await?;
+    // Requests can start while Chromium is rendering the final screenshot.
+    active.check_interception().await
 }
 
 /// Apply urlReplacements from the test suite to a URL.
@@ -1829,6 +1825,7 @@ mod tests {
                         &page,
                         storage,
                         &resolved,
+                        Default::default(),
                         viewport.as_ref(),
                         inherited
                             .iter()
@@ -1913,7 +1910,7 @@ mod tests {
                     page,
                     runtime,
                     storage,
-                    authentication: None,
+                    interception: None,
                     tabs: None,
                 };
                 let viewport = config::viewports::ViewportDef { label: label.into(), width: 800, height: 600 };
