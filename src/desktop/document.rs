@@ -876,6 +876,20 @@ fn semantic_issue(
 }
 
 fn scope_semantics(value: &Value, pointer: &str, issues: &mut Vec<super::validation::Diagnostic>) {
+    if let Some(rules) = value["requestOverrides"].as_array() {
+        for (index, value) in rules.iter().enumerate() {
+            if issues.len() >= super::validation::MAX_DIAGNOSTICS {
+                break;
+            }
+            if let Ok(rule) = crate::types::RequestOverride::deserialize(value)
+                && let Err(error) = crate::config::request_overrides::Rule::compile(&rule)
+            {
+                let path = format!("{pointer}/requestOverrides/{index}");
+                let label = super::validation::display_path(&path);
+                semantic_issue(issues, path, format!("{label}: {error}"));
+            }
+        }
+    }
     if let Ok(browser) = Browser::deserialize(&value["browser"])
         && browser != Browser::Chromium
     {

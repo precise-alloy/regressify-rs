@@ -91,6 +91,32 @@ fails the run as a configuration error.
 
 **Url replacements**, also in **Page setup**, holds extra rules for this suite only. They run after the profile.
 
+## Change a request made by the page
+
+Use **Page setup → Request overrides** in Fields, or add `requestOverrides` in
+Source. For example, if staging loads a newer font stylesheet, send the request
+directly to the version used in production without changing the page's link:
+
+```yaml
+requestOverrides:
+  - from: https://cdn.example/fonts/v2.css
+    to: https://cdn.example/fonts/v1.css
+    headers:
+      Referer: https://reference.example/
+```
+
+Both Reference and Test use these rules. The first match wins: scenario rules,
+then suite rules, then workspace rules. A matching rule replaces the whole
+inherited rule. Set `requestOverrides: []` to clear inherited rules, or repeat
+one matcher with `disabled: true` instead of `to` and `headers` to disable it.
+
+Use `headers` without `to` to change only headers. Set a header to `null` to
+remove it. Exact URLs include the query. With `regex: true`, a Rust regex
+matches the entire URL; use `$1` or `${name}` in the new path, query or headers.
+Keep the protocol unchanged and the destination origin literal. Only use
+trusted destinations: even POST bodies go to the new server. Never put secrets
+in headers. Cross-origin rewrites drop original credentials and custom headers.
+
 ## Use one profile for a whole run
 
 **Run settings** > **Replacement profile** ① applies one profile to every suite in the run. The CLI's
