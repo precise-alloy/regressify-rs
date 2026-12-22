@@ -804,6 +804,86 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback popup"]
+    async fn popup_document_can_bootstrap_but_resources_wait_for_the_network_reply() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+        let resource = Arc::new(tokio::sync::Notify::new());
+        let received = resource.clone();
+        let site = Site::new(move |request| {
+            let html = match request.url() {
+                "/child" => "<script>fetch('/resource')</script>",
+                "/resource" => {
+                    received.notify_one();
+                    "ok"
+                }
+                _ => "<body>opener</body>",
+            };
+            let _ = request.respond(
+                Response::from_string(html)
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let rule = serde_json::from_value(
+            json!({"from":format!("{}/resource",site.origin),"headers":{"Referer":null}}),
+        )?;
+        let (mut browser, handler, directory) =
+            launch_browser("popup-network", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let (client, held, release) = Client::connect(&browser)
+                .await?
+                .with_held_reply("Network.enable");
+            let storage = Arc::new(
+                StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                    .await?,
+            );
+            let tabs = Tabs::install(
+                &page,
+                storage,
+                &Default::default(),
+                None,
+                false,
+                Policy::new(&[], &[rule])?,
+            )
+            .await?;
+            page.goto(site.origin.as_str()).await?;
+            let mut events = client.subscribe();
+            page.evaluate("setTimeout(() => window.open('/child'), 0); true")
+                .await?;
+            // A paused subresource proves the initial document actually executed.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                held.await?;
+                loop {
+                    let event = events.recv().await?;
+                    if event.method == "Fetch.requestPaused"
+                        && event.params["request"]["url"] == format!("{}/resource", site.origin)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
+            ensure!(
+                tokio::time::timeout(Duration::from_millis(200), resource.notified())
+                    .await
+                    .is_err(),
+                "popup resource escaped before the Network reply"
+            );
+            release
+                .send(())
+                .map_err(|_| anyhow!("Network reply was not held"))?;
+            tokio::time::timeout(Duration::from_secs(30), resource.notified()).await?;
+            tabs.confirm_capture(None).await
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
     #[ignore = "requires managed Chromium and cross-site frame targets"]
     async fn capture_waits_for_replacement_frame_listener_within_the_original_deadline()
     -> Result<()> {

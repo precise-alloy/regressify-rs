@@ -5,6 +5,14 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a redirect losing its Network ID could also lose header filtering.
+  [Interception](src/test/interception.rs) now indexes the active policy by
+  both IDs. [Tab confirmation](src/test/tabs.rs) drains replacement frame
+  sessions within the original deadline and verifies popup disappearance
+  before ignoring a failed close.
+- Resolved: non-object rules and duplicate keys inside malformed header values
+  could appear in CLI errors. [Rule parsing](src/types/regressify.rs) and the
+  [suite pre-parse](src/helpers/unique_json.rs) reject both without echoing input.
 - Resolved: [capture confirmation](src/test/test_scenario.rs) could succeed
   while setup for an unselected popup or a Fetch continuation was pending.
   Delayed-reply regressions now check queued and in-flight work before a
