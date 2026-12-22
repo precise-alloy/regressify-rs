@@ -149,6 +149,13 @@ pub(super) fn build() -> Result<Value> {
             json!({"basicAuth": {"origin": "https://example.com", "username": "${REGRESSIFY_USER}", "password": "${REGRESSIFY_PASSWORD}"}}),
         ),
         (
+            "request-overrides",
+            "workspace",
+            "regressify.yaml",
+            "Match the browser's full request URL in both ref and test. Send the older stylesheet with a specific Referer. Use only trusted destinations and non-secret headers.",
+            json!({"requestOverrides":[{"from":"https://cdn.example/v2.css","to":"https://cdn.example/v1.css","headers":{"Referer":"https://reference.example/"}}]}),
+        ),
+        (
             "hooked-suite",
             "suite",
             "visual_tests/hooked-home.tests.yaml",
@@ -564,6 +571,8 @@ mod tests {
         let workspace = catalog["guides"]["workspace"]["content"].as_str().unwrap();
         assert!(workspace.contains("profile, then workspace, then suite"));
         assert!(workspace.contains("same origin"));
+        assert!(workspace.contains("`requestOverrides`"));
+        assert!(workspace.contains("first match wins"));
         for contract in [
             "Image simplification is opt-in",
             "imageSimplification: pixelate",

@@ -1,6 +1,6 @@
 # MCP Authoring
 
-Verified: 2026-11-19
+Verified: 2026-12-22
 
 - Live verification on 2026-10-23: `https://regressify.eshn.dev/mcp` served
   `regressify-authoring` v2.0.8. The pinned SDK read all 3 tools, 9 guides,
@@ -21,6 +21,9 @@ Verified: 2026-11-19
   safe repair. Tests check real parsers, local schema references, property help,
   action/example coverage, negative/boundary constraints, preflight action
   rules, and every guide YAML fence as a complete file.
+- The `request-overrides` workspace example and [workspace guide](../../src/mcp/guides/workspace.md)
+  distinguish outgoing requests in both modes from authored URL replacements.
+  Catalog tests check the example and first-match contract.
 - Runtime facts verified for the guides: `wait` with `url` matches the URL within
   `elementTimeout` first, then sleeps or waits for the selector; action selectors
   use the bundled Playwright engines (including `:visible` and `>> visible=true`

@@ -20,7 +20,7 @@ An empty viewport selection means all configured viewports, not no viewports.
 
 Do not assume every field exists at every scope:
 
-- Workspace, suite, and scenario: `logLevel`, `basicAuth`, `bypassCsp`,
+- Workspace, suite, and scenario: `logLevel`, `basicAuth`, `requestOverrides`, `bypassCsp`,
   `cookiePath`, `cssOverridePath`, `jsOnReadyPath`, `useCssOverride`,
   `hideSelectors`, `removeSelectors`, `misMatchThreshold`,
   `pixelMatchThreshold`, `postInteractionWait`, `lazyLoadScrollDelay`,
@@ -208,6 +208,37 @@ uniform blocks anti-alias filtering cannot forgive pixels. Do not use it to
 hide a regression in the images under test; exclude those images instead. Odd
 or out-of-range block sizes, `imageSimplificationMinSize: 0`, and blank
 exclusion selectors fail before any browser starts.
+
+## Browser Requests
+
+`requestOverrides` changes outgoing HTTP(S) requests during both `ref` and
+`test`, including navigations, frames and popup resources. Use `urlReplacements`
+instead to change authored URLs. The page and report still see the original
+URL. Use only trusted destinations: all methods and bodies are preserved,
+even across origins. Do not use these rules to send secrets.
+
+```yaml
+requestOverrides:
+  - from: 'https://cdn\.example/v2/([^?]+)\.css'
+    regex: true
+    to: https://cdn.example/v1/$1.css
+    headers:
+      Referer: https://reference.example/
+      X-Preview: null
+```
+
+Match the full URL including query, without a fragment. Exact by default;
+`regex: true` uses Rust regex with `$1`, `${name}` and `$$` in destination
+paths, queries and header values. The destination origin must be literal and
+the protocol must stay the same. Supply `to`, `headers`, or both. Header names
+ignore case; null removes a header. Credential and transport headers are
+reserved. Across origins, original custom headers and credentials are not
+copied. Chromium can still supply destination cookies.
+
+Scenario, suite, then workspace, in list order: first match wins per request,
+including each redirect hop. The same matcher replaces a whole inherited rule.
+Use `disabled: true` with just the same `from` and optional `regex` to mask it,
+or `requestOverrides: []` to clear all inherited rules.
 
 ## Files, Replacements, and Credentials
 
