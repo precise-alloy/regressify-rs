@@ -62,7 +62,7 @@ impl Policy {
             // defers its Network reply, so it enables Network in its resume batch.
             commands.push(("Network.enable", json!({})));
         }
-        if self.overrides_requests() || !self.entries.is_empty() {
+        if self.enabled() {
             commands.push((
                 "Fetch.enable",
                 json!({"handleAuthRequests": !self.entries.is_empty()}),
@@ -73,6 +73,10 @@ impl Policy {
 
     pub fn overrides_requests(&self) -> bool {
         !self.rules.is_empty()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.overrides_requests() || !self.entries.is_empty()
     }
 
     #[cfg(test)]
@@ -92,7 +96,7 @@ impl Policy {
         client: Client,
         page: &Page,
     ) -> Result<Option<Interception>> {
-        if self.entries.is_empty() && !self.overrides_requests() {
+        if !self.enabled() {
             return Ok(None);
         }
         let session = client.attach(page.target_id().as_ref()).await?;

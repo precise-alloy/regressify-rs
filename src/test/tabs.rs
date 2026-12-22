@@ -111,7 +111,7 @@ impl Tabs {
                     if owned {
                         shared.lock().await.owned.insert(target.to_string());
                     }
-                    let protected = intercept && (owned || frame);
+                    let protected = (owned && policy.enabled()) || (frame && intercept);
                     let prepared = tokio::time::timeout(timeout, async {
                         if !owned && !frame {
                             connection
@@ -266,8 +266,14 @@ impl Tabs {
         if let Some(error) = state.errors.get(&self.active) {
             bail!("Cannot initialize selected tab: {error}");
         }
-        for listener in state.prepared.values().flatten() {
-            listener.check()?;
+        // Only overrides apply capture-wide. Basic Auth on an unused popup
+        // must not change the result of the selected tab.
+        for (target, listener) in &state.prepared {
+            if (self.override_setups.is_some() || target == &self.active)
+                && let Some(listener) = listener
+            {
+                listener.check()?;
+            }
         }
         Ok(())
     }
@@ -764,6 +770,129 @@ mod tests {
             }
             Ok(())
         }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback popup"]
+    async fn basic_auth_popup_failures_are_contained_to_the_affected_tab() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tiny_http::Response;
+
+        let site = Site::new(|request| {
+            let _ = request.respond(Response::from_string("fixture"));
+        })?;
+        let policy = Policy::new(
+            &[crate::types::BasicAuth {
+                origin: site.origin.clone(),
+                username: "user".into(),
+                password: "pass".into(),
+            }],
+            &[],
+        )?;
+        let (mut browser, handler, directory) =
+            launch_browser("auth-child", Default::default()).await?;
+        let result: Result<()> = async {
+            for during_setup in [true, false] {
+                let page = browser.new_page("about:blank").await?;
+                let method = if during_setup {
+                    "Emulation.setTouchEmulationEnabled"
+                } else {
+                    "Fetch.continueRequest"
+                };
+                let enabled = Arc::new(AtomicBool::new(false));
+                let resumed = Arc::new(AtomicUsize::new(0));
+                let closed = Arc::new(AtomicBool::new(false));
+                let (enable, resume, close) = (enabled.clone(), resumed.clone(), closed.clone());
+                let (client, reject) =
+                    Client::connect(&browser)
+                        .await?
+                        .with_held_command(method, move |name| match name {
+                            "Fetch.enable" => enable.store(true, Ordering::SeqCst),
+                            "Runtime.runIfWaitingForDebugger" => {
+                                resume.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "Target.closeTarget" => close.store(true, Ordering::SeqCst),
+                            _ => {}
+                        });
+                let storage = Arc::new(
+                    StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                        .await?,
+                );
+                let mut tabs = Tabs::install(
+                    &page,
+                    storage,
+                    &Default::default(),
+                    None,
+                    false,
+                    policy.clone(),
+                )
+                .await?;
+                page.goto(site.origin.as_str()).await?;
+                page.evaluate(
+                    "setTimeout(() => window.child = window.open('about:blank'), 0); true",
+                )
+                .await?;
+                if !during_setup {
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while tabs.state.lock().await.prepared.len() < 2 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    page.evaluate(format!("window.child.location = '{}'; true", site.origin))
+                        .await?;
+                }
+                reject
+                    .send(Err(anyhow!("CDP command failed: rejected {method}")))
+                    .map_err(|_| anyhow!("setup command was not held"))?;
+                let target = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let state = tabs.state.lock().await;
+                        if let Some(target) = state.errors.keys().next()
+                            && (closed.load(Ordering::SeqCst) || resumed.load(Ordering::SeqCst) > 1)
+                        {
+                            break target.clone();
+                        }
+                        if let Some((target, _)) = state.prepared.iter().find(|(_, listener)| {
+                            listener
+                                .as_ref()
+                                .is_some_and(|handler| handler.check().is_err())
+                        }) {
+                            break target.clone();
+                        }
+                        drop(state);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                client.call(None, "Target.getTargets", json!({})).await?;
+                ensure!(enabled.load(Ordering::SeqCst));
+                if during_setup {
+                    ensure!(
+                        closed.load(Ordering::SeqCst),
+                        "left a failed popup with Fetch enabled"
+                    );
+                    ensure!(
+                        resumed.load(Ordering::SeqCst) == 1,
+                        "resumed the popup again after failure"
+                    );
+                }
+                tabs.check().await?;
+                tabs.active = target;
+                ensure!(
+                    tabs.check().await.is_err(),
+                    "ignored unhealthy active popup"
+                );
+                page.close().await?;
+            }
+            Ok(())
+        }
+        .await;
         browser.close().await?;
         handler.await?;
         let _ = std::fs::remove_dir_all(directory);
