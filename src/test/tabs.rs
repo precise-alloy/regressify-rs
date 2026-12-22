@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    cdp::{Checkpoint, Client},
+    cdp::{Checkpoint, Client, RequestFailure},
     interception::{Interception, Policy},
     runtime::Runtime,
     storage_state::StorageState,
@@ -41,7 +41,7 @@ pub(super) struct Tabs {
     timeout: Duration,
     state: Arc<Mutex<TabState>>,
     protected_setups: Option<Checkpoint>,
-    overrides: bool,
+    override_failure: Option<RequestFailure>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -65,7 +65,8 @@ impl Tabs {
         let timeout = Duration::from_millis(config.element_timeout_ms);
         let viewport = viewport.cloned();
         let bypass_csp = config.bypass_csp;
-        let intercept = policy.overrides_requests();
+        let override_failure = policy.override_failure();
+        let intercept = override_failure.is_some();
         let protected_setups = policy.enabled().then_some(setups);
         let connection = client.clone();
         let shared = state.clone();
@@ -226,7 +227,7 @@ impl Tabs {
             timeout,
             state,
             protected_setups,
-            overrides: intercept,
+            override_failure,
             task,
         };
         // Subscribe and enable discovery before any scenario hook or action can
@@ -265,6 +266,9 @@ impl Tabs {
     }
 
     pub async fn check(&self) -> Result<()> {
+        if let Some(failure) = &self.override_failure {
+            failure.check()?;
+        }
         let state = self.state.lock().await;
         if let Some(error) = &state.failure {
             bail!("{error}");
@@ -275,7 +279,7 @@ impl Tabs {
         // Only overrides apply capture-wide. Basic Auth on an unused popup
         // must not change the result of the selected tab.
         for (target, listener) in &state.prepared {
-            if (self.overrides || target == &self.active)
+            if (self.override_failure.is_some() || target == &self.active)
                 && let Some(listener) = listener
             {
                 listener.check()?;
@@ -300,7 +304,7 @@ impl Tabs {
                 self.check().await?;
                 // Auth-only captures must observe failed cleanup, but need not
                 // drain unrelated background requests on a healthy popup.
-                if !self.overrides {
+                if self.override_failure.is_none() {
                     return Ok(());
                 }
                 // A frame can swap sessions while its old listener drains.
