@@ -30,7 +30,7 @@ description: 'Use when changing workspace, suite, or scenario configuration, def
 1. Resolve configured files through the existing canonical containment helpers. An absolute configured file is allowed only inside the canonical workspace; missing optional defaults and missing explicit files have different semantics.
 1. Keep authentication origin-scoped and secrets out of serialized effective configuration, diagnostics, completion examples, and progress events.
 1. [Request overrides](../../../src/config/request_overrides.rs) match actual browser requests in both modes, not authored URLs. First match wins in scenario, suite, workspace order. Mask identical matchers before dropping disabled rules; stop at `[]`. Validate even shadowed scopes. Keep rules in `ResolvedConfig` for the browser but exclude them from serialized resolved config and errors.
-1. Reject null `User-Agent` and `Accept-Language` but allow replacement strings. Verify received headers in Chromium. Malformed `regex` and `disabled` flags must name the field and expected type without echoing rejected input.
+1. Reject null `User-Agent` and `Accept-Language` but allow replacement strings. Verify received headers in Chromium. Report malformed override entries by position and expected shape only. Redact nested duplicate-key errors in both typed parsing and the generic suite pre-parse.
 
 ## Checks
 

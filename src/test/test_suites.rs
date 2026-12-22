@@ -4242,37 +4242,124 @@ mod tests {
         assert!(format!("{error:#}").contains("requires a url or domain"));
     }
 
+    fn override_parse_errors<T: serde::de::DeserializeOwned>(
+        value: &serde_json::Value,
+    ) -> [String; 3] {
+        let yaml = serde_yaml::to_string(value).unwrap();
+        [
+            serde_yaml::from_str::<T>(&yaml)
+                .err()
+                .expect("invalid YAML rule accepted")
+                .to_string(),
+            serde_json::from_str::<T>(&value.to_string())
+                .err()
+                .expect("invalid JSON rule accepted")
+                .to_string(),
+            serde_json::from_value::<T>(value.clone())
+                .err()
+                .expect("invalid profile rule accepted")
+                .to_string(),
+        ]
+    }
+
+    fn check_invalid_overrides(entries: serde_json::Value, expected: &[&str]) {
+        let workspace = serde_json::json!({"requestOverrides":entries});
+        let suite = serde_json::json!({"scenarios":[],"requestOverrides":entries});
+        let scenario =
+            serde_json::json!({"scenarios":[{"url":"about:blank","requestOverrides":entries}]});
+        for error in override_parse_errors::<config::WorkspaceConfig>(&workspace)
+            .into_iter()
+            .chain(override_parse_errors::<TestSuite>(&suite))
+            .chain(override_parse_errors::<TestSuite>(&scenario))
+        {
+            assert!(!error.contains("private-sentinel"));
+            assert!(expected.iter().all(|part| error.contains(part)), "{error}");
+        }
+    }
+
+    #[test]
+    fn request_overrides_reject_non_objects_without_echoing_the_entry() {
+        for bad in [
+            serde_json::json!("private-sentinel"),
+            serde_json::json!(["private-sentinel"]),
+            serde_json::Value::Null,
+        ] {
+            check_invalid_overrides(
+                serde_json::json!([{"from":"https://example.com/", "disabled":true},bad]),
+                &["requestOverrides entry #2", "object"],
+            );
+        }
+    }
+
+    #[test]
+    fn request_overrides_hide_duplicate_keys_inside_malformed_headers_before_profile_parsing() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = SuiteProfileContext {
+            root_dir: workspace.path(),
+            profiles: None,
+            cli_profile: None,
+            env_profile: None,
+            mode: replacements::ReplacementMode::Test,
+        };
+        for (extension, rule) in [
+            (
+                "yaml",
+                "from: https://example.com/\nheaders: {X-Test: {private-sentinel: one, private-sentinel: two}}",
+            ),
+            (
+                "json",
+                r#"{"from":"https://example.com/","headers":{"X-Test":{"private-sentinel":"one","private-sentinel":"two"}}}"#,
+            ),
+        ] {
+            let (source, direct) = if extension == "yaml" {
+                (
+                    format!("requestOverrides:\n  - {}\n", rule.replace('\n', "\n    ")),
+                    serde_yaml::from_str::<crate::types::RequestOverride>(rule)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!(r#"{{"requestOverrides":[{rule}]}}"#),
+                    serde_json::from_str::<crate::types::RequestOverride>(rule)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                )
+            };
+            let workspace_error = serde_yaml::from_str::<config::WorkspaceConfig>(&source)
+                .err()
+                .unwrap();
+            let file = workspace.path().join(format!("private.tests.{extension}"));
+            let suite = if extension == "yaml" {
+                format!("scenarios: []\n{source}")
+            } else {
+                format!(r#"{{"scenarios":[{{"url":"about:blank","requestOverrides":[{rule}]}}]}}"#)
+            };
+            std::fs::write(&file, suite).unwrap();
+            let inputs = discover_test_suites(workspace.path()).unwrap();
+            let error = parse_test_suites_with_profile(workspace.path(), inputs, Some(&ctx))
+                .err()
+                .unwrap();
+            for message in [direct, workspace_error.to_string(), format!("{error:#}")] {
+                assert!(!message.contains("private-sentinel"));
+                assert!(
+                    message.contains("requestOverrides") || message.contains("headers"),
+                    "{message}"
+                );
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
     #[test]
     fn request_overrides_reject_malformed_flags_without_echoing_input() {
         for flag in ["regex", "disabled"] {
-            let invalid =
-                serde_json::json!([{"from":"https://example.com/", (flag):"private-sentinel"}]);
-            let workspace = serde_json::json!({"requestOverrides":invalid});
-            let suite = serde_json::json!({"requestOverrides":invalid,"scenarios":[]});
-            let scenario =
-                serde_json::json!({"scenarios":[{"url":"about:blank","requestOverrides":invalid}]});
-            for value in [workspace, suite, scenario] {
-                let text = value.to_string();
-                let (yaml, json) = if value.get("scenarios").is_some() {
-                    (
-                        serde_yaml::from_str::<TestSuite>(&text).err(),
-                        serde_json::from_str::<TestSuite>(&text).err(),
-                    )
-                } else {
-                    (
-                        serde_yaml::from_str::<config::WorkspaceConfig>(&text).err(),
-                        serde_json::from_str::<config::WorkspaceConfig>(&text).err(),
-                    )
-                };
-                for error in [yaml.unwrap().to_string(), json.unwrap().to_string()] {
-                    assert!(
-                        error.contains(flag)
-                            && error.contains("bool")
-                            && !error.contains("private-sentinel"),
-                        "{error}"
-                    );
-                }
-            }
+            check_invalid_overrides(
+                serde_json::json!([{"from":"https://example.com/", (flag):"private-sentinel"}]),
+                &[flag, "boolean"],
+            );
         }
     }
 
