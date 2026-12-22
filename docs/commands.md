@@ -662,6 +662,9 @@ reports or references. Missing scenarios or legacy runs without scenario metadat
 fail with a recovery message; whole-suite operations remain compatible with older
 runs. Scoped comparison regenerates the report for the selected captures, while
 scoped approval leaves other reference images untouched and skips failed captures.
+Regressify marks each PNG as unconfirmed before writing it. If a run stops
+before browser checks finish, `approve` skips that PNG even with an explicit
+`--run-id`. Rerun the capture rather than deleting its `.error.json` marker.
 
 Desktop Results also offers **Approve This Scenario** for the displayed viewport
 only. It promotes that scenario/viewport's successful captures and recalculates the
