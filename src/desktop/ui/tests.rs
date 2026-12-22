@@ -8589,6 +8589,13 @@ async fn navigator_reports_empty_results_and_has_a_keyboard_entry(cx: &mut TestA
     .await;
 }
 
+#[test]
+fn request_overrides_share_page_setup_with_url_replacements() {
+    let group = super::design::group("requestOverrides");
+    assert_eq!(group.1, "Page setup");
+    assert_eq!(group, super::design::group("urlReplacements"));
+}
+
 #[gpui_kit::test]
 async fn setting_search_reveals_advanced_fields_without_changing_the_draft(
     cx: &mut TestAppContext,

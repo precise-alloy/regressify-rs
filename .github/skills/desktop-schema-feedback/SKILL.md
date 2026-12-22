@@ -12,7 +12,7 @@ description: 'Use when changing generated JSON Schema, desktop validation messag
 ## Procedure and Invariants
 
 1. Derive constraints from real Rust/serde types and generated schema. Update CLI parsing, desktop semantics, and field help together instead of adding a second independently maintained schema.
-1. Validate structured `requestOverrides` with the [shared rule compiler](../../../src/config/request_overrides.rs) per scope and entry. Keep headers out of diagnostics and resolved text; preserve null header values in Fields.
+1. Validate structured `requestOverrides` with the [shared rule compiler](../../../src/config/request_overrides.rs) per scope and entry. Skip these rules in numeric setting checks: header names like `delay` are not config fields. Keep header values out of diagnostics and resolved text; preserve null values in Fields.
 1. Validate kind-aware `Document::value()` results: omitted workspace YAML uses defaults without loosening the generated object schema. Preserve the [lossless editing contract](../desktop-lossless-editing/SKILL.md).
 1. Preserve useful diagnostics for nested untagged actions: identify the intended branch/property and a concrete repair, not every failing enum alternative.
 1. Explain `multipleOf` and the nonblank `\S` pattern directly (`explain` in validation); the generic fallback misreports them as type mismatches. Custom numeric steps live in `Field::stepped_value`, such as the even-only `imageSimplificationBlockSize` stepper.

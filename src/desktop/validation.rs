@@ -653,7 +653,7 @@ mod tests {
             ),
         ] {
             document.pointer_mut(pointer).unwrap()["requestOverrides"] = json!([
-                {"from":"https://cdn.example/v2.css","headers":{"Referer":null}},
+                {"from":"https://cdn.example/v2.css","headers":{"Referer":null,"delay":"preview"}},
                 {"from":"[private","regex":true,"headers":{"X-Test":"private"}}
             ]);
             let path = format!("{pointer}/requestOverrides/1");
