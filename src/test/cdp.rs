@@ -117,6 +117,26 @@ impl Client {
         self.events.subscribe()
     }
 
+    #[cfg(test)]
+    pub(super) fn with_command_filter(
+        mut self,
+        mut filter: impl FnMut(&'static str) -> Result<()> + Send + 'static,
+    ) -> Self {
+        // Exercise the real command queue, including batches, with a rejected setup reply.
+        let (sender, mut receiver) = mpsc::channel::<Request>(64);
+        let downstream = std::mem::replace(&mut self.requests, sender);
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                if let Err(error) = filter(request.method) {
+                    let _ = request.reply.send(Err(error));
+                } else if downstream.send(request).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self
+    }
+
     pub async fn execute<C: Command>(&self, session: &str, command: C) -> Result<C::Response> {
         let std::borrow::Cow::Borrowed(method) = command.identifier() else {
             anyhow::bail!("CDP command identifier must be static");

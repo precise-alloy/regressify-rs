@@ -110,7 +110,28 @@ impl Tabs {
                     if owned {
                         shared.lock().await.owned.insert(target.to_string());
                     }
+                    let protected = intercept && (owned || frame);
                     let prepared = tokio::time::timeout(timeout, async {
+                        if !owned && !frame {
+                            connection
+                                .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
+                                .await?;
+                            return Ok(None);
+                        }
+                        // Confirm interception before queuing any resume. Page.enable
+                        // can block while paused, so keep it in the later resume batch.
+                        let listener = if owned || intercept {
+                            policy
+                                .install_session(connection.clone(), session, owned)
+                                .await?
+                        } else {
+                            None
+                        };
+                        if has_touch || intercept {
+                            connection
+                                .call(Some(session), "Target.setAutoAttach", frame_auto_attach())
+                                .await?;
+                        }
                         if frame {
                             let mut commands = Vec::new();
                             if has_touch {
@@ -119,33 +140,18 @@ impl Tabs {
                                     touch_emulation_params(true)?,
                                 ));
                             }
-                            let listener = if intercept {
-                                let listener = policy.prepare_session(connection.clone(), session);
-                                commands.extend(policy.commands());
-                                listener
-                            } else {
-                                None
-                            };
-                            commands.push(("Target.setAutoAttach", frame_auto_attach()));
                             commands.push(("Runtime.runIfWaitingForDebugger", json!({})));
                             connection.call_all(session, commands).await?;
                             return Ok(listener);
                         }
-                        if !owned {
-                            connection
-                                .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
-                                .await?;
-                            return Ok(None);
-                        }
                         // Auto-attach pauses both window.open and target="_blank"
                         // before page scripts or authenticated requests can run.
                         let source = storage.prepare_session(session).await?;
-                        let listener = policy.prepare_session(connection.clone(), session);
                         let commands = popup_commands(
                             viewport.as_ref(),
                             bypass_csp,
                             source,
-                            &policy,
+                            intercept,
                             has_touch,
                         )?;
                         connection.call_all(session, commands).await?;
@@ -184,8 +190,13 @@ impl Tabs {
                             }
                         }
                     }
-                    if failed {
-                        // Release the tab even when setup failed before its batch was sent.
+                    // Never resume a protected child after failed setup. Close a
+                    // popup; a paused iframe stays with its page until teardown.
+                    if failed && protected && owned {
+                        connection
+                            .call(None, "Target.closeTarget", json!({"targetId":target}))
+                            .await?;
+                    } else if failed && !protected {
                         let _ = connection
                             .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
                             .await;
@@ -520,17 +531,17 @@ fn popup_commands(
     viewport: Option<&ViewportDef>,
     bypass_csp: bool,
     storage_script: String,
-    policy: &Policy,
+    intercept: bool,
     has_touch: bool,
 ) -> Result<Vec<(&'static str, Value)>> {
     let mut commands = vec![("Page.enable", json!({}))];
+    if intercept {
+        commands.push(("Network.enable", json!({})));
+    }
     commands.push((
         "Emulation.setTouchEmulationEnabled",
         touch_emulation_params(has_touch)?,
     ));
-    if has_touch || policy.overrides_requests() {
-        commands.push(("Target.setAutoAttach", frame_auto_attach()));
-    }
     if let Some(viewport) = viewport {
         let params = chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams::builder()
             .width(viewport.width as i64)
@@ -552,7 +563,6 @@ fn popup_commands(
         json!({"source": storage_script}),
     ));
     commands.push(("DOMStorage.enable", json!({})));
-    commands.extend(policy.commands());
     commands.push(("Runtime.runIfWaitingForDebugger", json!({})));
     Ok(commands)
 }
@@ -588,6 +598,69 @@ mod tests {
             ),
             ["noopener"]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and loopback targets"]
+    async fn rejected_fetch_setup_never_releases_a_protected_child() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let _ = request.respond(
+                Response::from_string("<body>fixture</body>")
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let child = site.origin.replace("127.0.0.1", "localhost");
+        let rule = serde_json::from_value(json!({"from":child,"headers":{"Referer":null}}))?;
+        let policy = Policy::new(&[], &[rule])?;
+        let (mut browser, handler, directory) =
+            launch_browser("paused-child", Default::default()).await?;
+        let result: Result<()> = async {
+            for script in [
+                format!("setTimeout(() => window.open('{child}'), 0); true"),
+                format!("setTimeout(() => document.body.appendChild(document.createElement('iframe')).src = '{child}', 0); true"),
+            ] {
+                let page = browser.new_page("about:blank").await?;
+                let rejected = Arc::new(AtomicBool::new(false));
+                let resumed = Arc::new(AtomicBool::new(false));
+                let (reject, resume) = (rejected.clone(), resumed.clone());
+                let client = Client::connect(&browser).await?.with_command_filter(move |method| {
+                    if method == "Fetch.enable" {
+                        reject.store(true, Ordering::SeqCst);
+                        bail!("CDP command failed: fixture rejected Fetch.enable");
+                    }
+                    if method == "Runtime.runIfWaitingForDebugger" {
+                        resume.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                });
+                let storage = Arc::new(StorageState::install_with_client(client.clone(), &page, None, &site.origin).await?);
+                let tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy.clone()).await?;
+                page.goto(site.origin.as_str()).await?;
+                page.evaluate(script).await?;
+                let error = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        if let Err(error) = tabs.check().await {
+                            break error;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await?;
+                // Drain any resume already queued after the rejected command.
+                client.call(None, "Target.getTargets", json!({})).await?;
+                ensure!(rejected.load(Ordering::SeqCst) && error.to_string().contains("interception"));
+                ensure!(!resumed.load(Ordering::SeqCst), "released an unprotected child");
+                page.close().await?;
+            }
+            Ok(())
+        }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
     }
 
     #[tokio::test]

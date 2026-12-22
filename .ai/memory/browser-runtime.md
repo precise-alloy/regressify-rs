@@ -2,9 +2,9 @@
 
 Verified: 2026-12-22
 
-- [Fetch](../../src/test/interception.rs) uses an empty `Referer` to clear it;
-  omission restores it. CORS redirects can lack `redirectedRequestId`; enable
-  Network per target for `networkId` (loopback `request_overrides_` browser tests).
+- [Fetch](../../src/test/interception.rs) clears `Referer` with an empty value.
+  Same-job redirects also need an explicit URL; CORS redirects can lack a prior
+  Fetch ID. Share `networkId` tracking across sessions (`request_overrides_` tests).
 - [Script hooks](../../src/test/hooks.rs) run in Chromium without Node: document-start
   `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` once per selected
   document after readiness and before actions, even with an empty worker PATH.
@@ -95,8 +95,8 @@ Verified: 2026-12-22
   direct popup of the active page (including iframe openers and `noopener`),
   `previous` steps through selection history, and `original` selects the initial
   page. URL filters share wait matching/replacements; multiple matches fail.
-- Popup CDP setup must queue commands before resuming, then await responses:
-  `Page.enable` can block while the target is paused. Chromiumoxide also reapplies
+- Confirm `Fetch.enable` before resuming a popup, but batch `Page.enable` and
+  `Network.enable` with resume: both can block while paused. Chromiumoxide reapplies
   launch emulation to popups, so each capture's launch viewport must match.
   The live tab fixtures verify first-script dimensions, redirects, and nested tabs.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
