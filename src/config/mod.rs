@@ -2,6 +2,7 @@
 
 pub mod basic_auth;
 pub mod replacements;
+pub mod request_overrides;
 pub mod viewports;
 
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     common,
     types::{
-        BasicAuth, BasicAuthConfig, Browser, ImageSimplification, Needs, Selectors, TestScenario,
-        TestSuite, UrlReplacement,
+        BasicAuth, BasicAuthConfig, Browser, ImageSimplification, Needs, RequestOverride,
+        Selectors, TestScenario, TestSuite, UrlReplacement,
     },
 };
 
@@ -40,6 +41,8 @@ pub struct WorkspaceConfig {
     pub log_level: Option<crate::diagnostics::record::Severity>,
     /// Default HTTP Basic Auth credentials as one object or a list. Every entry requires origin, username, and password.
     pub basic_auth: Option<BasicAuthConfig>,
+    /// Browser request overrides for ref and test. First matching rule wins; suites and scenarios take priority.
+    pub request_overrides: Option<Vec<RequestOverride>>,
     /// Maximum simultaneous browser captures. Positive whole number; default: 5.
     #[schemars(range(min = 1), example = 5)]
     pub async_capture_limit: Option<usize>,
@@ -168,6 +171,9 @@ pub struct ResolvedConfig {
     pub log_level: crate::diagnostics::record::Severity,
     #[serde(skip_serializing)]
     pub basic_auth: Vec<BasicAuth>,
+    // Rule values and captured URLs must never enter the page's script context.
+    #[serde(skip_serializing)]
+    pub request_overrides: Vec<RequestOverride>,
     pub async_capture_limit: usize,
     pub async_compare_limit: usize,
     pub browser: Browser,
@@ -208,6 +214,7 @@ impl Default for ResolvedConfig {
         Self {
             log_level: crate::diagnostics::record::Severity::Info,
             basic_auth: Vec::new(),
+            request_overrides: Vec::new(),
             async_capture_limit: DEFAULT_ASYNC_CAPTURE_LIMIT,
             async_compare_limit: DEFAULT_ASYNC_COMPARE_LIMIT,
             browser: Browser::Chromium,
@@ -441,6 +448,11 @@ pub fn resolve_config(
         .or(workspace.viewports_path.clone());
 
     ResolvedConfig {
+        request_overrides: request_overrides::resolve([
+            scenario.request_overrides.as_deref(),
+            suite.request_overrides.as_deref(),
+            workspace.request_overrides.as_deref(),
+        ]),
         basic_auth: [
             &workspace.basic_auth,
             &suite.basic_auth,
