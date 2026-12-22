@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a screenshot could succeed after the original page lost Fetch.
+  The [CDP router](src/test/cdp.rs) now records the exact session loss even
+  before tab tracking starts. The pending capture stays invalid.
 - Resolved: a [selected popup](src/test/tabs.rs) could lose a Basic Auth
   continuation error on closure. The failure now stays with that target
   without invalidating a healthy opener.

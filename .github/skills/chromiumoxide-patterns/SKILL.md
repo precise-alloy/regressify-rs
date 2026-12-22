@@ -33,6 +33,7 @@ description: 'Use when changing Chromium launch, CDP commands, request intercept
 1. [Interception](../../../src/test/interception.rs) shares one Fetch listener per session for Basic Auth and request overrides. Enable Network on every covered target for CORS redirect IDs. Carry filtering across sessions and preserve preflight fields. Clearing `Referer` requires an explicit empty value and reasserting the URL on same-job redirects. Test what the server receives, not just the CDP payload.
 1. Gate popup requests until setup succeeds. The initial document can block the Network reply; only let it through early with a matching `Network.requestWillBeSent` ID. Test a held reply separately from a withheld command. Track redirects under both Network and Fetch IDs; retire both aliases together.
 1. Route interception events on the [connection task](../../../src/test/cdp.rs) before buffering in bounded session queues. Record overflow at enqueue time, shared across override sessions but local to each Basic Auth-only listener. Keep target setup separate and preserve general navigation events. Never evict a live redirect policy: Fetch-only chains may lack a terminal event, so fail at the shared capture limit.
+1. Distinguish original, popup and frame Fetch sessions. Latch original detachment on the connection task even before tab tracking starts. Rendering has a separate session; allow unrelated detaches and iframe replacement.
 1. Latch non-cancellation Fetch rejections on the connection task before reply delivery, even for unmatched requests and auth challenges. Keep local validation and timeout errors sticky too. Test an independently closed child with a real rejected reply withheld from its listener.
 1. Before confirming a capture, checkpoint the serial target tracker and then the Fetch listeners. Recheck the tracker for replacement sessions after each drain. Drain each session once within one deadline, not until network idle.
 
@@ -50,6 +51,7 @@ cargo test --lib test::browser_tests::request_overrides_ -- --ignored
 cargo test --lib rejected_fetch_setup_never_releases -- --ignored
 cargo test --lib protected_popup_detach_and_overflow -- --ignored
 cargo test --lib child_continuation_errors_survive_popup_removal -- --ignored
+cargo test --lib original_fetch_detach_invalidates -- --ignored
 cargo test --lib capture_waits_for_in_flight_and_queued -- --ignored
 cargo test --lib -- --ignored popup_document_can_bootstrap capture_waits_for_replacement_frame
 ```

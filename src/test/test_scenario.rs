@@ -1561,6 +1561,87 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback page"]
+    async fn original_fetch_detach_invalidates_a_renderable_capture() -> Result<()> {
+        use super::super::{
+            browser_tests::{Site, launch_browser},
+            interception::Policy,
+            runtime::Runtime,
+            storage_state::StorageState,
+        };
+        use serde_json::json;
+        use tiny_http::Response;
+
+        let site = Site::new(|request| {
+            let _ = request.respond(Response::from_string("fixture"));
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("original-detach", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let runtime = Runtime::new(&browser, &page).await?;
+            let client = runtime.client();
+            let storage = Arc::new(
+                StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                    .await?,
+            );
+            let rule =
+                serde_json::from_value(json!({"from":site.origin,"headers":{"Referer":null}}))?;
+            let policy = Policy::new(&[], &[rule])?;
+            let interception = policy.install_with_client(client.clone(), &page).await?;
+            let session = interception.as_ref().unwrap().session.clone();
+            let tabs = install_tab_tracker_for_actions(
+                &page,
+                storage.clone(),
+                &Default::default(),
+                policy,
+                None,
+                std::iter::empty(),
+            )
+            .await?;
+            page.goto(site.origin.as_str()).await?;
+            let other = client.attach(page.target_id().as_ref()).await?;
+            let mut pending = Some(ScreenshotType::Final);
+            let mut active = ScenarioPage {
+                page,
+                runtime,
+                storage,
+                interception,
+                tabs,
+                pending: &mut pending,
+            };
+            client
+                .call(None, "Target.detachFromTarget", json!({"sessionId":other}))
+                .await?;
+            active.confirm_capture().await?;
+            *active.pending = Some(ScreenshotType::Final);
+            client
+                .call(
+                    None,
+                    "Target.detachFromTarget",
+                    json!({"sessionId":session.as_ref()}),
+                )
+                .await?;
+            active
+                .page
+                .screenshot(chromiumoxide::page::ScreenshotParams::builder().build())
+                .await?;
+            anyhow::ensure!(
+                active.confirm_capture().await.is_err(),
+                "confirmed after losing original Fetch"
+            );
+            anyhow::ensure!(active.pending.is_some() && active.check_interception().await.is_err());
+            active.page.close().await?;
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
     #[ignore = "requires managed Chromium; delayed request continuation on loopback"]
     async fn capture_waits_for_in_flight_and_queued_request_overrides() -> Result<()> {
         use super::super::{
