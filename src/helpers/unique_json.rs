@@ -19,6 +19,11 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
             fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
                 Ok(Value::Null)
             }
+            // Empty and comment-only YAML fragments use visit_none when a
+            // structured field is cleared. Match serde_json::Value's null.
+            fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
             fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
                 Ok(Value::Bool(value))
             }

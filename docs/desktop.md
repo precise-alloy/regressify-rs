@@ -1740,8 +1740,9 @@ Edit [request overrides](commands.md#browser-request-overrides) in **Page setup*
 or Source at workspace, suite, or scenario level. The first matching rule wins,
 starting with the scenario. Reset to inherit, use `[]` to clear inherited rules,
 or use `disabled: true` on a matching rule to disable just that rule. The
-resolved text omits these rules to keep header values private. Invalid rules
-are reported at their list entries.
+resolved text omits these rules to keep header values private. Fields rejects
+duplicate keys, including repeated headers, before updating Source. Correct
+the draft rather than relying on the last value to win.
 
 ### Source and Save Safety
 

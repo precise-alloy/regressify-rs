@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::{WorkspaceConfig, resolve_config, viewports::ViewportDef},
+    helpers::UniqueJsonValue,
     types::{TestAction, TestScenario, TestSuite},
 };
 
@@ -185,7 +186,18 @@ impl Field {
                     json!(text)
                 }
             }
-            FieldKind::Structured => serde_yaml::from_str(text)?,
+            // Reject duplicate keys before a Value can erase them on write-back.
+            FieldKind::Structured => {
+                serde_yaml::from_str::<UniqueJsonValue>(text)
+                    .map_err(|error| {
+                        if self.key == "requestOverrides" {
+                            anyhow!("Request overrides need valid YAML or JSON with unique fields")
+                        } else {
+                            anyhow!(error)
+                        }
+                    })?
+                    .0
+            }
         })
     }
 
@@ -635,6 +647,9 @@ mod tests {
             let field = suite.iter().find(|field| field.key == key).unwrap();
             assert_eq!(field.kind, FieldKind::Structured, "{key}");
             assert!(!field.description.is_empty(), "{key}");
+            for cleared in ["", "  \n", "# note"] {
+                assert_eq!(field.parse(cleared).unwrap(), Value::Null, "{key}");
+            }
         }
         let auth = suite.iter().find(|field| field.key == "basicAuth").unwrap();
         let value =
@@ -1002,6 +1017,14 @@ mod tests {
                 .unwrap();
             assert_eq!(field.kind, FieldKind::Structured);
             assert_eq!(field.parse(&field.display(&rules)).unwrap(), rules);
+            for duplicate in [
+                "- from: https://cdn.example/a\n  headers:\n    Referer: private-sentinel\n    Referer: null",
+                r#"[{"from":"https://cdn.example/a","headers":{"Referer":"private-sentinel","Ref\u0065rer":null}}]"#,
+                r#"[{"from":"https://cdn.example/a","headers":{"X":{"private-sentinel":1,"private-sentinel":2}}}]"#,
+            ] {
+                let error = field.parse(duplicate).unwrap_err();
+                assert!(!format!("{error:#}").contains("private-sentinel"));
+            }
         }
         let workspace = json!({"requestOverrides":rules});
         assert!(
