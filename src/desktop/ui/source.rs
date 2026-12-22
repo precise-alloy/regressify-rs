@@ -2309,6 +2309,33 @@ mod tests {
         let (_, issues) = super::inspect_document(&document);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].range.start.line, 3);
+
+        let mut draft =
+            super::Document::new(DocumentKind::Workspace, Format::Yaml, "{}".into()).unwrap();
+        draft.set_source(
+            "requestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Sentinel: first\n      X-Sentinel: second\n".into(),
+        ).unwrap();
+        let (_, issues) = super::inspect_document(&draft);
+        assert_eq!(issues.len(), 1);
+        assert!(
+            issues[0]
+                .message
+                .contains("duplicate field in requestOverrides")
+        );
+        assert!(!issues[0].message.contains("X-Sentinel"));
+    }
+
+    #[test]
+    fn source_validation_unfinished_yaml_header_keeps_its_syntax_location() {
+        let source = "debug: false\nrequestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Sentinel: \"unfinished";
+        let draft =
+            super::Document::new(DocumentKind::Workspace, Format::Yaml, source.into()).unwrap();
+        let (_, issues) = super::inspect_document(&draft);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].range.start.line, 4, "{}", issues[0].message);
+        for text in ["duplicate field", "X-Sentinel", "unfinished"] {
+            assert!(!issues[0].message.contains(text));
+        }
     }
 
     #[test]
