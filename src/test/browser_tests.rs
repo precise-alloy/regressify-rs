@@ -2229,6 +2229,16 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
             "{mode} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let report: Value = serde_json::from_slice(&std::fs::read(
+            path.join(".regressify/wire/bitmaps_test")
+                .join(mode)
+                .join("report.json"),
+        )?)?;
+        ensure!(
+            report["tests"][0]["status"] == "pass",
+            "{mode} capture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let find = |url: &str| {
             requests
                 .iter()
@@ -2285,10 +2295,6 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
             );
         }
     }
-    let report: Value = serde_json::from_slice(&std::fs::read(
-        path.join(".regressify/wire/bitmaps_test/test/report.json"),
-    )?)?;
-    assert_eq!(report["tests"][0]["status"], "pass");
     Ok(())
 }
 
