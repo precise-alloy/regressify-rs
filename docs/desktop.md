@@ -1715,7 +1715,7 @@ artifacts. Renaming preserves IDs.
 
 All serialized configuration and action fields are represented by generated
 controls. Scenarios/actions have dedicated collection editors; Basic Auth,
-URL replacements, and other object collections use structured YAML/JSON input. Generated runtime `testDate`
+URL replacements, request overrides, and other object collections use structured YAML/JSON input. Generated runtime `testDate`
 metadata remains available in Source. Frame chains, selector lists, dependencies,
 restore state, and uploads retain the existing serialization shapes.
 
@@ -1735,6 +1735,13 @@ Configuration cascades from scenario to suite to workspace to defaults. State
 and restore use the CLI's merge behavior rather than simple replacement. Live
 effective values update with guided edits. Unresolvable configuration produces
 a diagnostic rather than a guessed value.
+
+Edit [request overrides](commands.md#browser-request-overrides) in **Page setup**
+or Source at workspace, suite, or scenario level. The first matching rule wins,
+starting with the scenario. Reset to inherit, use `[]` to clear inherited rules,
+or use `disabled: true` on a matching rule to disable just that rule. The
+resolved text omits these rules to keep header values private. Invalid rules
+are reported at their list entries.
 
 ### Source and Save Safety
 

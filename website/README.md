@@ -149,7 +149,7 @@ The desktop app pages in `src/content/docs/docs/desktop-app/` are a user-facing 
 
 The **Simplify images** page (`desktop-app/simplify-images.md`) adapts the image simplification settings in the Editing section of [docs/desktop.md](../docs/desktop.md), "Image simplification" in [docs/commands.md](../docs/commands.md), and the `imageSimplification` settings in [docs/create-test-suite.md](../docs/create-test-suite.md) and [docs/create-scenario.md](../docs/create-scenario.md); update it when those settings or their behavior change.
 
-The **Switch environments and domains** page (`desktop-app/environments-and-domains.md`) adapts "Replacement profiles" in [docs/commands.md](../docs/commands.md) and the `replacementProfile` and `urlReplacements` settings in [docs/create-test-suite.md](../docs/create-test-suite.md); update it when profile selection, rule behavior, or the matching desktop fields change.
+The **Switch environments and domains** page (`desktop-app/environments-and-domains.md`) adapts "Replacement profiles" and "Browser request overrides" in [docs/commands.md](../docs/commands.md) and the `replacementProfile`, `urlReplacements` and `requestOverrides` settings in [docs/create-test-suite.md](../docs/create-test-suite.md); update it when profile selection, rule behavior, or the matching desktop fields change.
 
 ### Desktop Screenshots
 

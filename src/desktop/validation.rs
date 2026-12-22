@@ -641,6 +641,36 @@ mod tests {
     }
 
     #[test]
+    fn request_overrides_report_bad_rules_by_scope_without_values() {
+        use crate::desktop::document::{semantic_diagnostics, validate_value};
+        for (kind, mut document, pointer) in [
+            (DocumentKind::Workspace, json!({}), ""),
+            (DocumentKind::Suite, json!({"scenarios":[]}), ""),
+            (
+                DocumentKind::Suite,
+                json!({"scenarios":[{"url":"about:blank"}]}),
+                "/scenarios/0",
+            ),
+        ] {
+            document.pointer_mut(pointer).unwrap()["requestOverrides"] = json!([
+                {"from":"https://cdn.example/v2.css","headers":{"Referer":null}},
+                {"from":"[private","regex":true,"headers":{"X-Test":"private"}}
+            ]);
+            let path = format!("{pointer}/requestOverrides/1");
+            let issues = semantic_diagnostics(kind, &document);
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].pointer, path);
+            assert!(!issues[0].message.contains("private"));
+            assert!(validate_value(kind, &document).is_err());
+            *document.pointer_mut(&path).unwrap() =
+                json!({"from":"https://example.com","disabled":true});
+            validate_value(kind, &document).unwrap();
+            document.pointer_mut(&path).unwrap()["headers"] = json!({"X":42});
+            assert!(!diagnostics(kind, &document).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn lazy_load_schema_feedback_handles_all_scopes_and_formats() {
         for key in ["lazyLoadScrollDelay", "lazyLoadTimeout"] {
             for (value, valid) in [

@@ -1061,6 +1061,23 @@ mod tests {
     }
 
     #[test]
+    fn request_overrides_complete_rule_keys_in_yaml_and_json() {
+        for (format, source) in [
+            (Format::Yaml, "scenarios: []\nrequestOverrides:\n  - fro|"),
+            (
+                Format::Json,
+                r#"{"scenarios":[{"url":"/","requestOverrides":[{"fro|":""}]}]}"#,
+            ),
+        ] {
+            assert!(
+                suggestions(source, format)
+                    .iter()
+                    .any(|item| item.label == "from" && item.detail.contains("Required"))
+            );
+        }
+    }
+
+    #[test]
     fn generated_schema_completes_nested_objects_lists_and_navigation_choices() {
         for source in [
             "scenarios: []\nbasicAuth:\n  ori|",

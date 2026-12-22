@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn object_collections_are_structured_and_inherit_schema_documentation() {
         let suite = fields(&Scope::Suite).unwrap();
-        for key in ["basicAuth", "urlReplacements"] {
+        for key in ["basicAuth", "urlReplacements", "requestOverrides"] {
             let field = suite.iter().find(|field| field.key == key).unwrap();
             assert_eq!(field.kind, FieldKind::Structured, "{key}");
             assert!(!field.description.is_empty(), "{key}");
@@ -989,6 +989,28 @@ mod tests {
         assert!(text.stepped_value(&json!("id"), true).is_err());
     }
     use crate::desktop::document::{ACTIONS, action_template};
+
+    #[test]
+    fn request_overrides_round_trip_null_headers_but_stay_out_of_resolved_text() {
+        let rules =
+            json!([{"from":"https://cdn.example/a","headers":{"Referer":null,"X-Test":"private"}}]);
+        for scope in [Scope::Workspace, Scope::Suite, Scope::Scenario] {
+            let field = fields(&scope)
+                .unwrap()
+                .into_iter()
+                .find(|field| field.key == "requestOverrides")
+                .unwrap();
+            assert_eq!(field.kind, FieldKind::Structured);
+            assert_eq!(field.parse(&field.display(&rules)).unwrap(), rules);
+        }
+        let workspace = json!({"requestOverrides":rules});
+        assert!(
+            !effective(Some(&workspace), None, None)
+                .unwrap()
+                .to_string()
+                .contains("private")
+        );
+    }
 
     #[test]
     fn schema_covers_workspace_suite_scenario_and_viewports() {
