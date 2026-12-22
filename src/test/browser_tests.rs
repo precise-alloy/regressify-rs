@@ -2491,7 +2491,7 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
     result
 }
 
-fn auth_site(
+pub(super) fn auth_site(
     expected: &'static str,
     credentials_seen: Arc<AtomicBool>,
     redirect: Option<String>,

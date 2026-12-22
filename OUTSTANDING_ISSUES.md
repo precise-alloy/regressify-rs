@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [scenario setup](src/test/test_scenario.rs) now tracks script-opened
+  popups for Basic Auth even without tab or touch actions. A loopback challenge
+  verifies credentials reach the popup without an authenticated opener.
 - Resolved: [YAML Source](src/desktop/document.rs) could show a clean draft
   for a repeated destination or header that Save rejected. Source now reports
   duplicates before schema validation without rewriting the draft.
