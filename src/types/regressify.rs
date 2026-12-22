@@ -490,7 +490,7 @@ pub struct RequestOverride {
     )]
     pub from: String,
     /// Match the entire URL as a regular expression. Use $1 or ${name} in to and header values; $$ is a literal dollar.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "override_regex")]
     pub regex: bool,
     /// Absolute destination with the same protocol and a fixed origin. Captures are allowed in the path and query. Cross-origin rewrites also send the original method and body.
     #[schemars(
@@ -504,8 +504,19 @@ pub struct RequestOverride {
     #[schemars(with = "std::collections::BTreeMap<String, Option<String>>")]
     pub headers: std::collections::BTreeMap<String, Option<String>>,
     /// Suppress the inherited rule with this same matcher. Omit to and headers when disabled.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "override_disabled")]
     pub disabled: bool,
+}
+
+// Serde's default type errors include the rejected value, which may be private.
+fn override_regex<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    bool::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("requestOverrides.regex must be a boolean"))
+}
+
+fn override_disabled<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    bool::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("requestOverrides.disabled must be a boolean"))
 }
 
 fn override_headers<'de, D: serde::Deserializer<'de>>(

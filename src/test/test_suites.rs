@@ -4243,6 +4243,40 @@ mod tests {
     }
 
     #[test]
+    fn request_overrides_reject_malformed_flags_without_echoing_input() {
+        for flag in ["regex", "disabled"] {
+            let invalid =
+                serde_json::json!([{"from":"https://example.com/", (flag):"private-sentinel"}]);
+            let workspace = serde_json::json!({"requestOverrides":invalid});
+            let suite = serde_json::json!({"requestOverrides":invalid,"scenarios":[]});
+            let scenario =
+                serde_json::json!({"scenarios":[{"url":"about:blank","requestOverrides":invalid}]});
+            for value in [workspace, suite, scenario] {
+                let text = value.to_string();
+                let (yaml, json) = if value.get("scenarios").is_some() {
+                    (
+                        serde_yaml::from_str::<TestSuite>(&text).err(),
+                        serde_json::from_str::<TestSuite>(&text).err(),
+                    )
+                } else {
+                    (
+                        serde_yaml::from_str::<config::WorkspaceConfig>(&text).err(),
+                        serde_json::from_str::<config::WorkspaceConfig>(&text).err(),
+                    )
+                };
+                for error in [yaml.unwrap().to_string(), json.unwrap().to_string()] {
+                    assert!(
+                        error.contains(flag)
+                            && error.contains("bool")
+                            && !error.contains("private-sentinel"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn request_overrides_validate_even_shadowed_scopes_before_capture() {
         let invalid =
             serde_json::json!([{"regex":true,"from":"[private","to":"https://cdn.example.com/"}]);
