@@ -2073,6 +2073,7 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
             let facts = json!({
                 "url":request.url(), "method":request.method().as_str(), "body":body,
                 "referer":header("Referer"), "marker":header("X-Marker"), "private":header("X-Private"),
+                "agent":header("User-Agent"), "language":header("Accept-Language"),
                 "authorized":header("Authorization").is_some(), "cookie":header("Cookie").is_some(),
             });
             seen.lock().unwrap().push(facts);
@@ -2175,7 +2176,7 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
     )?;
     let suite = json!({
         "requestOverrides":[
-            {"from":format!("{origin}/headers"),"headers":{"X-Marker":"new","Referer":null}},
+            {"from":format!("{origin}/headers"),"headers":{"X-Marker":"new","Referer":null,"User-Agent":"Fixture/2","Accept-Language":"es-ES"}},
             {"from":format!("{origin}/redirect"),"headers":{"X-Marker":"hop"}},
             {"from":format!("{origin}/next"),"to":format!("{origin}/last")},
             {"from":format!("{}/submit/([0-9]+)",regex::escape(origin)),"regex":true,
@@ -2233,6 +2234,8 @@ async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
         assert_eq!(find("/v1.css")["referer"], "https://reference.example/");
         let headers = find("/headers");
         assert_eq!(headers["marker"], "new");
+        assert_eq!(headers["agent"], "Fixture/2");
+        assert_eq!(headers["language"], "es-ES");
         assert_eq!(headers["private"], "keep");
         assert_eq!(headers["cookie"], true);
         assert!(headers["referer"].is_null(), "Referer was not removed");

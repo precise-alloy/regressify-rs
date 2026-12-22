@@ -665,6 +665,16 @@ mod tests {
             *document.pointer_mut(&path).unwrap() =
                 json!({"from":"https://example.com","disabled":true});
             validate_value(kind, &document).unwrap();
+            for header in ["User-Agent", "Accept-Language"] {
+                *document.pointer_mut(&path).unwrap() =
+                    json!({"from":"https://example.com","headers":{(header):null}});
+                let issues = semantic_diagnostics(kind, &document);
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].pointer, path);
+                assert!(issues[0].message.contains("cannot be removed"));
+                document.pointer_mut(&path).unwrap()["headers"][header] = json!("preview");
+                validate_value(kind, &document).unwrap();
+            }
             document.pointer_mut(&path).unwrap()["headers"] = json!({"X":42});
             assert!(!diagnostics(kind, &document).unwrap().is_empty());
         }
