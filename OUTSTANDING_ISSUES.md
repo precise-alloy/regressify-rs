@@ -8,6 +8,9 @@ are historical evidence, not open implementation tasks.
 - Resolved: Chromium kept detached frames from a previous page alive in its
   back/forward cache, blocking the next capture. [Override jobs](src/test/browsers.rs)
   now reload history entries; the navigation fixture verifies a new frame session.
+- Resolved: explicit approval could promote an interrupted run's last PNG
+  before confirmation. [Capture](src/test/capture.rs) now writes a pending
+  error sidecar before every PNG; only successful confirmation clears it.
 - Resolved: [frame confirmation](src/test/tabs.rs) keeps session loss pending
   through replacement or confirmed absence, even during setup. Chromium's
   target list omitted a live paused iframe; an exact target lookup found it.

@@ -322,13 +322,33 @@ struct CaptureContext<'a> {
     log_prefix: &'a str,
 }
 
+struct PendingCapture {
+    kind: ScreenshotType,
+    path: PathBuf,
+}
+
+impl CaptureContext<'_> {
+    fn pending_capture(self, kind: ScreenshotType) -> Result<PendingCapture> {
+        let path = super::capture::screenshot_path(
+            self.test_suite,
+            self.scenario,
+            &kind,
+            self.viewport.map(|v| v.label.as_str()),
+        )
+        .map_err(|error| {
+            super::capture::artifact_write_error("Failed to create screenshot output path", error)
+        })?;
+        Ok(PendingCapture { kind, path })
+    }
+}
+
 struct ScenarioPage<'a> {
     page: chromiumoxide::Page,
     runtime: super::runtime::Runtime,
     storage: Arc<super::storage_state::StorageState>,
     interception: Option<super::interception::Interception>,
     tabs: Option<super::tabs::Tabs>,
-    pending: &'a mut Option<ScreenshotType>,
+    pending: &'a mut Option<PendingCapture>,
 }
 
 async fn install_tab_tracker_for_actions<'a>(
@@ -375,6 +395,13 @@ impl ScenarioPage<'_> {
         if let Some(listener) = &self.interception {
             listener.check()?;
         }
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            super::capture::artifact_write_error(
+                "Failed to confirm screenshot",
+                "no pending capture",
+            )
+        })?;
+        super::capture::confirm_screenshot(&pending.path)?;
         *self.pending = None;
         Ok(())
     }
@@ -466,7 +493,7 @@ impl ScenarioPage<'_> {
         self.check_interception().await?;
         hooks.apply(&self.page).await?;
         if let TestAction::Save(save) = action {
-            *self.pending = Some(ScreenshotType::Step(save.save.clone()));
+            *self.pending = Some(ctx.pending_capture(ScreenshotType::Step(save.save.clone()))?);
         }
         exec_test_action(
             ActionExecutionContext {
@@ -658,7 +685,7 @@ async fn run_scenario_capture(browser: &Browser, ctx: CaptureContext<'_>) -> Res
                 &error_screenshot_types,
                 viewport_label,
                 &diagnostics::failure_summary(&e),
-                pending.as_ref(),
+                pending.as_ref().map(|capture| &capture.kind),
             )?;
             Err(e)
         }
@@ -694,7 +721,7 @@ async fn run_scenario_capture_inner(
     browser: &Browser,
     ctx: CaptureContext<'_>,
     screenshot_types: &[ScreenshotType],
-    pending: &mut Option<ScreenshotType>,
+    pending: &mut Option<PendingCapture>,
 ) -> Result<()> {
     let CaptureContext {
         is_reference,
@@ -908,7 +935,7 @@ async fn run_scenario_capture_inner(
         for (index, screenshot_type) in screenshot_types.iter().enumerate() {
             hooks.apply(&active.page).await?;
             active.check_interception().await?;
-            *active.pending = Some(screenshot_type.clone());
+            *active.pending = Some(ctx.pending_capture(screenshot_type.clone())?);
             save_screenshot(
                 test_suite,
                 scenario,
@@ -1423,6 +1450,38 @@ mod tests {
                 test_date: Some("run".into()),
                 ..Default::default()
             };
+            // Simulate interruption after the PNG writes, before browser confirmation.
+            // Explicit run selection does not require a completed run registry entry.
+            let interrupted = TestSuite {
+                id: Some("interrupted".into()),
+                ..suite.clone()
+            };
+            let page = browser.new_page(site.origin.as_str()).await?;
+            let scenario = scenario("pending", "");
+            let suite_dir = output_dir.join("interrupted");
+            let references = suite_dir.join("bitmaps_reference");
+            std::fs::create_dir_all(&references)?;
+            let mut paths = Vec::new();
+            for kind in [ScreenshotType::Step("checkpoint".into()), ScreenshotType::Final] {
+                let name = format!("{}.png", final_screenshot_order_key("pending", None, &kind));
+                let reference = references.join(&name);
+                std::fs::write(&reference, capture::error_icon_png())?;
+                save_screenshot(&interrupted, &scenario, &page, kind, None, None, None).await?;
+                let path = suite_dir.join("bitmaps_test").join("run").join(&name);
+                anyhow::ensure!(std::fs::read(&path)? != capture::error_icon_png());
+                paths.push((reference, path));
+            }
+            crate::compare::report_gen::approve_screenshots(&suite_dir, Some("run"))?;
+            for (reference, path) in &paths {
+                anyhow::ensure!(std::fs::read(reference)? == capture::error_icon_png(), "approved unconfirmed PNG");
+                anyhow::ensure!(capture::read_error_marker(path).is_some());
+                capture::confirm_screenshot(path)?;
+            }
+            crate::compare::report_gen::approve_screenshots(&suite_dir, Some("run"))?;
+            for (reference, path) in &paths {
+                anyhow::ensure!(std::fs::read(reference)? == std::fs::read(path)?);
+            }
+            page.close().await?;
             let viewport = config::viewports::ViewportDef {
                 label: "desktop".into(),
                 width: 640,
@@ -1601,7 +1660,8 @@ mod tests {
             .await?;
             page.goto(site.origin.as_str()).await?;
             let other = client.attach(page.target_id().as_ref()).await?;
-            let mut pending = Some(ScreenshotType::Final);
+            let temp = tempfile::tempdir()?;
+            let mut pending = Some(pending_fixture(temp.path(), ScreenshotType::Final)?);
             let mut active = ScenarioPage {
                 page,
                 runtime,
@@ -1614,7 +1674,7 @@ mod tests {
                 .call(None, "Target.detachFromTarget", json!({"sessionId":other}))
                 .await?;
             active.confirm_capture().await?;
-            *active.pending = Some(ScreenshotType::Final);
+            *active.pending = Some(pending_fixture(temp.path(), ScreenshotType::Final)?);
             client
                 .call(
                     None,
@@ -1639,6 +1699,18 @@ mod tests {
         handler.await?;
         let _ = std::fs::remove_dir_all(directory);
         result
+    }
+
+    fn pending_fixture(
+        directory: &std::path::Path,
+        kind: ScreenshotType,
+    ) -> Result<PendingCapture> {
+        let path = directory.join("fixture.png");
+        super::super::capture::write_pending_screenshot(
+            &path,
+            super::super::capture::error_icon_png(),
+        )?;
+        Ok(PendingCapture { kind, path })
     }
 
     #[tokio::test]
@@ -1684,7 +1756,8 @@ mod tests {
                 let policy = Policy::new(&[], &rules)?;
                 let interception = policy.install_with_client(client.clone(), &page).await?;
                 let tabs = super::super::tabs::Tabs::install(&page, storage.clone(), &Default::default(), None, false, policy).await?;
-                let mut pending = Some(kind);
+                let temp = tempfile::tempdir()?;
+                let mut pending = Some(pending_fixture(temp.path(), kind)?);
                 let mut active = ScenarioPage { page, runtime, storage, interception, tabs:Some(tabs), pending:&mut pending };
                 active.page.evaluate("fetch('/held').catch(() => {}); true").await?;
                 tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
@@ -1711,6 +1784,7 @@ mod tests {
                     }
                 }
                 anyhow::ensure!(active.pending.is_some() == (queued || reject));
+                anyhow::ensure!(super::super::capture::read_error_marker(&temp.path().join("fixture.png")).is_some() == (queued || reject));
                 active.page.close().await?;
             }
             Ok(())

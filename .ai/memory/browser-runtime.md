@@ -33,8 +33,8 @@ Verified: 2026-12-22
   own save suppresses the automatic final and its wait/preparation, not explicit
   plural `selectors` or a consumer's final after prerequisite saves. The ignored
   `selector_saves_and_final_captures_match_pixels_and_inventory` regression in
-  [scenario tests](../../src/test/test_scenario.rs) verifies 13 local-browser cases,
-  including pixels, filtering, invalid targets, scoped placeholders, and scroll.
+  [scenario tests](../../src/test/test_scenario.rs) checks pixels, filtering,
+  placeholders, scroll, and explicit approval before and after clearing pending PNG markers.
 - The [browser fixtures](../../src/test/browser_tests.rs) cover mobile clicks,
   shifts and iframe selector swaps. [Frame projection](../../src/test/runtime.rs)
   and focus check the CDP owner bound in the isolated world, not just a selector.

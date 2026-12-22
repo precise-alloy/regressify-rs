@@ -2328,6 +2328,8 @@ report scope, order, labels, URLs, and thresholds, including all unapproved fail
 It does not capture the website again. Results has no whole-run approval button;
 use Approve Results in Runs for suite-wide or all-viewport approval. Ordinary Runs
 approval retains its existing behavior and does not automatically recompare.
+An interrupted capture can leave a PNG whose browser checks never finished.
+Approval skips that image; rerun the capture to get a confirmed replacement.
 
 Capture rows use scenario labels, with viewport and saved-step/target details on
 the secondary line. Newly captured display names are preserved in report metadata

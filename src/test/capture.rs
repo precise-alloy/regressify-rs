@@ -324,7 +324,7 @@ fn selector_capture_name(selector: &str) -> String {
 /// Build the on-disk path for a scenario screenshot, creating the run directory.
 /// Shared by real captures and the error-placeholder writer so both land on the
 /// exact same filename (`<scenario-id>[_<viewport>]__<target>.png`).
-fn screenshot_path(
+pub(super) fn screenshot_path(
     test_suite: &TestSuite,
     scenario: &TestScenario,
     screenshot_type: &ScreenshotType,
@@ -1133,19 +1133,25 @@ async fn save_screenshot_inner(
             (Field::Height, FieldValue::Number(height as u64)),
             (Field::Bytes, FieldValue::Number(clean_bytes.len() as u64)),
         ],
-        || {
-            write_file_atomically(&path, &clean_bytes)
-                .map_err(|error| artifact_write_error("Failed to write screenshot", error))
-        },
-    )?;
-    let marker_path = error_marker_path(&path);
-    if marker_path.exists() {
-        fs::remove_file(marker_path).map_err(|error| {
-            artifact_write_error("Failed to clear stale screenshot marker", error)
-        })?;
-    }
+        || write_pending_screenshot(&path, &clean_bytes),
+    )
+}
 
-    Ok(())
+pub(super) fn write_pending_screenshot(path: &Path, png: &[u8]) -> Result<()> {
+    // Explicit run approval can inspect an interrupted run. Publish the existing
+    // failure sidecar first, so a crash cannot leave an approvable unchecked PNG.
+    write_file_atomically(
+        &error_marker_path(path),
+        br#"{"error":true,"message":"Screenshot confirmation did not finish"}"#,
+    )
+    .map_err(|error| artifact_write_error("Failed to mark screenshot pending", error))?;
+    write_file_atomically(path, png)
+        .map_err(|error| artifact_write_error("Failed to write screenshot", error))
+}
+
+pub(super) fn confirm_screenshot(path: &Path) -> Result<()> {
+    fs::remove_file(error_marker_path(path))
+        .map_err(|error| artifact_write_error("Failed to confirm screenshot", error))
 }
 
 async fn capture_png(
@@ -2110,6 +2116,19 @@ mod tests {
                 .unwrap()
                 .contains("Failed to parse capture error marker")
         );
+    }
+
+    #[test]
+    fn pending_screenshots_require_a_writable_marker_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page__FINAL.png");
+        fs::create_dir(error_marker_path(&path)).unwrap();
+        let error = write_pending_screenshot(&path, error_icon_png()).unwrap_err();
+        assert!(is_artifact_write_error(&error));
+        assert!(!path.exists());
+        assert!(is_artifact_write_error(
+            &confirm_screenshot(&path).unwrap_err()
+        ));
     }
 
     #[test]
