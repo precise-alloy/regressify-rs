@@ -173,6 +173,7 @@ impl Policy {
                         }
                         let params =
                             continuation(&event.params, &rules, &mut *redirects.lock().await);
+                        let submitted = params.is_ok();
                         let pass_through = params.as_ref().is_ok_and(|params| {
                             params.get("url").is_none() && params.get("headers").is_none()
                         });
@@ -185,6 +186,9 @@ impl Policy {
                             Err(error) => Err(error),
                         };
                         if let Err(error) = result {
+                            if submitted && let Some(id) = event.params["requestId"].as_str() {
+                                redirects.lock().await.take(None, Some(id));
+                            }
                             if is_canceled_request_error(&error) {
                                 continue;
                             }
@@ -304,6 +308,10 @@ enum RedirectPolicy {
     FilterSourceHeaders,
 }
 
+// Fetch-only requests may never receive a terminal Network event. Bound the
+// shared capture state without discarding a still-live redirect's protections.
+const MAX_REDIRECT_CHAINS: usize = 4096;
+
 #[derive(Default)]
 struct Redirects {
     by_fetch: HashMap<String, (RedirectPolicy, Option<String>)>,
@@ -328,11 +336,28 @@ impl Redirects {
         Some(entry)
     }
 
-    fn track(&mut self, fetch: &str, network: Option<String>, policy: RedirectPolicy) {
+    fn track(
+        &mut self,
+        fetch: &str,
+        network: Option<String>,
+        policy: RedirectPolicy,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.by_fetch.len() < MAX_REDIRECT_CHAINS,
+            "request override redirect tracking limit exceeded"
+        );
+        anyhow::ensure!(
+            !self.by_fetch.contains_key(fetch)
+                && network
+                    .as_ref()
+                    .is_none_or(|id| !self.by_network.contains_key(id)),
+            "request override redirect ID is already in use"
+        );
         if let Some(id) = &network {
             self.by_network.insert(id.clone(), fetch.to_owned());
         }
         self.by_fetch.insert(fetch.to_owned(), (policy, network));
+        Ok(())
     }
 }
 
@@ -373,7 +398,7 @@ fn continuation(event: &Value, rules: &[Rule], redirects: &mut Redirects) -> Res
         let network = network
             .map(str::to_owned)
             .or_else(|| previous.and_then(|(_, id)| id));
-        redirects.track(fetch, network, policy);
+        redirects.track(fetch, network, policy)?;
         // Unlike ordinary header overrides, an explicit Referer sticks across
         // redirects. Only a rule on this hop may set it again.
         headers.entry("referer".into()).or_insert(None);
@@ -527,6 +552,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fetch_only_chains_fail_closed_at_capacity_without_evicting_redirects() {
+        let rules = rules(
+            json!([{"from":"https://source.example/start", "to":"https://other.example/one"}]),
+        );
+        let mut redirects = Redirects::default();
+        let start = |id| {
+            json!({"requestId":format!("request-{id}"),"request":{
+                "url":"https://source.example/start","headers":{}
+            }})
+        };
+        for id in 0..MAX_REDIRECT_CHAINS {
+            continuation(&start(id), &rules, &mut redirects).unwrap();
+        }
+        assert!(continuation(&start(MAX_REDIRECT_CHAINS), &rules, &mut redirects).is_err());
+        let hop = json!({"requestId":"next", "redirectedRequestId":"request-0","networkId":"net",
+            "request":{"url":"https://other.example/two","headers":{"X-Private":"private"}}});
+        let params = continuation(&hop, &rules, &mut redirects).unwrap();
+        assert_eq!(params["headers"], json!([{"name":"Referer","value":""}]));
+        redirects.take(Some("net"), None);
+        assert!(
+            redirects
+                .track(
+                    "request-1",
+                    Some("other".into()),
+                    RedirectPolicy::ClearReferer
+                )
+                .is_err()
+        );
+        assert!(!redirects.by_network.contains_key("other"));
+        continuation(&start(MAX_REDIRECT_CHAINS), &rules, &mut redirects).unwrap();
     }
 
     #[test]
