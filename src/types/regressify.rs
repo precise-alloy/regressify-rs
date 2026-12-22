@@ -57,6 +57,9 @@ pub struct TestSuite {
     /// HTTP Basic Auth for this suite. Supply one object or a list; every entry needs origin, username, and password.
     pub basic_auth: Option<BasicAuthConfig>,
 
+    /// Browser request overrides for ref and test. Suite rules run before workspace rules; [] clears inherited rules.
+    pub request_overrides: Option<Vec<RequestOverride>>,
+
     /// Bypass the site's Content Security Policy. Inherits the workspace setting (default: false).
     pub bypass_csp: Option<bool>,
 
@@ -208,6 +211,9 @@ pub struct TestScenario {
 
     /// HTTP Basic Auth for this scenario. Each object needs origin, username, and password; matching origins override inherited credentials.
     pub basic_auth: Option<BasicAuthConfig>,
+
+    /// Browser request overrides for ref and test. First match wins: scenario, suite, workspace. [] clears inherited rules.
+    pub request_overrides: Option<Vec<RequestOverride>>,
 
     /// Bypass the site's Content Security Policy. Inherits the suite or workspace setting (default: false).
     pub bypass_csp: Option<bool>,
@@ -470,6 +476,45 @@ impl BasicAuthConfig {
             Self::Multiple(entries) => entries,
         }
     }
+}
+
+/// Change a browser HTTP(S) request before it goes on the wire, without changing the page URL.
+#[derive(Serialize, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RequestOverride {
+    /// Absolute URL including its query, or a full-URL Rust regular expression when regex is true.
+    #[schemars(
+        length(min = 1),
+        regex(pattern = r"\S"),
+        example = "https://cdn.example.com/v2.css"
+    )]
+    pub from: String,
+    /// Match the entire URL as a regular expression. Use $1 or ${name} in to and header values; $$ is a literal dollar.
+    #[serde(default)]
+    pub regex: bool,
+    /// Absolute destination with the same protocol and a fixed origin. Captures are allowed in the path and query. Cross-origin rewrites also send the original method and body.
+    #[schemars(
+        length(min = 1),
+        regex(pattern = r"\S"),
+        example = "https://cdn.example.com/v1.css"
+    )]
+    pub to: Option<String>,
+    /// Set request headers by case-insensitive name. A null value removes a header. Never include secrets.
+    #[serde(default, deserialize_with = "override_headers")]
+    #[schemars(with = "std::collections::BTreeMap<String, Option<String>>")]
+    pub headers: std::collections::BTreeMap<String, Option<String>>,
+    /// Suppress the inherited rule with this same matcher. Omit to and headers when disabled.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+fn override_headers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, Option<String>>, D::Error> {
+    // A normal map silently drops duplicate keys; never echo rejected header values.
+    let value = crate::helpers::UniqueJsonValue::deserialize(deserializer)?.0;
+    Deserialize::deserialize(value)
+        .map_err(|_| serde::de::Error::custom("request headers must map names to strings or null"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

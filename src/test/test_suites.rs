@@ -803,6 +803,10 @@ fn load_replacement_profiles_for_run(
 }
 
 fn validate_workspace_config(workspace_config: &config::WorkspaceConfig) -> Result<()> {
+    config::request_overrides::validate(
+        "workspace",
+        workspace_config.request_overrides.as_deref(),
+    )?;
     validate_percentage(
         "workspace misMatchThreshold",
         workspace_config.mis_match_threshold,
@@ -934,6 +938,10 @@ pub(crate) fn validate_suite_identifier(name: &str, value: Option<&str>) -> Resu
 fn validate_test_suite_config(input: &TestSuiteInput, suite: &TestSuite) -> Result<()> {
     validate_suite_identifier("Test suite name", Some(input.name.as_str()))?;
     validate_suite_identifier("Test suite ID", suite.id.as_deref())?;
+    config::request_overrides::validate(
+        &format!("Test suite '{}'", input.name),
+        suite.request_overrides.as_deref(),
+    )?;
     validate_percentage(
         &format!("test suite '{}' misMatchThreshold", input.name),
         suite.mis_match_threshold,
@@ -1003,6 +1011,10 @@ fn validate_test_suite_config(input: &TestSuiteInput, suite: &TestSuite) -> Resu
     for (index, scenario) in suite.scenarios.iter().enumerate() {
         let scenario_name = scenario_identifier(scenario, &format!("<scenario:{}>", index + 1));
         validate_output_identifier("Scenario ID", scenario.id.as_deref())?;
+        config::request_overrides::validate(
+            &format!("Test suite '{}' scenario '{}'", input.name, scenario_name),
+            scenario.request_overrides.as_deref(),
+        )?;
         validate_percentage(
             &format!("scenario '{}' misMatchThreshold", scenario_name),
             scenario.mis_match_threshold,
@@ -4228,6 +4240,32 @@ mod tests {
         .unwrap_err();
 
         assert!(format!("{error:#}").contains("requires a url or domain"));
+    }
+
+    #[test]
+    fn request_overrides_validate_even_shadowed_scopes_before_capture() {
+        let invalid =
+            serde_json::json!([{"regex":true,"from":"[private","to":"https://cdn.example.com/"}]);
+        let workspace =
+            serde_json::from_value(serde_json::json!({"requestOverrides":invalid})).unwrap();
+        let suite = serde_json::from_value(serde_json::json!({
+            "id":"shop", "requestOverrides":invalid, "scenarios":[{"id":"home","url":"about:blank", "requestOverrides":[]}]
+        })).unwrap();
+        let scenario = serde_json::from_value(serde_json::json!({
+            "id":"shop", "scenarios":[{"id":"home","url":"about:blank", "requestOverrides":invalid}]
+        }))
+        .unwrap();
+        for result in [
+            validate_workspace_config(&workspace),
+            validate_test_suite_config(&input(), &suite),
+            validate_test_suite_config(&input(), &scenario),
+        ] {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("requestOverrides entry #1") && !message.contains("private"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
