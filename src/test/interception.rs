@@ -22,8 +22,8 @@ use super::cdp::{Checkpoint, Client, RequestFailure};
 pub(super) struct Interception {
     pub session: Arc<str>,
     pub checkpoint: Checkpoint,
+    pub failure: RequestFailure,
     task: tokio::task::JoinHandle<Result<()>>,
-    failure: RequestFailure,
     popup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 

@@ -26,7 +26,9 @@ use super::{
 
 #[derive(Default)]
 struct TabState {
-    owned: BTreeSet<String>,
+    // Keep Basic Auth failures with the popup, not its short-lived listener.
+    // A rejection can race either detach or destruction, in either order.
+    owned: BTreeMap<String, Option<RequestFailure>>,
     prepared: BTreeMap<String, Option<Interception>>,
     errors: BTreeMap<String, String>,
     failure: Option<String>,
@@ -42,7 +44,7 @@ impl TabState {
         })?;
         // The tracker is serial. Keep the affected popup visible to health
         // checks throughout both the target lookup and any asynchronous close.
-        let popup = self.owned.contains(&target);
+        let popup = self.owned.contains_key(&target);
         if popup {
             self.popup_cleanup = Some(target.clone());
         }
@@ -84,7 +86,7 @@ impl Tabs {
         let (mut events, setups) = client.target_events();
         let original = page.target_id().as_ref().to_string();
         let state = Arc::new(Mutex::new(TabState {
-            owned: BTreeSet::from([original.clone()]),
+            owned: BTreeMap::from([(original.clone(), None)]),
             prepared: BTreeMap::from([(original.clone(), None)]),
             ..Default::default()
         }));
@@ -147,12 +149,17 @@ impl Tabs {
                         .ok_or_else(|| anyhow!("New tab has no target ID"))?;
                     let owned = info["type"] == "page"
                         && match info["openerId"].as_str() {
-                            Some(opener) => shared.lock().await.owned.contains(opener),
+                            Some(opener) => shared.lock().await.owned.contains_key(opener),
                             None => false,
                         };
                     let frame = (has_touch || intercept) && info["type"] == "iframe";
                     if owned {
-                        shared.lock().await.owned.insert(target.to_string());
+                        shared
+                            .lock()
+                            .await
+                            .owned
+                            .entry(target.to_string())
+                            .or_default();
                     }
                     let protected = (owned && policy.enabled()) || (frame && intercept);
                     let prepared = tokio::time::timeout(timeout, async {
@@ -227,6 +234,10 @@ impl Tabs {
                         let mut state = shared.lock().await;
                         match prepared {
                             Ok(listener) => {
+                                if !intercept && let Some(status) = state.owned.get_mut(target) {
+                                    *status =
+                                        listener.as_ref().map(|handler| handler.failure.clone());
+                                }
                                 state.prepared.insert(target.to_string(), listener);
                             }
                             Err(error) => {
@@ -316,6 +327,9 @@ impl Tabs {
         if let Some(error) = state.errors.get(&self.active) {
             bail!("Cannot initialize selected tab: {error}");
         }
+        if let Some(Some(failure)) = state.owned.get(&self.active) {
+            failure.check()?;
+        }
         if state.popup_cleanup.as_ref() == Some(&self.active) {
             bail!("Selected popup lost its request handler");
         }
@@ -342,7 +356,7 @@ impl Tabs {
             return Ok(false);
         }
         for (target, listener) in &state.prepared {
-            if state.owned.contains(target)
+            if state.owned.contains_key(target)
                 && let Some(listener) = listener
                 && (listener.check().is_err()
                     || !self.client.popup_handler_active(&listener.session))
@@ -1237,11 +1251,13 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("child-continuation", Default::default()).await?;
         let result: Result<()> = async {
-            for (method, path, close_before_delivery) in [
-                ("Fetch.continueRequest", "/unmatched", true),
-                ("Fetch.continueWithAuth", "/auth", true),
-                ("Fetch.continueRequest", "/unmatched", false),
-                ("Fetch.continueWithAuth", "/auth", false),
+            for (method, path, close_before_delivery, overrides) in [
+                ("Fetch.continueRequest", "/unmatched", true, false),
+                ("Fetch.continueWithAuth", "/auth", true, false),
+                ("Fetch.continueRequest", "/unmatched", true, true),
+                ("Fetch.continueWithAuth", "/auth", true, true),
+                ("Fetch.continueRequest", "/unmatched", false, true),
+                ("Fetch.continueWithAuth", "/auth", false, true),
             ] {
                 let page = browser.new_page("about:blank").await?;
                 let observer = Client::connect(&browser).await?;
@@ -1253,22 +1269,22 @@ mod tests {
                 let storage = Arc::new(
                     StorageState::install_with_client(client, &page, None, &site.origin).await?,
                 );
-                let rule = serde_json::from_value(
+                let rules = [serde_json::from_value(
                     json!({"from":format!("{}/other",site.origin),"headers":{"Referer":null}}),
-                )?;
+                )?];
                 let policy = Policy::new(
                     &[crate::types::BasicAuth {
                         origin: site.origin.clone(),
                         username: "user".into(),
                         password: "pass".into(),
                     }],
-                    &[rule],
+                    if overrides { &rules } else { &[] },
                 )?;
                 let original = policy
                     .install_with_client(observer.clone(), &page)
                     .await?
                     .unwrap();
-                let tabs =
+                let mut tabs =
                     Tabs::install(&page, storage, &Default::default(), None, false, policy).await?;
                 page.goto(site.origin.as_str()).await?;
                 page.evaluate(
@@ -1292,6 +1308,7 @@ mod tests {
                     }
                 })
                 .await?;
+                tabs.active = target.clone();
                 page.evaluate(format!("window.child.location = '{path}'; true"))
                     .await?;
                 ensure!(
@@ -1315,12 +1332,15 @@ mod tests {
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;
-                let error = original
-                    .check()
+                let error = tabs
+                    .confirm_capture(Some(&original))
+                    .await
                     .err()
-                    .ok_or_else(|| anyhow!("lost {method} failure after popup removal"))?;
+                    .ok_or_else(|| anyhow!("lost selected popup {method} failure after removal"))?;
                 ensure!(!error.to_string().contains("CDP command failed"));
-                ensure!(tabs.confirm_capture(Some(&original)).await.is_err());
+                tabs.active = tabs.original.clone();
+                ensure!(original.check().is_err() == overrides);
+                ensure!(tabs.confirm_capture(Some(&original)).await.is_err() == overrides);
                 page.close().await?;
             }
             Ok(())
@@ -1449,7 +1469,7 @@ mod tests {
                         .lock()
                         .await
                         .owned
-                        .iter()
+                        .keys()
                         .find(|id| **id != tabs.original)
                         .unwrap()
                         .clone();
