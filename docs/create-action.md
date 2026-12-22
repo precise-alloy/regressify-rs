@@ -755,6 +755,9 @@ the selected tab. Missing history entries fail instead of silently doing
 nothing. Optional `ignoreCache` is valid only with `reload`, default false.
 Navigation uses the existing bounded navigation waiting and document hooks.
 These operations cannot target an individual frame.
+With active `requestOverrides`, back and forward load the document again
+instead of restoring a frozen page. This lets Chromium reinstall interception
+on its frames before scripts run.
 
 `dialog: accept` or `dialog: dismiss` arms one expectation for the next
 **applicable triggering action in the same tab**, before that action begins.

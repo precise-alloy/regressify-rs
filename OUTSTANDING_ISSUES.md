@@ -5,6 +5,12 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: Chromium kept detached frames from a previous page alive in its
+  back/forward cache, blocking the next capture. [Override jobs](src/test/browsers.rs)
+  now reload history entries; the navigation fixture verifies a new frame session.
+- Resolved: [frame confirmation](src/test/tabs.rs) keeps session loss pending
+  through replacement or confirmed absence, even during setup. Chromium's
+  target list omitted a live paused iframe; an exact target lookup found it.
 - Resolved: [Basic Auth capture confirmation](src/test/tabs.rs) now drains
   the selected tab's queued and in-flight continuations before rechecking
   health, without waiting on healthy background tabs.

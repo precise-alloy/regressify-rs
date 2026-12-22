@@ -573,6 +573,7 @@ mod tests {
         assert!(workspace.contains("same origin"));
         assert!(workspace.contains("`requestOverrides`"));
         assert!(workspace.contains("first match wins"));
+        assert!(workspace.contains("back/forward cache"));
         for contract in [
             "Image simplification is opt-in",
             "imageSimplification: pixelate",

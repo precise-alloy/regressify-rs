@@ -32,6 +32,7 @@ pub struct LaunchOptions {
     pub ignore_ssl_errors: bool,
     pub viewport: Option<(u32, u32)>,
     pub has_touch: bool,
+    pub request_overrides: bool,
 }
 
 pub async fn fetcher() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -392,6 +393,11 @@ async fn launch_browser_inner(
         "--disable-skia-runtime-opts",
         "--disable-partial-raster",
     ];
+    if options.request_overrides {
+        // History caching keeps old iframe targets alive without their Fetch
+        // sessions. Reload history entries so overrides are installed before scripts.
+        args.push("--disable-back-forward-cache");
+    }
     if options.ignore_ssl_errors {
         args.push("--ignore-certificate-errors");
         args.push("--ignore-certificate-errors-spki-list");

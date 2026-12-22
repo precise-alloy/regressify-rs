@@ -100,7 +100,7 @@ Verified: 2026-12-22
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
   Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
 - [CDP](../../src/test/cdp.rs) latches original Fetch detach and records rejections before reply delivery; rendering uses another session.
-  [Tab confirmation](../../src/test/tabs.rs) retains Basic Auth failures by popup and waits for cleanup, not healthy background traffic.
+  [Tab confirmation](../../src/test/tabs.rs) drains selected Basic Auth traffic and checks detached frames by exact ID. Override jobs disable back/forward caching: cached frames retain detached targets.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.
