@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [confirmation](src/test/tabs.rs) could finish while a continuation
+  from a removed popup or frame was still outstanding. A controlled late-reply
+  fixture now covers rejection and normal cancellation for both targets.
 - Resolved: [scenario health checks](src/test/test_scenario.rs) no longer
   reject a healthy selected popup for a Basic Auth request error on its
   opener. The original Fetch session remains monitored after listener exit.
