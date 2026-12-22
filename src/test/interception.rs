@@ -286,9 +286,12 @@ fn continuation(
     // A CORS redirect can start a new Fetch job without redirectedRequestId.
     // Its Network ID survives, even with intervening OPTIONS requests.
     let network = event["networkId"].as_str();
-    let previous = network
-        .or_else(|| event["redirectedRequestId"].as_str())
-        .and_then(|id| redirects.remove(id));
+    // Network tracking may become available only after the first pause.
+    let previous = network.and_then(|id| redirects.remove(id)).or_else(|| {
+        event["redirectedRequestId"]
+            .as_str()
+            .and_then(|id| redirects.remove(id))
+    });
     let filter = previous == Some(RedirectPolicy::FilterSourceHeaders)
         || url
             .as_ref()
@@ -457,6 +460,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redirect_policy_moves_from_fetch_to_network_id_on_the_first_available_hop() {
+        let rules = rules(json!([
+            {"from":"https://first.example/a", "to":"https://other.example/b"},
+            {"from":"https://first.example/c", "headers":{"Referer":"https://ref.example/"}}
+        ]));
+        for (path, filter) in [("a", true), ("c", false)] {
+            let mut state = HashMap::new();
+            let first = json!({"requestId":"fetch-1","request":{
+                "url":format!("https://first.example/{path}"),"headers":{}
+            }});
+            continuation(&first, &rules, &mut state).unwrap();
+            for (id, parent) in [("fetch-2", Some("fetch-1")), ("fetch-3", None)] {
+                let event = json!({"requestId":id,"networkId":"network","redirectedRequestId":parent,
+                    "request":{"url":"https://other.example/hop","headers":{"Referer":"old","X-App":"custom"}}});
+                let params = continuation(&event, &rules, &mut state).unwrap();
+                let headers = params["headers"].as_array().expect("redirect policy lost");
+                assert!(headers.contains(&json!({"name":"Referer","value":""})));
+                assert_eq!(headers.iter().any(|h| h["name"] == "X-App"), !filter);
+            }
+            assert!(!state.contains_key("fetch-1"));
+        }
     }
 
     #[test]
