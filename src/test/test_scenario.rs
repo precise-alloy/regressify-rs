@@ -1607,7 +1607,7 @@ mod tests {
                 active.page.evaluate("fetch('/held').catch(() => {}); true").await?;
                 tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
                 if queued {
-                    let mut events = client.subscribe();
+                    let mut events = client.observe_pauses();
                     active.page.evaluate("fetch('/queued').catch(() => {}); true").await?;
                     tokio::time::timeout(Duration::from_secs(30), async {
                         while events.recv().await?.method != "Fetch.requestPaused" {}

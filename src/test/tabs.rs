@@ -54,7 +54,7 @@ impl Tabs {
         policy: Policy,
     ) -> Result<Self> {
         let client = storage.client();
-        let (mut events, setups) = client.tracked_events();
+        let (mut events, setups) = client.target_events();
         let original = page.target_id().as_ref().to_string();
         let state = Arc::new(Mutex::new(TabState {
             owned: BTreeSet::from([original.clone()]),
@@ -754,7 +754,7 @@ mod tests {
                 let storage = Arc::new(StorageState::install_with_client(client.clone(), &page, None, &site.origin).await?);
                 let mut tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy.clone()).await?;
                 page.goto(site.origin.as_str()).await?;
-                let mut events = client.subscribe();
+                let mut events = client.observe_pauses();
                 page.evaluate(script).await?;
                 tokio::time::timeout(Duration::from_secs(30), started.notified()).await?;
                 if reject_method == "Network.enable" {
@@ -848,7 +848,7 @@ mod tests {
             )
             .await?;
             page.goto(site.origin.as_str()).await?;
-            let mut events = client.subscribe();
+            let mut events = client.observe_pauses();
             page.evaluate("setTimeout(() => window.open('/child'), 0); true")
                 .await?;
             // A paused subresource proves the initial document actually executed.

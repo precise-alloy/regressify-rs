@@ -113,13 +113,13 @@ impl Policy {
         if commands.is_empty() {
             return Ok(None);
         }
-        let listener = self.listen(client.clone(), session, popup && self.overrides_requests());
+        let listener = self.listen(client.clone(), session, popup && self.overrides_requests())?;
         client.call_all(session, commands).await?;
         listener.check()?;
         Ok(Some(listener))
     }
 
-    fn listen(&self, client: Client, session: &str, wait_for_popup: bool) -> Interception {
+    fn listen(&self, client: Client, session: &str, wait_for_popup: bool) -> Result<Interception> {
         let Self {
             entries,
             rules,
@@ -128,7 +128,7 @@ impl Policy {
         } = self.clone();
         let id: Arc<str> = session.into();
         let session = id.clone();
-        let (mut events, checkpoint) = client.tracked_events();
+        let (mut events, checkpoint) = client.request_events(id.clone())?;
         let (popup_ready, mut ready) = if wait_for_popup {
             let (send, receive) = tokio::sync::oneshot::channel();
             (Some(send), Some(receive))
@@ -143,9 +143,6 @@ impl Policy {
                     .recv()
                     .await
                     .map_err(|_| anyhow!("Fetch event stream closed or overflowed"))?;
-                if event.session_id.as_deref() != Some(session.as_ref()) {
-                    continue;
-                }
                 match event.method.as_str() {
                     "Network.requestWillBeSent"
                         if ready.is_some()
@@ -240,13 +237,13 @@ impl Policy {
                 }
             }
         });
-        Interception {
+        Ok(Interception {
             session: id,
             checkpoint,
             task,
             failure: self.failure.clone(),
             popup_ready,
-        }
+        })
     }
 }
 
