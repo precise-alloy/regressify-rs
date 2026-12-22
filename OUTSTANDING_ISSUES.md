@@ -5,6 +5,11 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [child request queues](src/test/cdp.rs) now record overflow before
+  a closing target can discard the failure. [Popup tracking](src/test/tabs.rs)
+  verifies closure if the installed interception session detaches. The
+  `protected_popup_detach_and_overflow` fixture covers normal closure,
+  unrelated sessions, live popup detachment and Basic Auth isolation.
 - Resolved: [Fields](src/desktop/schema.rs) and [profile script output](src/config/replacements.rs)
   could discard duplicate headers. Both now reject repeated keys without
   printing rejected override data.

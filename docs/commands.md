@@ -817,8 +817,12 @@ untouched. Earlier successful checkpoints remain valid. Rules do not edit respon
 rewrite CSS contents, or bypass browser policies such as integrity checks.
 Do not rely on interception for requests served from cache or by service workers.
 
-Request events are queued separately for each Chromium session. A capture
-can track up to 4,096 redirect chains at once. Chromium does not always
+Request events are queued separately for each Chromium session. With overrides
+enabled, a full queue that loses an event fails the capture even if the child
+closes. If a live popup loses its request handler, Regressify closes it and
+fails the capture. Normal popup closure and frame replacement are allowed.
+
+A capture can track up to 4,096 redirect chains at once. Chromium does not always
 provide a Network ID, so some chains cannot be retired until the capture
 ends. If another chain would exceed the limit, the request and capture fail
 rather than dropping header protections from an earlier request.

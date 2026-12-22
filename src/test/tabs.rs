@@ -32,6 +32,25 @@ struct TabState {
     failure: Option<String>,
 }
 
+impl TabState {
+    fn detach_listener(&mut self, session: &str) -> Option<String> {
+        // A frame may already have a replacement session. Remove only the
+        // matching listener and return a target for cleanup only for popups.
+        let target = self.prepared.iter().find_map(|(target, listener)| {
+            (listener.as_ref()?.session.as_ref() == session).then(|| target.clone())
+        })?;
+        self.prepared.remove(&target);
+        self.owned.contains(&target).then_some(target)
+    }
+
+    fn child_failure(&mut self, target: &str, error: String, overrides: bool) {
+        if overrides {
+            self.failure = Some("Cannot maintain request interception on a child target".into());
+        }
+        self.errors.insert(target.to_owned(), error);
+    }
+}
+
 pub(super) struct Tabs {
     client: Client,
     original: String,
@@ -84,12 +103,18 @@ impl Tabs {
                         continue;
                     }
                     if event.method == "Target.detachedFromTarget" {
-                        // OOPIF process swaps may detach a session without destroying the target.
-                        // Drop only its listener, not one already installed for a new session.
                         if let Some(id) = event.params["sessionId"].as_str() {
-                            shared.lock().await.prepared.retain(|_, listener| {
-                                listener.as_ref().is_none_or(|l| l.session.as_ref() != id)
-                            });
+                            let popup = shared.lock().await.detach_listener(id);
+                            if let Some(target) = popup
+                                && !matches!(popup_is_gone(&connection, &target).await, Ok(true))
+                            {
+                                shared.lock().await.child_failure(
+                                    &target,
+                                    "Popup lost its request handler".into(),
+                                    intercept,
+                                );
+                                close_failed_popup(&connection, &target).await?;
+                            }
                         }
                         continue;
                     }
@@ -190,15 +215,7 @@ impl Tabs {
                                 state.prepared.insert(target.to_string(), listener);
                             }
                             Err(error) => {
-                                if intercept {
-                                    state.failure = Some(
-                                        "Cannot initialize request interception on a child target"
-                                            .into(),
-                                    );
-                                }
-                                state
-                                    .errors
-                                    .insert(target.to_string(), format!("{error:#}"));
+                                state.child_failure(target, format!("{error:#}"), intercept)
                             }
                         }
                     }
@@ -956,6 +973,146 @@ mod tests {
             ensure!(confirmation.await.unwrap_err().to_string().contains("request override"));
             Ok(())
         }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and loopback popups"]
+    async fn protected_popup_detach_and_overflow_survive_listener_removal() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::Response;
+
+        let site = Site::new(|request| {
+            let _ = request.respond(Response::from_string("opener"));
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("popup-loss", Default::default()).await?;
+        let result: Result<()> = async {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum End {
+                Close,
+                Detach,
+                Overflow,
+            }
+            for overrides in [true, false] {
+                for end in [End::Close, End::Detach, End::Overflow] {
+                    let page = browser.new_page("about:blank").await?;
+                    let client = Client::connect(&browser).await?;
+                    let storage = Arc::new(
+                        StorageState::install_with_client(
+                            client.clone(),
+                            &page,
+                            None,
+                            &site.origin,
+                        )
+                        .await?,
+                    );
+                    let policy = if overrides {
+                        let rule = serde_json::from_value(
+                            json!({"from":site.origin,"headers":{"Referer":null}}),
+                        )?;
+                        Policy::new(&[], &[rule])?
+                    } else {
+                        Policy::new(
+                            &[crate::types::BasicAuth {
+                                origin: site.origin.clone(),
+                                username: "user".into(),
+                                password: "pass".into(),
+                            }],
+                            &[],
+                        )?
+                    };
+                    let original = policy
+                        .install_with_client(client.clone(), &page)
+                        .await?
+                        .unwrap();
+                    let tabs =
+                        Tabs::install(&page, storage, &Default::default(), None, false, policy)
+                            .await?;
+                    page.goto(site.origin.as_str()).await?;
+                    page.evaluate("setTimeout(() => window.open('about:blank'), 0); true")
+                        .await?;
+                    let (target, session) = tokio::time::timeout(Duration::from_secs(30), async {
+                        loop {
+                            tabs.check().await?;
+                            if let Some(pair) = tabs.state.lock().await.prepared.iter().find_map(
+                                |(target, listener)| {
+                                    listener
+                                        .as_ref()
+                                        .map(|listener| (target.clone(), listener.session.clone()))
+                                },
+                            ) {
+                                return Ok::<_, anyhow::Error>(pair);
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await??;
+                    if end == End::Close {
+                        // A second CDP session detaching from this target must
+                        // not retire the session that actually owns Fetch.
+                        let other = client.attach(&target).await?;
+                        client
+                            .call(None, "Target.detachFromTarget", json!({"sessionId":other}))
+                            .await?;
+                        tabs.confirm_capture(Some(&original)).await?;
+                        ensure!(tabs.state.lock().await.prepared.contains_key(&target));
+                    } else if end == End::Overflow {
+                        client.overflow_request_queue(&session);
+                        let state = tabs.state.lock().await;
+                        ensure!(
+                            state.prepared[&target].as_ref().unwrap().check().is_err(),
+                            "overflow must be visible before the listener runs again"
+                        );
+                    }
+                    if end == End::Detach {
+                        client
+                            .call(
+                                None,
+                                "Target.detachFromTarget",
+                                json!({"sessionId":session.as_ref()}),
+                            )
+                            .await?;
+                    } else {
+                        client
+                            .call(None, "Target.closeTarget", json!({"targetId":target}))
+                            .await?;
+                    }
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while tabs.state.lock().await.prepared.contains_key(&target) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    let confirmed = tabs.confirm_capture(Some(&original)).await;
+                    ensure!(
+                        confirmed.is_err() == (overrides && end != End::Close),
+                        "wrong outcome for {end:?}, overrides={overrides}: {confirmed:?}"
+                    );
+                    if overrides && end == End::Overflow {
+                        ensure!(confirmed.unwrap_err().to_string().contains("overflow"));
+                        ensure!(original.check().is_err());
+                    } else {
+                        original.check()?;
+                    }
+                    if end == End::Detach {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while !popup_is_gone(&client, &target).await? {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await??;
+                    }
+                    page.close().await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
         browser.close().await?;
         handler.await?;
         let _ = std::fs::remove_dir_all(directory);
