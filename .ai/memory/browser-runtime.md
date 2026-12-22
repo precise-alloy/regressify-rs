@@ -4,7 +4,7 @@ Verified: 2026-12-22
 
 - [Fetch](../../src/test/interception.rs) clears `Referer` with an empty value.
   Same-job redirects also need an explicit URL; CORS redirects can lack a prior
-  Fetch ID. Share `networkId` tracking across sessions (`request_overrides_` tests).
+  Fetch ID. Retain both ID aliases across sessions (`request_overrides_` tests).
 - [Script hooks](../../src/test/hooks.rs) run in Chromium without Node: document-start
   `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` once per selected
   document after readiness and before actions, even with an empty worker PATH.
@@ -99,8 +99,8 @@ Verified: 2026-12-22
   resume; the initial document needs its matching Network event to proceed
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
   Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
-- [CDP checkpoints](../../src/test/cdp.rs) wait for work already in flight and
-  queued when the handler takes the checkpoint, not future traffic.
+- [CDP checkpoints](../../src/test/cdp.rs) drain a fixed backlog per session.
+  [Tab confirmation](../../src/test/tabs.rs) rechecks for replacements under the same deadline.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.

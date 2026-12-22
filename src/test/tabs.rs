@@ -276,28 +276,43 @@ impl Tabs {
         Ok(())
     }
 
-    pub async fn confirm_capture(&self, original: Option<&Interception>) -> Result<()> {
+    pub async fn confirm_capture(&self, mut original: Option<&Interception>) -> Result<()> {
         let Some(setups) = &self.override_setups else {
             return self.check().await;
         };
         tokio::time::timeout(self.timeout, async {
-            // Screenshots use a different CDP connection. Order this checkpoint
-            // after child events already sent to the scenario connection.
-            self.client
-                .call(None, "Target.getTargets", json!({}))
-                .await?;
-            setups.wait().await?;
-            self.check().await?;
-            // Never hold TabState while waiting for Fetch or target detachment.
-            let children = self.wait_for_children();
-            let main = async {
-                if let Some(listener) = original {
-                    listener.checkpoint.wait().await?;
+            let mut drained = BTreeSet::new();
+            loop {
+                // Screenshots use another CDP connection. Order each setup
+                // checkpoint after events already sent to this connection.
+                self.client
+                    .call(None, "Target.getTargets", json!({}))
+                    .await?;
+                setups.wait().await?;
+                self.check().await?;
+                // A frame can swap sessions while its old listener drains.
+                // Revisit only new sessions, never extending the capture deadline.
+                let children: Vec<_> = self
+                    .state
+                    .lock()
+                    .await
+                    .prepared
+                    .values()
+                    .flatten()
+                    .filter(|listener| drained.insert(listener.session.clone()))
+                    .map(|listener| (listener.session.clone(), listener.checkpoint.clone()))
+                    .collect();
+                if children.is_empty() && original.is_none() {
+                    return Ok(());
                 }
-                Ok::<_, anyhow::Error>(())
-            };
-            tokio::try_join!(children, main)?;
-            self.check().await
+                let main = async {
+                    if let Some(listener) = original.take() {
+                        listener.checkpoint.wait().await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(self.wait_for_children(children), main)?;
+            }
         })
         .await
         .map_err(|_| {
@@ -308,16 +323,7 @@ impl Tabs {
         })?
     }
 
-    async fn wait_for_children(&self) -> Result<()> {
-        let listeners: Vec<_> = self
-            .state
-            .lock()
-            .await
-            .prepared
-            .values()
-            .flatten()
-            .map(|listener| (listener.session.clone(), listener.checkpoint.clone()))
-            .collect();
+    async fn wait_for_children(&self, listeners: Vec<(Arc<str>, Checkpoint)>) -> Result<()> {
         futures::future::try_join_all(listeners.into_iter().map(
             |(session, checkpoint)| async move {
                 if let Err(error) = checkpoint.wait().await {
@@ -789,6 +795,62 @@ mod tests {
                 ensure!(continued.notified().now_or_never().is_none(), "sent a popup request despite rejected {reject_method}");
                 page.close().await?;
             }
+            Ok(())
+        }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and cross-site frame targets"]
+    async fn capture_waits_for_replacement_frame_listener_within_the_original_deadline()
+    -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+        let site = Site::new(|request| {
+            let html = if request.url().starts_with("/frame") {
+                "<script>fetch('/held').catch(() => {})</script>"
+            } else {
+                "<body>parent</body>"
+            };
+            let _ = request.respond(
+                Response::from_string(html)
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let child = site.origin.replace("127.0.0.1", "localhost");
+        let rule = serde_json::from_value(
+            json!({"from":format!("{child}/held"),"headers":{"Referer":null}}),
+        )?;
+        let (mut browser, handler, directory) =
+            launch_browser("frame-replacement", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let paused = Arc::new(tokio::sync::Notify::new());
+            let signal = paused.clone();
+            // The outer gate holds the first frame's continuation; the inner
+            // one sees only the replacement's while the original is withheld.
+            let (client, second) = Client::connect(&browser).await?.with_held_command("Fetch.continueRequest", |_| {});
+            let (client, first) = client.with_held_command("Fetch.continueRequest", move |method| {
+                if method == "Fetch.continueRequest" { signal.notify_one(); }
+            });
+            let storage = Arc::new(StorageState::install_with_client(client, &page, None, &site.origin).await?);
+            let tabs = Tabs::install(&page, storage, &Default::default(), None, false, Policy::new(&[], &[rule])?).await?;
+            page.goto(site.origin.as_str()).await?;
+            let replace = |index| format!(r#"document.body.innerHTML = '<iframe src="{child}/frame{index}"></iframe>'; true"#);
+            page.evaluate(replace(1)).await?;
+            tokio::time::timeout(Duration::from_secs(30), paused.notified()).await?;
+            let mut confirmation = std::pin::pin!(tabs.confirm_capture(None));
+            ensure!(tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut()).await.is_err());
+            page.evaluate(replace(2)).await?;
+            tokio::time::timeout(Duration::from_secs(30), paused.notified()).await?;
+            first.send(Ok(())).map_err(|_| anyhow!("old frame not held"))?;
+            ensure!(tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut()).await.is_err(),
+                "capture missed replacement listener");
+            second.send(Err(anyhow!("CDP command failed: rejected continuation"))).map_err(|_| anyhow!("replacement not held"))?;
+            ensure!(confirmation.await.unwrap_err().to_string().contains("request override"));
             Ok(())
         }.await;
         browser.close().await?;
