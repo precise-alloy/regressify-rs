@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [Basic Auth capture confirmation](src/test/tabs.rs) now drains
+  the selected tab's queued and in-flight continuations before rechecking
+  health, without waiting on healthy background tabs.
 - Resolved: a blank popup's first iframe document could bypass setup.
   [Fetch](src/test/interception.rs) now checks both the main frame and
   request ID before allowing an initial document through early.
