@@ -3,6 +3,16 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Browser request overrides (2026-12-22)
+
+- Resolved during development: Chromium restored original custom headers on
+  redirects after a cross-origin rewrite, and kept explicit referrers across
+  hops. [Interception](src/test/interception.rs) now scopes overrides per hop
+  and carries filtering by Network ID. The [loopback regression](src/test/browser_tests.rs)
+  `request_overrides_filter_redirect_chains_and_preserve_preflights` reproduced
+  the leak on 307 and 302 redirects inside a cross-site frame until Network
+  was enabled on that frame before Fetch.
+
 ## Release build time (2026-12-21)
 
 - All eight [v2.7.4 builds](https://github.com/precise-alloy/regressify-rs/actions/runs/50257225585)

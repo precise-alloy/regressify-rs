@@ -1,13 +1,13 @@
 # Browser Runtime
 
-Verified: 2026-12-18
+Verified: 2026-12-22
 
-- [Script hooks](../../src/test/hooks.rs) run entirely in Chromium: document-start
-  `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` after readiness and
-  before actions. Ready hooks follow each selected document once. The browser
-  hook and [full capture](../../src/test/browser_tests.rs) fixtures pass with no
-  workspace npm packages and an empty worker PATH, including failed-reference
-  preservation. The Node runner and Playwright attachment were removed.
+- [Fetch](../../src/test/interception.rs) uses an empty `Referer` to clear it;
+  omission restores it. CORS redirects can lack `redirectedRequestId`; enable
+  Network per target for `networkId` (loopback `request_overrides_` browser tests).
+- [Script hooks](../../src/test/hooks.rs) run in Chromium without Node: document-start
+  `onBeforeScript`, then CSS/`jsOnReadyPath`/`onReadyScript` once per selected
+  document after readiness and before actions, even with an empty worker PATH.
 - User files need classic expression evaluation, not `Page::evaluate`'s function
   heuristic, which invoked a leading declaration in a multi-statement script.
   DOM readiness, hooks, [screenshot preparation](../../src/test/page_stability.rs),

@@ -17,14 +17,17 @@ use crate::{
 };
 
 use super::{
-    authentication::Authentication, cdp::Client, runtime::Runtime, storage_state::StorageState,
+    cdp::Client,
+    interception::{Interception, Policy},
+    runtime::Runtime,
+    storage_state::StorageState,
     test_action::UrlMatcher,
 };
 
 #[derive(Default)]
 struct TabState {
     owned: BTreeSet<String>,
-    prepared: BTreeMap<String, Option<Authentication>>,
+    prepared: BTreeMap<String, Option<Interception>>,
     errors: BTreeMap<String, String>,
     failure: Option<String>,
 }
@@ -47,6 +50,7 @@ impl Tabs {
         config: &ResolvedConfig,
         viewport: Option<&ViewportDef>,
         has_touch: bool,
+        policy: Policy,
     ) -> Result<Self> {
         let client = storage.client();
         let mut events = client.subscribe();
@@ -59,7 +63,7 @@ impl Tabs {
         let timeout = Duration::from_millis(config.element_timeout_ms);
         let viewport = viewport.cloned();
         let bypass_csp = config.bypass_csp;
-        let entries = config.basic_auth.clone();
+        let intercept = policy.overrides_requests();
         let connection = client.clone();
         let shared = state.clone();
         let task = tokio::spawn(async move {
@@ -72,6 +76,16 @@ impl Tabs {
                     if event.method == "Target.targetDestroyed" {
                         if let Some(target) = event.params["targetId"].as_str() {
                             shared.lock().await.prepared.remove(target);
+                        }
+                        continue;
+                    }
+                    if event.method == "Target.detachedFromTarget" {
+                        // OOPIF process swaps may detach a session without destroying the target.
+                        // Drop only its listener, not one already installed for a new session.
+                        if let Some(id) = event.params["sessionId"].as_str() {
+                            shared.lock().await.prepared.retain(|_, listener| {
+                                listener.as_ref().is_none_or(|l| l.session.as_ref() != id)
+                            });
                         }
                         continue;
                     }
@@ -92,26 +106,30 @@ impl Tabs {
                             Some(opener) => shared.lock().await.owned.contains(opener),
                             None => false,
                         };
-                    let touch_frame = has_touch && info["type"] == "iframe";
+                    let frame = (has_touch || intercept) && info["type"] == "iframe";
                     if owned {
                         shared.lock().await.owned.insert(target.to_string());
                     }
                     let prepared = tokio::time::timeout(timeout, async {
-                        if touch_frame {
-                            connection
-                                .call_all(
-                                    session,
-                                    vec![
-                                        (
-                                            "Emulation.setTouchEmulationEnabled",
-                                            touch_emulation_params(true)?,
-                                        ),
-                                        ("Target.setAutoAttach", touch_frame_auto_attach()),
-                                        ("Runtime.runIfWaitingForDebugger", json!({})),
-                                    ],
-                                )
-                                .await?;
-                            return Ok(None);
+                        if frame {
+                            let mut commands = Vec::new();
+                            if has_touch {
+                                commands.push((
+                                    "Emulation.setTouchEmulationEnabled",
+                                    touch_emulation_params(true)?,
+                                ));
+                            }
+                            let listener = if intercept {
+                                let listener = policy.prepare_session(connection.clone(), session);
+                                commands.extend(policy.commands());
+                                listener
+                            } else {
+                                None
+                            };
+                            commands.push(("Target.setAutoAttach", frame_auto_attach()));
+                            commands.push(("Runtime.runIfWaitingForDebugger", json!({})));
+                            connection.call_all(session, commands).await?;
+                            return Ok(listener);
                         }
                         if !owned {
                             connection
@@ -122,33 +140,44 @@ impl Tabs {
                         // Auto-attach pauses both window.open and target="_blank"
                         // before page scripts or authenticated requests can run.
                         let source = storage.prepare_session(session).await?;
-                        let authentication =
-                            Authentication::prepare_session(connection.clone(), session, &entries)?;
+                        let listener = policy.prepare_session(connection.clone(), session);
                         let commands = popup_commands(
                             viewport.as_ref(),
                             bypass_csp,
                             source,
-                            authentication.is_some(),
+                            &policy,
                             has_touch,
                         )?;
                         connection.call_all(session, commands).await?;
-                        Ok(authentication)
+                        Ok(listener)
                     })
                     .await
                     .map_err(|_| anyhow!("New tab setup exceeded {}ms", timeout.as_millis()))
                     .and_then(|result| result);
-                    let failed = prepared.is_err();
-                    if touch_frame && let Err(error) = &prepared {
-                        shared.lock().await.failure =
-                            Some(format!("Cannot initialize touch-enabled frame: {error:#}"));
+                    if prepared
+                        .as_ref()
+                        .is_err_and(super::interception::target_detached)
+                    {
+                        continue;
                     }
-                    if owned {
+                    let failed = prepared.is_err();
+                    if frame && let Err(error) = &prepared {
+                        shared.lock().await.failure =
+                            Some(format!("Cannot initialize child frame: {error:#}"));
+                    }
+                    if owned || (frame && intercept) {
                         let mut state = shared.lock().await;
                         match prepared {
-                            Ok(authentication) => {
-                                state.prepared.insert(target.to_string(), authentication);
+                            Ok(listener) => {
+                                state.prepared.insert(target.to_string(), listener);
                             }
                             Err(error) => {
+                                if intercept {
+                                    state.failure = Some(
+                                        "Cannot initialize request interception on a child target"
+                                            .into(),
+                                    );
+                                }
                                 state
                                     .errors
                                     .insert(target.to_string(), format!("{error:#}"));
@@ -193,23 +222,21 @@ impl Tabs {
                 }),
             )
             .await?;
-        if has_touch {
-            // OOPIF emulation is target-scoped, not inherited from the top-level page.
-            // Pause child documents so their first scripts see the same touch capability.
+        if has_touch || intercept {
+            // Out-of-process frames have independent CDP sessions. Configure each
+            // before its first script can initiate requests or inspect touch state.
             let session = tabs.client.attach(&tabs.original).await?;
+            if has_touch {
+                tabs.client
+                    .call(
+                        Some(&session),
+                        "Emulation.setTouchEmulationEnabled",
+                        touch_emulation_params(true)?,
+                    )
+                    .await?;
+            }
             tabs.client
-                .call(
-                    Some(&session),
-                    "Emulation.setTouchEmulationEnabled",
-                    touch_emulation_params(true)?,
-                )
-                .await?;
-            tabs.client
-                .call(
-                    Some(&session),
-                    "Target.setAutoAttach",
-                    touch_frame_auto_attach(),
-                )
+                .call(Some(&session), "Target.setAutoAttach", frame_auto_attach())
                 .await?;
         }
         Ok(tabs)
@@ -223,8 +250,8 @@ impl Tabs {
         if let Some(error) = state.errors.get(&self.active) {
             bail!("Cannot initialize selected tab: {error}");
         }
-        if let Some(Some(authentication)) = state.prepared.get(&self.active) {
-            authentication.check()?;
+        for listener in state.prepared.values().flatten() {
+            listener.check()?;
         }
         Ok(())
     }
@@ -470,7 +497,7 @@ fn new_tab_candidates(
         .collect()
 }
 
-fn touch_frame_auto_attach() -> Value {
+fn frame_auto_attach() -> Value {
     json!({
         "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
         "filter": [{"type": "iframe"}, {"exclude": true}]
@@ -493,7 +520,7 @@ fn popup_commands(
     viewport: Option<&ViewportDef>,
     bypass_csp: bool,
     storage_script: String,
-    authenticate: bool,
+    policy: &Policy,
     has_touch: bool,
 ) -> Result<Vec<(&'static str, Value)>> {
     let mut commands = vec![("Page.enable", json!({}))];
@@ -501,8 +528,8 @@ fn popup_commands(
         "Emulation.setTouchEmulationEnabled",
         touch_emulation_params(has_touch)?,
     ));
-    if has_touch {
-        commands.push(("Target.setAutoAttach", touch_frame_auto_attach()));
+    if has_touch || policy.overrides_requests() {
+        commands.push(("Target.setAutoAttach", frame_auto_attach()));
     }
     if let Some(viewport) = viewport {
         let params = chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams::builder()
@@ -525,9 +552,7 @@ fn popup_commands(
         json!({"source": storage_script}),
     ));
     commands.push(("DOMStorage.enable", json!({})));
-    if authenticate {
-        commands.push(("Fetch.enable", json!({"handleAuthRequests": true})));
-    }
+    commands.extend(policy.commands());
     commands.push(("Runtime.runIfWaitingForDebugger", json!({})));
     Ok(commands)
 }
@@ -603,7 +628,15 @@ mod tests {
             };
             let storage =
                 Arc::new(StorageState::install(&browser, &page, None, &site.origin).await?);
-            let mut tabs = Tabs::install(&page, storage, &config, Some(&viewport), false).await?;
+            let mut tabs = Tabs::install(
+                &page,
+                storage,
+                &config,
+                Some(&viewport),
+                false,
+                Policy::default(),
+            )
+            .await?;
             page.goto(site.origin.as_str()).await?;
             for kind in ["blank", "noopener", "script"] {
                 page.find_element(format!("#{kind}")).await?.click().await?;
@@ -699,7 +732,15 @@ mod tests {
             let config = ResolvedConfig::default();
             let storage =
                 Arc::new(StorageState::install(&browser, &page, None, &site.origin).await?);
-            let mut tabs = Tabs::install(&page, storage.clone(), &config, None, false).await?;
+            let mut tabs = Tabs::install(
+                &page,
+                storage.clone(),
+                &config,
+                None,
+                false,
+                Policy::default(),
+            )
+            .await?;
             page.goto(site.origin.as_str()).await?;
             page.find_element("#both").await?.click().await?;
             tokio::time::timeout(Duration::from_millis(config.element_timeout_ms), async {
@@ -866,7 +907,8 @@ mod tests {
             let storage = Arc::new(
                 StorageState::install(&browser, &page, None, "https://example.test").await?,
             );
-            let mut tabs = Tabs::install(&page, storage, &config, None, false).await?;
+            let mut tabs =
+                Tabs::install(&page, storage, &config, None, false, Policy::default()).await?;
             let original_id = tabs.active.clone();
             let unrelated = browser.new_page("about:blank").await?;
             for action in [

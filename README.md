@@ -96,6 +96,7 @@ Make the approved references available to your CI job and give each run a unique
 ## Go further
 
 - [Browser actions](docs/create-action.md) and [scenarios](docs/create-scenario.md): test user flows, signed-in pages, iframes, and popup tabs.
+- [Request overrides](docs/commands.md#browser-request-overrides): load the same font stylesheet on both sites or change a request header such as `Referer`.
 - [Capture stability](docs/commands.md#capture-stability): handle animations, lazy loading, and dynamic content.
 - [CLI commands](docs/commands.md#commands): compare saved captures, approve reviewed results, regenerate reports, optimize PNGs, and clean up old runs.
 - [MCP authoring](docs/commands.md#mcp-authoring-worker): `regressify init` configures VS Code to use the [read-only MCP service](https://regressify.eshn.dev/mcp) for versioned guides, schemas, and examples.

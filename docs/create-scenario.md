@@ -672,6 +672,34 @@ an element.
 
 {% spoiler() %}
 
+requestOverrides
+
+:::::
+
+Type: `RequestOverride[]`. Default: inherit suite and workspace rules.
+
+The scenario's first matching rule wins for each browser request in `ref` and
+`test`. To disable just one inherited rule, repeat its matcher as shown.
+Use `requestOverrides: []` to clear all inherited rules for this scenario.
+
+```yaml
+scenarios:
+  - url: https://shop.example/
+    requestOverrides:
+      - from: https://cdn.example/fonts/v2.css
+        disabled: true
+      - from: https://cdn.example/fonts/body.woff2
+        headers:
+          Referer: null
+```
+
+See [browser request overrides](commands.md#browser-request-overrides) for
+URL rewrites, regex captures and cross-origin behavior.
+
+{% end %}
+
+{% spoiler() %}
+
 restore
 
 :::::
