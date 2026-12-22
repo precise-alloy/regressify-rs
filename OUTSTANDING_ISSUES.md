@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a stopped Basic Auth handler could leave a background popup paused
+  without detaching. The [tab tracker](src/test/tabs.rs) now closes it on
+  handler exit or overflow and checks that it is gone before accepting the opener.
 - Resolved: [Fetch](src/test/interception.rs) now retains failures to continue
   unmatched requests and auth challenges across child removal when overrides
   are enabled. `child_continuation_errors_survive_popup_removal` covers both.

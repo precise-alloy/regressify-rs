@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    cdp::{Checkpoint, Client, RequestFailure},
+    cdp::{Checkpoint, Client, POPUP_HANDLER_LOST, RequestFailure},
     interception::{Interception, Policy},
     runtime::Runtime,
     storage_state::StorageState,
@@ -102,18 +102,26 @@ impl Tabs {
                         }
                         continue;
                     }
-                    if event.method == "Target.detachedFromTarget" {
+                    if matches!(
+                        event.method.as_str(),
+                        "Target.detachedFromTarget" | POPUP_HANDLER_LOST
+                    ) {
                         if let Some(id) = event.params["sessionId"].as_str() {
                             let popup = shared.lock().await.detach_listener(id);
-                            if let Some(target) = popup
-                                && !matches!(popup_is_gone(&connection, &target).await, Ok(true))
-                            {
+                            if let Some(target) = popup {
+                                let gone =
+                                    matches!(popup_is_gone(&connection, &target).await, Ok(true));
+                                if gone && event.method == "Target.detachedFromTarget" {
+                                    continue;
+                                }
                                 shared.lock().await.child_failure(
                                     &target,
                                     "Popup lost its request handler".into(),
                                     intercept,
                                 );
-                                close_failed_popup(&connection, &target).await?;
+                                if !gone {
+                                    close_failed_popup(&connection, &target, timeout).await?;
+                                }
                             }
                         }
                         continue;
@@ -222,7 +230,7 @@ impl Tabs {
                     // Never resume a protected child after failed setup. Close a
                     // popup; a paused iframe stays with its page until teardown.
                     if failed && protected && owned {
-                        close_failed_popup(&connection, target).await?;
+                        close_failed_popup(&connection, target, timeout).await?;
                     } else if failed && !protected {
                         let _ = connection
                             .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -600,12 +608,22 @@ impl Drop for Tabs {
     }
 }
 
-async fn close_failed_popup(client: &Client, target: &str) -> Result<()> {
+async fn close_failed_popup(client: &Client, target: &str, timeout: Duration) -> Result<()> {
     let error = match client
         .call(None, "Target.closeTarget", json!({"targetId":target}))
         .await
     {
-        Ok(reply) if reply["success"] == true => return Ok(()),
+        Ok(reply) if reply["success"] == true => {
+            // Acknowledging closeTarget can precede actual target destruction.
+            return tokio::time::timeout(timeout, async {
+                while !popup_is_gone(client, target).await? {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| anyhow!("Timed out waiting for failed popup to close"))?;
+        }
         Ok(_) => anyhow!("Chromium did not confirm popup closure"),
         Err(error) => error,
     };
@@ -1076,7 +1094,7 @@ mod tests {
                                 json!({"sessionId":session.as_ref()}),
                             )
                             .await?;
-                    } else {
+                    } else if end == End::Close {
                         client
                             .call(None, "Target.closeTarget", json!({"targetId":target}))
                             .await?;
@@ -1098,7 +1116,7 @@ mod tests {
                     } else {
                         original.check()?;
                     }
-                    if end == End::Detach {
+                    if end != End::Close {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             while !popup_is_gone(&client, &target).await? {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1201,28 +1219,13 @@ mod tests {
                     .send(Err(anyhow!("CDP command failed: private-sentinel")))
                     .map_err(|_| anyhow!("command not held"))?;
                 tokio::time::timeout(Duration::from_secs(30), async {
-                    while tabs
-                        .state
-                        .lock()
-                        .await
-                        .prepared
-                        .get(&target)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|listener| listener.check().is_ok())
-                    {
+                    while !popup_is_gone(&observer, &target).await? {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
+                    Ok::<_, anyhow::Error>(())
                 })
-                .await?;
-                if !popup_is_gone(&observer, &target).await? {
-                    close_failed_popup(&observer, &target).await?;
-                }
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    while tabs.state.lock().await.prepared.contains_key(&target) {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await?;
+                .await??;
+                ensure!(!tabs.state.lock().await.prepared.contains_key(&target));
                 let error = original
                     .check()
                     .err()
@@ -1267,6 +1270,7 @@ mod tests {
                 GoneBeforeClose,
                 CloseDenied,
                 Listener,
+                ListenerCloseDenied,
             }
             for failure in [
                 Failure::Setup,
@@ -1274,9 +1278,12 @@ mod tests {
                 Failure::GoneBeforeClose,
                 Failure::CloseDenied,
                 Failure::Listener,
+                Failure::ListenerCloseDenied,
             ] {
-                let during_setup = !matches!(failure, Failure::Listener);
+                let during_setup =
+                    !matches!(failure, Failure::Listener | Failure::ListenerCloseDenied);
                 let disappears = matches!(failure, Failure::GoneBeforeClose);
+                let denied = matches!(failure, Failure::CloseDenied | Failure::ListenerCloseDenied);
                 let page = browser.new_page("about:blank").await?;
                 let method = if during_setup {
                     "Emulation.setTouchEmulationEnabled"
@@ -1302,8 +1309,7 @@ mod tests {
                             name if name == method => waiting.notify_one(),
                             _ => {}
                         });
-                let (client, hold_close) = if disappears || matches!(failure, Failure::CloseDenied)
-                {
+                let (client, hold_close) = if disappears || denied || !during_setup {
                     let started = Arc::new(tokio::sync::Notify::new());
                     let signal = started.clone();
                     let (client, release) =
@@ -1391,57 +1397,57 @@ mod tests {
                         tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut())
                             .await
                             .is_ok();
-                    if matches!(failure, Failure::CloseDenied) {
-                        release
-                            .send(Err(anyhow!("close rejected")))
-                            .map_err(|_| anyhow!("close was not held"))?;
-                        ensure!(
-                            !premature,
-                            "confirmed the Basic Auth opener before cleanup finished"
-                        );
-                        ensure!(confirmation.await.is_err(), "ignored an unconfirmed close");
-                        page.close().await?;
-                        continue;
-                    }
-                    let target = tabs
-                        .state
-                        .lock()
-                        .await
-                        .errors
-                        .keys()
-                        .next()
-                        .unwrap()
-                        .clone();
-                    let (denied, reject_close) = observer
-                        .clone()
-                        .with_held_command("Target.closeTarget", |_| {});
-                    reject_close.send(Err(anyhow!("close rejected"))).unwrap();
-                    ensure!(
-                        close_failed_popup(&denied, &target).await.is_err(),
-                        "ignored a rejected close for a still-live popup"
-                    );
-                    let mut events = observer.subscribe();
-                    observer
-                        .call(None, "Target.closeTarget", json!({"targetId":target}))
-                        .await?;
-                    tokio::time::timeout(Duration::from_secs(30), async {
-                        loop {
-                            let event = events.recv().await?;
-                            if event.method == "Target.targetDestroyed"
-                                && event.params["targetId"] == target
-                            {
-                                return Ok::<_, anyhow::Error>(());
-                            }
-                        }
-                    })
-                    .await??;
-                    release
-                        .send(Ok(()))
-                        .map_err(|_| anyhow!("close was not held"))?;
                     ensure!(
                         !premature,
                         "confirmed the Basic Auth opener before cleanup finished"
                     );
+                    if denied {
+                        release
+                            .send(Err(anyhow!("close rejected")))
+                            .map_err(|_| anyhow!("close was not held"))?;
+                        ensure!(confirmation.await.is_err(), "ignored an unconfirmed close");
+                        page.close().await?;
+                        continue;
+                    }
+                    if disappears {
+                        let target = tabs
+                            .state
+                            .lock()
+                            .await
+                            .errors
+                            .keys()
+                            .next()
+                            .unwrap()
+                            .clone();
+                        let (denied, reject_close) = observer
+                            .clone()
+                            .with_held_command("Target.closeTarget", |_| {});
+                        reject_close.send(Err(anyhow!("close rejected"))).unwrap();
+                        ensure!(
+                            close_failed_popup(&denied, &target, tabs.timeout)
+                                .await
+                                .is_err(),
+                            "ignored a rejected close for a still-live popup"
+                        );
+                        let mut events = observer.subscribe();
+                        observer
+                            .call(None, "Target.closeTarget", json!({"targetId":target}))
+                            .await?;
+                        tokio::time::timeout(Duration::from_secs(30), async {
+                            loop {
+                                let event = events.recv().await?;
+                                if event.method == "Target.targetDestroyed"
+                                    && event.params["targetId"] == target
+                                {
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                            }
+                        })
+                        .await??;
+                    }
+                    release
+                        .send(Ok(()))
+                        .map_err(|_| anyhow!("close was not held"))?;
                     confirmation.await?;
                     // A later popup must still be processed by the same tracker.
                     page.evaluate("setTimeout(() => window.open('about:blank'), 0); true")
@@ -1463,13 +1469,6 @@ mod tests {
                         {
                             break target.clone();
                         }
-                        if let Some((target, _)) = state.prepared.iter().find(|(_, listener)| {
-                            listener
-                                .as_ref()
-                                .is_some_and(|handler| handler.check().is_err())
-                        }) {
-                            break target.clone();
-                        }
                         drop(state);
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -1488,6 +1487,11 @@ mod tests {
                     );
                 }
                 tabs.confirm_capture(None).await?;
+                ensure!(
+                    closed.load(Ordering::SeqCst),
+                    "the opener passed while the stopped popup remained open"
+                );
+                ensure!(popup_is_gone(&observer, &target).await?);
                 tabs.active = target;
                 ensure!(
                     tabs.check().await.is_err(),

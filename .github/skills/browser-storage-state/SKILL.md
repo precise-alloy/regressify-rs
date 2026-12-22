@@ -16,7 +16,7 @@ description: 'Use when changing persist/restore, cookies, origin-scoped localSto
 1. Preserve legacy-state compatibility deliberately; do not assign another origin's values to the current page during navigation or multi-origin capture.
 1. Surface state-stream overflow/closure, malformed files, and write failures. Keep tracker shutdown tied to browser/scenario ownership.
 1. Share origin tracking across a scenario's tabs. Seed popup document scripts from live tracked state, register storage/auth listeners before resuming the target, and preserve origins from other tabs when persisting the selected page.
-1. Close an owned popup after failed Fetch setup or loss of its installed listener, including Basic Auth alone. Confirm target absence or clean it up. Ignore unrelated sessions and preserve frame replacement. Wait for setup and cleanup before confirming captures. Without overrides, check only the selected popup's listener and do not drain background Fetch traffic.
+1. Close an owned popup after failed Fetch setup or listener loss, including Basic Auth alone. Queue handler exit and first overflow on the target tracker even without session detachment. Confirm target absence before accepting captures. Ignore unrelated sessions and preserve frame replacement. Without overrides, fail only the selected popup after successful cleanup; do not drain healthy background Fetch traffic.
 1. Treat state, cookies, and Basic Auth as secrets. Never log their contents or place real account data in fixtures, reports, examples, or completion help.
 
 ## Checks

@@ -125,10 +125,10 @@ to a proxy or an unrelated redirect origin. A failed credential challenge is not
 retried indefinitely. Do not commit literal passwords in suite files.
 
 With Basic Auth alone, Regressify waits for tracked popup setup and cleanup
-before accepting a screenshot, but not for background network traffic. A
-background popup that fails setup or loses its request handler does not
-invalidate the selected tab if Regressify closes the popup or confirms it is
-already gone. If Chromium cannot confirm cleanup, the scenario fails.
+before accepting a screenshot, but not for healthy background requests.
+If setup fails, the handler stops, or its queue overflows, Regressify closes
+the affected popup. The selected tab can still pass once Chromium confirms
+the background popup is gone. If cleanup cannot be confirmed, the scenario fails.
 
 ### Required properties
 
