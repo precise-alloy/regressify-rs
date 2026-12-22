@@ -2326,6 +2326,35 @@ mod tests {
     }
 
     #[test]
+    fn source_validation_json_override_syntax_is_distinct_from_duplicate_keys() {
+        let source =
+            "{\n  \"requestOverrides\": [{\n    \"from\" \"https://example.test/\"\n  }]\n}";
+        let mut draft =
+            super::Document::new(DocumentKind::Workspace, Format::Json, source.into()).unwrap();
+        let (_, issues) = super::inspect_document(&draft);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].range.start.line, 2);
+        assert!(
+            issues[0].message.contains("expected `:`"),
+            "{}",
+            issues[0].message
+        );
+        assert!(!issues[0].message.contains("duplicate"));
+
+        draft.set_source(r#"{"requestOverrides":[{"from":"https://example.test/","headers":{"X-Sentinel":"first","X-\u0053entinel":"second"}}]}"#.into()).unwrap();
+        let (_, issues) = super::inspect_document(&draft);
+        assert_eq!(issues.len(), 1);
+        assert!(
+            issues[0]
+                .message
+                .contains("duplicate field in requestOverrides")
+        );
+        for text in ["X-Sentinel", "first", "second"] {
+            assert!(!issues[0].message.contains(text));
+        }
+    }
+
+    #[test]
     fn source_validation_unfinished_yaml_header_keeps_its_syntax_location() {
         let source = "debug: false\nrequestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Sentinel: \"unfinished";
         let draft =
