@@ -5,6 +5,14 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [Fields](src/desktop/schema.rs) and [profile script output](src/config/replacements.rs)
+  could discard duplicate headers. Both now reject repeated keys without
+  printing rejected override data.
+- Resolved: [popup setup](src/test/tabs.rs) now distinguishes lost sessions
+  from closed targets. Basic Auth captures wait for cleanup. Per-session
+  [request queues](src/test/cdp.rs) isolate busy peers, and
+  [redirect tracking](src/test/interception.rs) fails at capacity rather
+  than retaining Fetch-only chains without a bound.
 - Resolved: a redirect losing its Network ID could also lose header filtering.
   [Interception](src/test/interception.rs) now indexes the active policy by
   both IDs. [Tab confirmation](src/test/tabs.rs) drains replacement frame

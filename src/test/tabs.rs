@@ -40,7 +40,8 @@ pub(super) struct Tabs {
     history: Vec<String>,
     timeout: Duration,
     state: Arc<Mutex<TabState>>,
-    override_setups: Option<Checkpoint>,
+    protected_setups: Option<Checkpoint>,
+    overrides: bool,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -65,6 +66,7 @@ impl Tabs {
         let viewport = viewport.cloned();
         let bypass_csp = config.bypass_csp;
         let intercept = policy.overrides_requests();
+        let protected_setups = policy.enabled().then_some(setups);
         let connection = client.clone();
         let shared = state.clone();
         let task = tokio::spawn(async move {
@@ -223,7 +225,8 @@ impl Tabs {
             history: Vec::new(),
             timeout,
             state,
-            override_setups: intercept.then_some(setups),
+            protected_setups,
+            overrides: intercept,
             task,
         };
         // Subscribe and enable discovery before any scenario hook or action can
@@ -272,7 +275,7 @@ impl Tabs {
         // Only overrides apply capture-wide. Basic Auth on an unused popup
         // must not change the result of the selected tab.
         for (target, listener) in &state.prepared {
-            if (self.override_setups.is_some() || target == &self.active)
+            if (self.overrides || target == &self.active)
                 && let Some(listener) = listener
             {
                 listener.check()?;
@@ -282,7 +285,7 @@ impl Tabs {
     }
 
     pub async fn confirm_capture(&self, mut original: Option<&Interception>) -> Result<()> {
-        let Some(setups) = &self.override_setups else {
+        let Some(setups) = &self.protected_setups else {
             return self.check().await;
         };
         tokio::time::timeout(self.timeout, async {
@@ -295,6 +298,11 @@ impl Tabs {
                     .await?;
                 setups.wait().await?;
                 self.check().await?;
+                // Auth-only captures must observe failed cleanup, but need not
+                // drain unrelated background requests on a healthy popup.
+                if !self.overrides {
+                    return Ok(());
+                }
                 // A frame can swap sessions while its old listener drains.
                 // Revisit only new sessions, never extending the capture deadline.
                 let children: Vec<_> = self
@@ -971,7 +979,22 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("auth-child", Default::default()).await?;
         let result: Result<()> = async {
-            for (during_setup, disappears) in [(true, false), (true, true), (false, false)] {
+            enum Failure {
+                Setup,
+                DetachedAfterClose,
+                GoneBeforeClose,
+                CloseDenied,
+                Listener,
+            }
+            for failure in [
+                Failure::Setup,
+                Failure::DetachedAfterClose,
+                Failure::GoneBeforeClose,
+                Failure::CloseDenied,
+                Failure::Listener,
+            ] {
+                let during_setup = !matches!(failure, Failure::Listener);
+                let disappears = matches!(failure, Failure::GoneBeforeClose);
                 let page = browser.new_page("about:blank").await?;
                 let method = if during_setup {
                     "Emulation.setTouchEmulationEnabled"
@@ -982,6 +1005,8 @@ mod tests {
                 let resumed = Arc::new(AtomicUsize::new(0));
                 let closed = Arc::new(AtomicBool::new(false));
                 let (enable, resume, close) = (enabled.clone(), resumed.clone(), closed.clone());
+                let held = Arc::new(tokio::sync::Notify::new());
+                let waiting = held.clone();
                 let observer = Client::connect(&browser).await?;
                 let (client, reject) =
                     observer
@@ -992,9 +1017,11 @@ mod tests {
                                 resume.fetch_add(1, Ordering::SeqCst);
                             }
                             "Target.closeTarget" => close.store(true, Ordering::SeqCst),
+                            name if name == method => waiting.notify_one(),
                             _ => {}
                         });
-                let (client, hold_close) = if disappears {
+                let (client, hold_close) = if disappears || matches!(failure, Failure::CloseDenied)
+                {
                     let started = Arc::new(tokio::sync::Notify::new());
                     let signal = started.clone();
                     let (client, release) =
@@ -1034,12 +1061,66 @@ mod tests {
                     .await?;
                     page.evaluate(format!("window.child.location = '{}'; true", site.origin))
                         .await?;
+                    tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
+                    // The popup is ready: Basic Auth must not drain its traffic.
+                    tabs.confirm_capture(None).await?;
+                }
+                if matches!(failure, Failure::DetachedAfterClose) {
+                    tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
+                    let target = tabs
+                        .state
+                        .lock()
+                        .await
+                        .owned
+                        .iter()
+                        .find(|id| **id != tabs.original)
+                        .unwrap()
+                        .clone();
+                    observer
+                        .call(None, "Target.closeTarget", json!({"targetId":target}))
+                        .await?;
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while !popup_is_gone(&observer, &target).await? {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                    reject
+                        .send(Err(anyhow!(
+                            "CDP command failed: Session with given id not found."
+                        )))
+                        .map_err(|_| anyhow!("setup command was not held"))?;
+                    tabs.confirm_capture(None).await?;
+                    ensure!(
+                        !closed.load(Ordering::SeqCst),
+                        "tried to close an already absent popup"
+                    );
+                    page.close().await?;
+                    continue;
                 }
                 reject
                     .send(Err(anyhow!("CDP command failed: rejected {method}")))
                     .map_err(|_| anyhow!("setup command was not held"))?;
                 if let Some((started, release)) = hold_close {
                     tokio::time::timeout(Duration::from_secs(30), started.notified()).await?;
+                    let mut confirmation = std::pin::pin!(tabs.confirm_capture(None));
+                    let premature =
+                        tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut())
+                            .await
+                            .is_ok();
+                    if matches!(failure, Failure::CloseDenied) {
+                        release
+                            .send(Err(anyhow!("close rejected")))
+                            .map_err(|_| anyhow!("close was not held"))?;
+                        ensure!(
+                            !premature,
+                            "confirmed the Basic Auth opener before cleanup finished"
+                        );
+                        ensure!(confirmation.await.is_err(), "ignored an unconfirmed close");
+                        page.close().await?;
+                        continue;
+                    }
                     let target = tabs
                         .state
                         .lock()
@@ -1075,6 +1156,11 @@ mod tests {
                     release
                         .send(Ok(()))
                         .map_err(|_| anyhow!("close was not held"))?;
+                    ensure!(
+                        !premature,
+                        "confirmed the Basic Auth opener before cleanup finished"
+                    );
+                    confirmation.await?;
                     // A later popup must still be processed by the same tracker.
                     page.evaluate("setTimeout(() => window.open('about:blank'), 0); true")
                         .await?;
@@ -1119,7 +1205,7 @@ mod tests {
                         "resumed the popup again after failure"
                     );
                 }
-                tabs.check().await?;
+                tabs.confirm_capture(None).await?;
                 tabs.active = target;
                 ensure!(
                     tabs.check().await.is_err(),
