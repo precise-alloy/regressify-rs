@@ -5,6 +5,12 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [capture confirmation](src/test/test_scenario.rs) could succeed
+  while setup for an unselected popup or a Fetch continuation was pending.
+  Delayed-reply regressions now check queued and in-flight work before a
+  screenshot can be promoted. [Popup cleanup](src/test/tabs.rs) closes failed
+  Basic Auth popups instead of resuming them without a listener. A stopped
+  background Basic Auth listener no longer vetoes the selected tab.
 - Resolved: a failed override during a selector screenshot could leave a PNG
   that `ref` promoted and reported as passing. [Scenario capture](src/test/test_scenario.rs)
   now invalidates just the pending target. The `request_overrides_late_errors`
