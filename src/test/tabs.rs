@@ -355,6 +355,10 @@ impl Tabs {
 
     fn capture_ready(&self, state: &TabState) -> Result<bool> {
         self.check_state(state)?;
+        ensure!(
+            self.active == self.original || state.prepared.contains_key(&self.active),
+            "Selected popup closed before screenshot confirmation"
+        );
         // A loss outside the last checkpoint is still visible on its route
         // until the tracker atomically replaces the listener with popup_cleanup.
         if state.popup_cleanup.is_some() {
@@ -376,6 +380,12 @@ impl Tabs {
         let Some(setups) = &self.protected_setups else {
             return self.check().await;
         };
+        // Basic Auth is tab-local. Checkpoint the selected session, not healthy
+        // background requests. Overrides still cover every session.
+        let all_sessions = self.override_failure.is_some();
+        if !all_sessions && self.active != self.original {
+            original = None;
+        }
         tokio::time::timeout(self.timeout, async {
             let mut drained = BTreeSet::new();
             loop {
@@ -389,17 +399,13 @@ impl Tabs {
                 if !self.capture_ready(&state)? {
                     continue;
                 }
-                // Auth-only captures must observe failed cleanup, but need not
-                // drain unrelated background requests on a healthy popup.
-                if self.override_failure.is_none() {
-                    return Ok(());
-                }
                 // A frame can swap sessions while its old listener drains.
                 // Revisit only new sessions, never extending the capture deadline.
                 let children: Vec<_> = state
                     .prepared
-                    .values()
-                    .flatten()
+                    .iter()
+                    .filter(|(target, _)| all_sessions || *target == &self.active)
+                    .filter_map(|(_, listener)| listener.as_ref())
                     .filter(|listener| drained.insert(listener.session.clone()))
                     .map(|listener| (listener.session.clone(), listener.checkpoint.clone()))
                     .collect();
@@ -1345,6 +1351,10 @@ mod tests {
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;
+                ensure!(
+                    tabs.check().await.is_err(),
+                    "lost {method} failure after popup removal"
+                );
                 let error = tabs
                     .confirm_capture(Some(&original))
                     .await
@@ -1393,6 +1403,9 @@ mod tests {
                 CloseDenied,
                 Listener,
                 ListenerCloseDenied,
+                SelectedRejected,
+                SelectedClosed,
+                SelectedSucceeded,
             }
             for failure in [
                 Failure::Setup,
@@ -1401,9 +1414,18 @@ mod tests {
                 Failure::CloseDenied,
                 Failure::Listener,
                 Failure::ListenerCloseDenied,
+                Failure::SelectedRejected,
+                Failure::SelectedClosed,
+                Failure::SelectedSucceeded,
             ] {
-                let during_setup =
-                    !matches!(failure, Failure::Listener | Failure::ListenerCloseDenied);
+                let selected = matches!(
+                    failure,
+                    Failure::SelectedRejected
+                        | Failure::SelectedClosed
+                        | Failure::SelectedSucceeded
+                );
+                let during_setup = !selected
+                    && !matches!(failure, Failure::Listener | Failure::ListenerCloseDenied);
                 let disappears = matches!(failure, Failure::GoneBeforeClose);
                 let denied = matches!(failure, Failure::CloseDenied | Failure::ListenerCloseDenied);
                 let page = browser.new_page("about:blank").await?;
@@ -1431,19 +1453,20 @@ mod tests {
                             name if name == method => waiting.notify_one(),
                             _ => {}
                         });
-                let (client, hold_close) = if disappears || denied || !during_setup {
-                    let started = Arc::new(tokio::sync::Notify::new());
-                    let signal = started.clone();
-                    let (client, release) =
-                        client.with_held_command("Target.closeTarget", move |name| {
-                            if name == "Target.closeTarget" {
-                                signal.notify_one();
-                            }
-                        });
-                    (client, Some((started, release)))
-                } else {
-                    (client, None)
-                };
+                let (client, hold_close) =
+                    if disappears || denied || matches!(failure, Failure::Listener) {
+                        let started = Arc::new(tokio::sync::Notify::new());
+                        let signal = started.clone();
+                        let (client, release) =
+                            client.with_held_command("Target.closeTarget", move |name| {
+                                if name == "Target.closeTarget" {
+                                    signal.notify_one();
+                                }
+                            });
+                        (client, Some((started, release)))
+                    } else {
+                        (client, None)
+                    };
                 let storage = Arc::new(
                     StorageState::install_with_client(client.clone(), &page, None, &site.origin)
                         .await?,
@@ -1472,8 +1495,51 @@ mod tests {
                     page.evaluate(format!("window.child.location = '{}'; true", site.origin))
                         .await?;
                     tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
-                    // The popup is ready: Basic Auth must not drain its traffic.
+                    // A healthy background request must not hold up the opener.
                     tabs.confirm_capture(None).await?;
+                }
+                if selected {
+                    tabs.active = tabs
+                        .state
+                        .lock()
+                        .await
+                        .prepared
+                        .keys()
+                        .find(|id| **id != tabs.original)
+                        .unwrap()
+                        .clone();
+                    {
+                        let mut confirmation = std::pin::pin!(tabs.confirm_capture(None));
+                        ensure!(
+                            tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut())
+                                .await
+                                .is_err(),
+                            "confirmed the selected popup before its continuation finished"
+                        );
+                        if matches!(failure, Failure::SelectedClosed) {
+                            observer
+                                .call(None, "Target.closeTarget", json!({"targetId":tabs.active}))
+                                .await?;
+                        } else {
+                            let response = if matches!(failure, Failure::SelectedRejected) {
+                                Err(anyhow!("CDP command failed: rejected continuation"))
+                            } else {
+                                Ok(())
+                            };
+                            reject
+                                .send(response)
+                                .map_err(|_| anyhow!("continuation not held"))?;
+                        }
+                        ensure!(
+                            confirmation.await.is_ok()
+                                == matches!(failure, Failure::SelectedSucceeded),
+                            "wrong selected popup outcome"
+                        );
+                    }
+                    tabs.active = tabs.original.clone();
+                    tabs.confirm_capture(None).await?;
+                    page.close().await?;
+                    continue;
                 }
                 if matches!(failure, Failure::DetachedAfterClose) {
                     tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;

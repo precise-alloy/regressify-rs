@@ -126,8 +126,8 @@ retried indefinitely. Do not commit literal passwords in suite files.
 
 Basic Auth also applies to popups opened by page scripts, even when the
 scenario has no tab actions. With Basic Auth alone, Regressify waits for
-popup setup and cleanup before accepting a screenshot, but not for healthy
-background requests.
+popup setup and cleanup and the selected tab's pending requests before
+accepting a screenshot. Healthy background requests do not delay it.
 If setup fails, the handler stops, or its queue overflows, Regressify closes
 the affected popup. If Chromium rejects a command to continue a request or
 authentication challenge, the popup's screenshot fails even if the popup
