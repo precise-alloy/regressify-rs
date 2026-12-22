@@ -928,6 +928,10 @@ fn number_semantics(
     }
     if let Some(mapping) = value.as_object() {
         for (key, value) in mapping {
+            // Rule headers are arbitrary names (including "delay"), not settings.
+            if key == "requestOverrides" {
+                continue;
+            }
             let path = format!("{pointer}/{}", super::validation::escape_pointer(key));
             if !value.is_null() {
                 let message = match key.as_str() {
