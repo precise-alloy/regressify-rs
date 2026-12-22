@@ -47,6 +47,60 @@ impl Drop for ConnectionTask {
 }
 
 #[derive(Clone)]
+pub(super) struct Checkpoint(mpsc::Sender<oneshot::Sender<()>>);
+
+impl Checkpoint {
+    pub async fn wait(&self) -> Result<()> {
+        let (reply, done) = oneshot::channel();
+        self.0
+            .send(reply)
+            .await
+            .map_err(|_| anyhow!("CDP listener stopped before capture confirmation"))?;
+        done.await
+            .map_err(|_| anyhow!("CDP listener stopped during capture confirmation"))
+    }
+}
+
+pub(super) struct TrackedEvents {
+    events: broadcast::Receiver<Event>,
+    checks: mpsc::Receiver<oneshot::Sender<()>>,
+    pending: Option<(usize, oneshot::Sender<()>)>,
+}
+
+impl TrackedEvents {
+    fn new(events: broadcast::Receiver<Event>) -> (Self, Checkpoint) {
+        let (sender, checks) = mpsc::channel(1);
+        (
+            Self {
+                events,
+                checks,
+                pending: None,
+            },
+            Checkpoint(sender),
+        )
+    }
+
+    pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
+        loop {
+            // The serial consumer calls recv again only after finishing its
+            // current command. Drain a fixed backlog, not future page traffic.
+            if let Some((remaining, reply)) = self.pending.take() {
+                if remaining > 0 {
+                    self.pending = Some((remaining - 1, reply));
+                    return self.events.recv().await;
+                }
+                let _ = reply.send(());
+            }
+            tokio::select! {
+                biased;
+                Some(reply) = self.checks.recv() => self.pending = Some((self.events.len(), reply)),
+                event = self.events.recv() => return event,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Client {
     browser_ws: Arc<str>,
     requests: mpsc::Sender<Request>,
@@ -117,16 +171,20 @@ impl Client {
         self.events.subscribe()
     }
 
+    pub fn tracked_events(&self) -> (TrackedEvents, Checkpoint) {
+        TrackedEvents::new(self.subscribe())
+    }
+
     #[cfg(test)]
-    pub(super) fn with_rejected_command(
+    pub(super) fn with_held_command(
         mut self,
         method: &'static str,
         mut observe: impl FnMut(&'static str) + Send + 'static,
-    ) -> (Self, oneshot::Sender<()>) {
+    ) -> (Self, oneshot::Sender<Result<()>>) {
         // Hold one response without blocking later commands in the same CDP batch.
         let (sender, mut receiver) = mpsc::channel::<Request>(64);
         let downstream = std::mem::replace(&mut self.requests, sender);
-        let (reject, wait) = oneshot::channel();
+        let (release, wait) = oneshot::channel::<Result<()>>();
         tokio::spawn(async move {
             let mut wait = Some(wait);
             while let Some(request) = receiver.recv().await {
@@ -134,18 +192,24 @@ impl Client {
                 if request.method == method
                     && let Some(wait) = wait.take()
                 {
+                    let downstream = downstream.clone();
                     tokio::spawn(async move {
-                        let _ = wait.await;
-                        let _ = request.reply.send(Err(anyhow!(
-                            "CDP command failed: fixture rejected {method}"
-                        )));
+                        match wait.await {
+                            Ok(Ok(())) => {
+                                let _ = downstream.send(request).await;
+                            }
+                            Ok(Err(error)) => {
+                                let _ = request.reply.send(Err(error));
+                            }
+                            Err(_) => {}
+                        }
                     });
                 } else if downstream.send(request).await.is_err() {
                     break;
                 }
             }
         });
-        (self, reject)
+        (self, release)
     }
 
     pub async fn execute<C: Command>(&self, session: &str, command: C) -> Result<C::Response> {
@@ -240,5 +304,61 @@ impl Client {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("CDP did not return an attached session"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_checkpoint_drains_the_backlog_without_waiting_for_idle() {
+        let (sender, receiver) = broadcast::channel(4);
+        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        let send = |id| {
+            sender
+                .send(Event {
+                    method: "Fetch.requestPaused".into(),
+                    session_id: None,
+                    params: json!(id),
+                })
+                .unwrap()
+        };
+        send(1);
+        assert_eq!(events.recv().await.unwrap().params, 1);
+        send(2);
+        let mut done = std::pin::pin!(checkpoint.wait());
+        assert!(futures::poll!(&mut done).is_pending());
+        assert_eq!(events.recv().await.unwrap().params, 2);
+        send(3);
+        assert!(futures::poll!(&mut done).is_pending());
+        assert_eq!(events.recv().await.unwrap().params, 3);
+        assert!(matches!(
+            futures::poll!(&mut done),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[tokio::test]
+    async fn capture_checkpoint_fails_if_the_listener_loses_events() {
+        let (sender, receiver) = broadcast::channel(1);
+        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        let mut done = std::pin::pin!(checkpoint.wait());
+        assert!(futures::poll!(&mut done).is_pending());
+        for _ in 0..2 {
+            sender
+                .send(Event {
+                    method: "Target.attachedToTarget".into(),
+                    session_id: None,
+                    params: Value::Null,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        drop(events);
+        assert!(done.await.is_err());
     }
 }

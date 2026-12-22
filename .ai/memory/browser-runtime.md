@@ -98,12 +98,12 @@ Verified: 2026-12-22
 - Confirm `Fetch.enable` before resuming a popup. Batch Page and Network with
   resume; the initial document needs its matching Network event to proceed
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
-  Chromiumoxide reapplies
-  launch emulation to popups, so each capture's launch viewport must match.
+  Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
+- [CDP checkpoints](../../src/test/cdp.rs) wait for work already in flight and
+  queued when the handler takes the checkpoint, not future traffic.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.
-  The native `switch_tab_can_be_added_from_navigation_menu` test verifies authoring.
 - [Expanded actions](../../src/test/gestures.rs) use complete CDP gestures with
   owned input cleanup; the pinned bindings need explicit empty touchPoints and
   drag items arrays. Native HTML5 data and confined regular file drops are distinct.

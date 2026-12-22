@@ -2425,9 +2425,10 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
             document.body.appendChild(frame);
         }})"#)).await?.into_value()?;
         let targets = client.call(None, "Target.getTargets", json!({})).await?;
-        ensure!(targets["targetInfos"].as_array().unwrap().iter().any(|info|
+        let frame_id = targets["targetInfos"].as_array().unwrap().iter().find(|info|
             info["type"] == "iframe" && info["url"] == format!("{frame_origin}/frame")
-        ), "fixture did not exercise a separate iframe target");
+        ).and_then(|info| info["targetId"].as_str())
+            .context("fixture did not exercise a separate iframe target")?;
         tabs.check().await?;
         let frame_log = std::mem::take(&mut *observed.lock().unwrap());
         for path in ["/entry", "/again", "/last"] {
@@ -2447,9 +2448,17 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
             "frame navigation did not set the requested referrer: {navigation:?}");
         ensure!(navigation.iter().any(|(url, _, _, referer)| url == "/explicit-landing" && !referer),
             "frame redirect retained the overridden referrer: {navigation:?}");
-        let after = client.call(None, "Target.getTargets", json!({})).await?;
-        ensure!(!after["targetInfos"].as_array().unwrap().iter().any(|info| info["type"] == "iframe"),
-            "frame did not return to the parent process");
+        // The iframe load event can precede retirement of its old CDP target.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let after = client.call(None, "Target.getTargets", json!({})).await?;
+                if !after["targetInfos"].as_array().unwrap().iter().any(|info| info["targetId"] == frame_id) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.context("frame did not return to the parent process")??;
+        tabs.confirm_capture(Some(&listener)).await?;
         // A regex can match the wrong protocol at runtime. Fail that request,
         // keep the loop responsive, and surface the failure even if the page hides it.
         let blocked: bool = page.evaluate(r#"fetch('/reject').then(() => false,

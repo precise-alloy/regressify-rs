@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    cdp::Client,
+    cdp::{Checkpoint, Client},
     interception::{Interception, Policy},
     runtime::Runtime,
     storage_state::StorageState,
@@ -40,6 +40,7 @@ pub(super) struct Tabs {
     history: Vec<String>,
     timeout: Duration,
     state: Arc<Mutex<TabState>>,
+    override_setups: Option<Checkpoint>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -53,7 +54,7 @@ impl Tabs {
         policy: Policy,
     ) -> Result<Self> {
         let client = storage.client();
-        let mut events = client.subscribe();
+        let (mut events, setups) = client.tracked_events();
         let original = page.target_id().as_ref().to_string();
         let state = Arc::new(Mutex::new(TabState {
             owned: BTreeSet::from([original.clone()]),
@@ -219,6 +220,7 @@ impl Tabs {
             history: Vec::new(),
             timeout,
             state,
+            override_setups: intercept.then_some(setups),
             task,
         };
         // Subscribe and enable discovery before any scenario hook or action can
@@ -267,6 +269,70 @@ impl Tabs {
         for listener in state.prepared.values().flatten() {
             listener.check()?;
         }
+        Ok(())
+    }
+
+    pub async fn confirm_capture(&self, original: Option<&Interception>) -> Result<()> {
+        let Some(setups) = &self.override_setups else {
+            return self.check().await;
+        };
+        tokio::time::timeout(self.timeout, async {
+            // Screenshots use a different CDP connection. Order this checkpoint
+            // after child events already sent to the scenario connection.
+            self.client
+                .call(None, "Target.getTargets", json!({}))
+                .await?;
+            setups.wait().await?;
+            self.check().await?;
+            // Never hold TabState while waiting for Fetch or target detachment.
+            let children = self.wait_for_children();
+            let main = async {
+                if let Some(listener) = original {
+                    listener.checkpoint.wait().await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(children, main)?;
+            self.check().await
+        })
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Request interception did not finish within {}ms",
+                self.timeout.as_millis()
+            )
+        })?
+    }
+
+    async fn wait_for_children(&self) -> Result<()> {
+        let listeners: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .prepared
+            .values()
+            .flatten()
+            .map(|listener| (listener.session.clone(), listener.checkpoint.clone()))
+            .collect();
+        futures::future::try_join_all(listeners.into_iter().map(
+            |(session, checkpoint)| async move {
+                if let Err(error) = checkpoint.wait().await {
+                    // Detaching an iframe drops its listener. A stopped listener
+                    // is an error only if the same session is still tracked.
+                    let state = self.state.lock().await;
+                    if state
+                        .prepared
+                        .values()
+                        .flatten()
+                        .any(|listener| listener.session == session)
+                    {
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .await?;
         Ok(())
     }
 
@@ -634,9 +700,14 @@ mod tests {
                 let resumed = Arc::new(AtomicBool::new(false));
                 let continued = Arc::new(tokio::sync::Notify::new());
                 let closed = Arc::new(AtomicBool::new(false));
+                let started = Arc::new(tokio::sync::Notify::new());
+                let setup = started.clone();
                 let resume = resumed.clone();
                 let (sent, close) = (continued.clone(), closed.clone());
-                let (client, reject) = Client::connect(&browser).await?.with_rejected_command(reject_method, move |method| {
+                let (client, reject) = Client::connect(&browser).await?.with_held_command(reject_method, move |method| {
+                    if method == reject_method {
+                        setup.notify_one();
+                    }
                     if method == "Runtime.runIfWaitingForDebugger" {
                         resume.store(true, Ordering::SeqCst);
                     }
@@ -648,10 +719,24 @@ mod tests {
                     }
                 });
                 let storage = Arc::new(StorageState::install_with_client(client.clone(), &page, None, &site.origin).await?);
-                let tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy.clone()).await?;
+                let mut tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy.clone()).await?;
                 page.goto(site.origin.as_str()).await?;
                 let mut events = client.subscribe();
                 page.evaluate(script).await?;
+                tokio::time::timeout(Duration::from_secs(30), started.notified()).await?;
+                if reject_method == "Network.enable" {
+                    // Shorten only the confirmation budget after setup has started.
+                    let budget = tabs.timeout;
+                    tabs.timeout = Duration::from_millis(100);
+                    let error = tabs.confirm_capture(None).await.unwrap_err();
+                    ensure!(error.to_string().contains("within 100ms"), "{error}");
+                    tabs.timeout = budget;
+                }
+                // The opener stays selected. It must not confirm a capture while
+                // the new target's setup response is outstanding.
+                let mut confirmation = std::pin::pin!(tabs.confirm_capture(None));
+                ensure!(tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut()).await.is_err(),
+                    "confirmed the opener before its child finished setup");
                 if reject_method == "Network.enable" {
                     tokio::time::timeout(Duration::from_secs(30), async {
                         while events.recv().await?.method != "Fetch.requestPaused" {}
@@ -660,7 +745,8 @@ mod tests {
                     ensure!(tokio::time::timeout(Duration::from_millis(200), continued.notified()).await.is_err(),
                         "continued a request before Network.enable was acknowledged");
                 }
-                reject.send(()).map_err(|_| anyhow!("setup command was not held"))?;
+                reject.send(Err(anyhow!("CDP command failed: rejected {reject_method}"))).map_err(|_| anyhow!("setup command was not held"))?;
+                ensure!(confirmation.await.unwrap_err().to_string().contains("interception"));
                 let error = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         if let Err(error) = tabs.check().await && (!close_popup || closed.load(Ordering::SeqCst)) {
