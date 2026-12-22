@@ -59,7 +59,18 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
                         // Reject before Value can collapse a property that Fields would erase.
                         return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
                     }
-                    values.insert(key, map.next_value::<UniqueJsonValue>()?.0);
+                    // Suite profiles and desktop JSON read this tree before typed
+                    // validation. A duplicate key inside a header can itself be private.
+                    let value = map.next_value::<UniqueJsonValue>().map_err(|error| {
+                        if key == "requestOverrides" {
+                            serde::de::Error::custom(
+                                "invalid value or duplicate field in requestOverrides",
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                    values.insert(key, value.0);
                 }
                 Ok(Value::Object(values))
             }

@@ -42,6 +42,7 @@ pub struct WorkspaceConfig {
     /// Default HTTP Basic Auth credentials as one object or a list. Every entry requires origin, username, and password.
     pub basic_auth: Option<BasicAuthConfig>,
     /// Browser request overrides for ref and test. First matching rule wins; suites and scenarios take priority.
+    #[serde(default, deserialize_with = "RequestOverride::deserialize_list")]
     pub request_overrides: Option<Vec<RequestOverride>>,
     /// Maximum simultaneous browser captures. Positive whole number; default: 5.
     #[schemars(range(min = 1), example = 5)]

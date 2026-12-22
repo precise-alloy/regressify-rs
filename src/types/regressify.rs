@@ -58,6 +58,7 @@ pub struct TestSuite {
     pub basic_auth: Option<BasicAuthConfig>,
 
     /// Browser request overrides for ref and test. Suite rules run before workspace rules; [] clears inherited rules.
+    #[serde(default, deserialize_with = "RequestOverride::deserialize_list")]
     pub request_overrides: Option<Vec<RequestOverride>>,
 
     /// Bypass the site's Content Security Policy. Inherits the workspace setting (default: false).
@@ -213,6 +214,7 @@ pub struct TestScenario {
     pub basic_auth: Option<BasicAuthConfig>,
 
     /// Browser request overrides for ref and test. First match wins: scenario, suite, workspace. [] clears inherited rules.
+    #[serde(default, deserialize_with = "RequestOverride::deserialize_list")]
     pub request_overrides: Option<Vec<RequestOverride>>,
 
     /// Bypass the site's Content Security Policy. Inherits the suite or workspace setting (default: false).
@@ -479,7 +481,7 @@ impl BasicAuthConfig {
 }
 
 /// Change a browser HTTP(S) request before it goes on the wire, without changing the page URL.
-#[derive(Serialize, Deserialize, Clone, schemars::JsonSchema)]
+#[derive(Serialize, Clone, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestOverride {
     /// Absolute URL including its query, or a full-URL Rust regular expression when regex is true.
@@ -490,7 +492,7 @@ pub struct RequestOverride {
     )]
     pub from: String,
     /// Match the entire URL as a regular expression. Use $1 or ${name} in to and header values; $$ is a literal dollar.
-    #[serde(default, deserialize_with = "override_regex")]
+    #[serde(default)]
     pub regex: bool,
     /// Absolute destination with the same protocol and a fixed origin. Captures are allowed in the path and query. Cross-origin rewrites also send the original method and body.
     #[schemars(
@@ -500,32 +502,86 @@ pub struct RequestOverride {
     )]
     pub to: Option<String>,
     /// Set request headers by case-insensitive name. Null removes a header except User-Agent and Accept-Language, which require strings. Never include secrets.
-    #[serde(default, deserialize_with = "override_headers")]
-    #[schemars(with = "std::collections::BTreeMap<String, Option<String>>")]
+    #[serde(default)]
     pub headers: std::collections::BTreeMap<String, Option<String>>,
     /// Suppress the inherited rule with this same matcher. Omit to and headers when disabled.
-    #[serde(default, deserialize_with = "override_disabled")]
+    #[serde(default)]
     pub disabled: bool,
 }
 
-// Serde's default type errors include the rejected value, which may be private.
-fn override_regex<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    bool::deserialize(deserializer)
-        .map_err(|_| serde::de::Error::custom("requestOverrides.regex must be a boolean"))
+impl RequestOverride {
+    pub(crate) fn deserialize_list<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<Self>>, D::Error> {
+        use serde::de::Error;
+        let rules = Option::<Vec<crate::helpers::UniqueJsonValue>>::deserialize(deserializer)
+            .map_err(|_| {
+                D::Error::custom("requestOverrides must be a list of objects with unique fields")
+            })?;
+        let Some(rules) = rules else { return Ok(None) };
+        let mut parsed = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.into_iter().enumerate() {
+            parsed.push(Self::parse(rule.0).map_err(|error| {
+                D::Error::custom(format!("requestOverrides entry #{}: {error}", index + 1))
+            })?);
+        }
+        Ok(Some(parsed))
+    }
+
+    // Serde's default errors can include the entire rejected entry or header.
+    // Only report known field names and expected shapes, never input text.
+    fn parse(value: serde_json::Value) -> Result<Self, &'static str> {
+        use serde_json::Value;
+        let Value::Object(mut fields) = value else {
+            return Err("expected a rule object");
+        };
+        let Some(Value::String(from)) = fields.remove("from") else {
+            return Err("from must be a string");
+        };
+        let to = match fields.remove("to") {
+            Some(Value::String(url)) => Some(url),
+            None | Some(Value::Null) => None,
+            _ => return Err("to must be a string or null"),
+        };
+        let regex = fields
+            .remove("regex")
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|_| "regex must be a boolean")?
+            .unwrap_or_default();
+        let disabled = fields
+            .remove("disabled")
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|_| "disabled must be a boolean")?
+            .unwrap_or_default();
+        let headers = fields
+            .remove("headers")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| "headers must map names to strings or null")?
+            .unwrap_or_default();
+        if !fields.is_empty() {
+            return Err("unknown field; expected from, regex, to, headers or disabled");
+        }
+        Ok(Self {
+            from,
+            regex,
+            to,
+            headers,
+            disabled,
+        })
+    }
 }
 
-fn override_disabled<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    bool::deserialize(deserializer)
-        .map_err(|_| serde::de::Error::custom("requestOverrides.disabled must be a boolean"))
-}
-
-fn override_headers<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<std::collections::BTreeMap<String, Option<String>>, D::Error> {
-    // A normal map silently drops duplicate keys; never echo rejected header values.
-    let value = crate::helpers::UniqueJsonValue::deserialize(deserializer)?.0;
-    Deserialize::deserialize(value)
-        .map_err(|_| serde::de::Error::custom("request headers must map names to strings or null"))
+impl<'de> Deserialize<'de> for RequestOverride {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = crate::helpers::UniqueJsonValue::deserialize(deserializer).map_err(|_| {
+            D::Error::custom("invalid value or duplicate field in requestOverrides")
+        })?;
+        Self::parse(value.0).map_err(|error| D::Error::custom(format!("requestOverrides: {error}")))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
