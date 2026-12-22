@@ -135,8 +135,9 @@ once the data is displayed.
 
 If Chromium rejects a command to continue a request or authentication
 challenge, that tab's screenshot fails. A healthy selected popup can still
-pass after a rejection on the opener. Switching back exposes the opener's
-failure. Losing the original interception session fails the scenario
+pass after a rejection on the opener. Returning to the failed opener with
+`switchTab` or `closeTab: current` fails that action before the opener's
+ready hooks run. Losing the original interception session fails the scenario
 regardless of which tab is selected. With request overrides, any tab's
 interception failure affects the capture.
 
