@@ -239,6 +239,71 @@ impl RunPanel {
             .ok_or_else(|| anyhow!("No matching saved test run for '{name}'"))
     }
 
+    /// The newest completed run that captured `scenario_id`, so a scenario-only run stays
+    /// reviewable after later runs of other scenarios. Runs without scenario metadata
+    /// count only when they are full-suite defaults, which cover every scenario.
+    pub(in crate::desktop::ui) fn scenario_run(
+        &self,
+        name: &str,
+        scenario_id: &str,
+    ) -> Option<&SavedRun> {
+        if self.running() {
+            return None;
+        }
+        let artifacts = self.suite_artifacts(name).ok()?;
+        if artifacts.reference_count == 0 {
+            return None;
+        }
+        // Run name targets Approve and Compare; this action promises the newest result, so
+        // it ignores that setting.
+        artifacts.runs.iter().find(|run| match &run.scenario_ids {
+            Some(ids) => ids.contains(scenario_id),
+            None => run.default_candidate,
+        })
+    }
+
+    /// Opens the exact run from [`Self::scenario_run`] in Results, showing only that
+    /// scenario even when the run is the full-suite default.
+    pub(in crate::desktop::ui) fn open_scenario_report(
+        &mut self,
+        name: &str,
+        scenario_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled || self.running() {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let run = self
+                .scenario_run(name, scenario_id)
+                .ok_or_else(|| anyhow!("No saved test run captured this scenario"))?;
+            let run_id = run.run_id.clone();
+            // Captures carry scenario IDs only from the run's URL manifest; a legacy run
+            // without one could not be filtered, so it opens with every capture.
+            let scenario_id = run.scenario_ids.is_some().then(|| scenario_id.to_string());
+            let output_id = self
+                .suites
+                .iter()
+                .find(|suite| suite.name == name)
+                .ok_or_else(|| anyhow!("Selected suite is unavailable"))?
+                .output_id
+                .clone();
+            let root = self.output_root()?;
+            self.confirmation = false;
+            self.pending_request = None;
+            cx.emit(RunEvent::ReviewSavedResults {
+                root,
+                targets: vec![(output_id, run_id)],
+                scenario_id,
+            });
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.status = format!("{error:#}");
+        }
+        cx.notify();
+    }
+
     pub(in crate::desktop::ui) fn can_open_saved_suite(&self, name: &str) -> bool {
         !self.running() && self.saved_run(name).is_ok()
     }
@@ -288,7 +353,11 @@ impl RunPanel {
             self.confirmation = false;
             self.pending_request = None;
             if has_reports {
-                cx.emit(RunEvent::ReviewSavedResults { root, targets });
+                cx.emit(RunEvent::ReviewSavedResults {
+                    root,
+                    targets,
+                    scenario_id: None,
+                });
             } else {
                 anyhow::ensure!(
                     targets.iter().all(|(_, run)| run == &targets[0].1),

@@ -221,7 +221,9 @@ stopping a command during one suite does not discard another suite's completed r
 
 Default Compare, Approve, desktop Results, Snapshot, and Deploy use the latest
 completed full-suite run. Scenario-only runs remain explicitly selectable but
-do not replace that default. With `--skip-compare`, comparison and snapshot work
+do not replace that default. Approving captures from a newer scenario-only run
+merges them into that full-suite run (see
+[Individual Scenarios](#individual-scenarios)). With `--skip-compare`, comparison and snapshot work
 stay deferred until results or a report are requested. Missing comparisons are
 then generated from completed captures without launching a browser. Existing
 untracked runs are trusted as legacy completed runs when the registry is created.
@@ -665,6 +667,15 @@ Desktop Results also offers **Approve This Scenario** for the displayed viewport
 only. It promotes that scenario/viewport's successful captures and recalculates the
 reviewed report without changing other baselines. CLI `approve --scenario` and
 Approve Results in Runs still include every viewport of the selected scenarios.
+
+Approving a scenario-only run also updates the suite's default report. The approved
+captures replace the same captures in the latest completed full-suite run, and that
+run's report is recalculated, so it shows the whole suite with the approved result.
+No other files are copied, and unapproved captures stay only in the scenario-only run.
+A capture is not merged, with a warning, when there is no older full-suite run, when
+the full-suite run never captured it (a new scenario or viewport needs a whole-suite
+run), or when a newer scenario-only run already supplied it. If the merge fails after
+references were promoted, `approve` fails with a message saying so.
 
 ## Exit codes
 

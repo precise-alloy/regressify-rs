@@ -147,6 +147,29 @@ pub fn latest_completed_capture_run(tests_dir: &Path) -> Result<Option<String>> 
         .map(|run| run.id))
 }
 
+/// Records capture journals whose last link is about to be replaced, so cleanup can still
+/// find and remove them once `run_id` (the run that recorded each journal) is gone.
+/// Callers hold the suite lease; the registry write must precede the link replacement.
+pub(crate) fn defer_log_cleanup(
+    suite_dir: &Path,
+    logs: impl IntoIterator<Item = (String, crate::diagnostics::record::OperationId)>,
+) -> Result<()> {
+    let registry = read_registry(suite_dir)?.context("Run registry is missing")?;
+    let mut pending: std::collections::BTreeSet<_> = registry.pending_logs.into_iter().collect();
+    let before = pending.len();
+    for (run_id, operation_id) in logs {
+        crate::cli::args::run_id_parser(&run_id).map_err(anyhow::Error::msg)?;
+        pending.insert(PendingLog {
+            run_id,
+            operation_id,
+        });
+    }
+    if pending.len() == before {
+        return Ok(());
+    }
+    write_registry_with_pending(suite_dir, registry.runs, pending.into_iter().collect())
+}
+
 pub(crate) fn require_real_directory(path: &Path) -> Result<()> {
     anyhow::ensure!(
         fs::symlink_metadata(path)?.file_type().is_dir(),

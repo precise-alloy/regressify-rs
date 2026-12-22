@@ -572,6 +572,9 @@ pub(super) struct ResultsPanel {
     catalog_generation: u64,
     preferred_run: Option<String>,
     preferred_reports: Option<Vec<(String, String)>>,
+    /// Scenario ID that Open Scenario Report limits the capture list to. It lasts
+    /// only while that report is reviewed: any other report request clears it.
+    scenario_scope: Option<String>,
     approval_confirmation: bool,
     approval_error: Option<String>,
     disabled: bool,
@@ -605,6 +608,10 @@ impl ResultsPanel {
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible && !visible {
             self.reset_view();
+            // A report opened for one run or scenario is a single review. Ending it here,
+            // where every navigation away from Results passes, means the next visit shows
+            // the suites' latest full-suite reports. Entering Results refreshes the catalog.
+            self.follow_latest();
             cx.notify();
         }
         self.visible = visible;
@@ -771,6 +778,7 @@ impl ResultsPanel {
     ) {
         self.active_suite = None;
         self.preferred_reports = None;
+        self.scenario_scope = None;
         self.preferred_run = (!run_id.is_empty()).then_some(run_id);
         self.filter = 0;
         self.image_mode = 3;
@@ -785,6 +793,22 @@ impl ResultsPanel {
     pub(super) fn follow_latest(&mut self) {
         self.preferred_run = None;
         self.preferred_reports = None;
+        self.scenario_scope = None;
+    }
+
+    /// Lists only `scenario_id` in the report requested by `show_saved_reports`.
+    pub(super) fn limit_to_scenario(&mut self, scenario_id: String, cx: &mut Context<Self>) {
+        self.scenario_scope = Some(scenario_id);
+        // While the requested report loads, the catalog still holds the previous one;
+        // refresh completion applies the scope to the new catalog.
+        if !self.loading {
+            self.rebuild_capture_filter(cx);
+        }
+    }
+
+    fn show_all_scenarios(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scenario_scope = None;
+        self.reconcile_capture(window, cx);
     }
 
     pub(super) fn show_saved_reports(
@@ -806,6 +830,7 @@ impl ResultsPanel {
             .map(|suite| suite.entry.path.clone());
         self.preferred_reports = Some(targets);
         self.preferred_run = None;
+        self.scenario_scope = None;
         self.filter = 0;
         self.image_mode = 3;
         self.reset_view();
@@ -848,6 +873,8 @@ impl ResultsPanel {
             return;
         }
         self.active_suite = Some(entry.path.clone());
+        // A scenario scope belongs to the suite it was opened for.
+        self.scenario_scope = None;
         self.report = self.suite_report();
         self.capture = None;
         self.visible_captures.clear();
@@ -888,6 +915,7 @@ impl ResultsPanel {
         self.root = None;
         self.preferred_run = None;
         self.preferred_reports = None;
+        self.scenario_scope = None;
         self.catalog = Catalog::default();
         self.suites.clear();
         self.active_suite = None;
@@ -993,6 +1021,7 @@ impl ResultsPanel {
             catalog_generation: 0,
             preferred_run: None,
             preferred_reports: None,
+            scenario_scope: None,
             approval_confirmation: false,
             approval_error: None,
             disabled: false,
@@ -1135,6 +1164,9 @@ impl ResultsPanel {
                     }
                     Err(error) => {
                         this.catalog = Catalog::default();
+                        // Indices into the discarded catalog would hide the empty state.
+                        this.capture = None;
+                        this.visible_captures.clear();
                         this.status = format!("{error:#}");
                     }
                 }
@@ -1360,7 +1392,11 @@ impl ResultsPanel {
                             2 => test.outcome() == Outcome::Passed,
                             _ => true,
                         };
-                        status && (query.is_empty() || test.pair.matches(&query))
+                        let scenario = self
+                            .scenario_scope
+                            .as_ref()
+                            .is_none_or(|id| test.pair.scenario_id.as_ref() == Some(id));
+                        status && scenario && (query.is_empty() || test.pair.matches(&query))
                     })
                     .map(|(index, _)| index)
                     .collect()
@@ -1527,7 +1563,36 @@ impl ResultsPanel {
                     .child(Tab::new().label("All"))
                     .child(Tab::new().label("Failed"))
                     .child(Tab::new().label("Passed")),
-            );
+            )
+            .when(self.scenario_scope.is_some(), |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            div()
+                                .id("capture-scenario-scope")
+                                .role(Role::Status)
+                                .aria_label("Showing one scenario")
+                                .test_support()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Showing one scenario"),
+                        )
+                        .child(
+                            Button::new("capture-show-all-scenarios")
+                                .ghost()
+                                .xsmall()
+                                .label("Show all scenarios")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all_scenarios(window, cx)
+                                })),
+                        ),
+                )
+            });
         let mut rows = div()
             .id("capture-scroll")
             .test_support()
@@ -4949,6 +5014,154 @@ mod pointer_tests {
         })
         .await;
         cx.update(|cx| assert_eq!(view.read(cx).main_tab, 2));
+    }
+
+    #[cfg(feature = "gui-tests")]
+    #[gpui_kit::test]
+    async fn scenario_report_shows_one_scenario_until_results_is_left(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext;
+        use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (handle, view) = crate::desktop::ui::tests::editor(cx, directory.path());
+        let results = cx.update(|cx| view.read(cx).results.clone());
+        let output = directory.path().join(".regressify");
+        let run = output.join("ui-test/bitmaps_test/full-run");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut tests = Vec::new();
+        for scenario in ["anchor", "arjo"] {
+            let filename = format!("{scenario}_desktop__FINAL.png");
+            lodepng::encode32_file(run.join(&filename), &[30_u8, 150, 180, 255], 1, 1).unwrap();
+            tests.push(serde_json::json!({"status": "pass", "pair": {
+                "label": scenario, "fileName": filename, "scenarioId": scenario,
+                "test": format!("../bitmaps_test/full-run/{filename}"),
+            }}));
+        }
+        std::fs::write(
+            run.join("report.json"),
+            serde_json::to_vec(&serde_json::json!({"id": "ui-test", "tests": tests})).unwrap(),
+        )
+        .unwrap();
+        let visible = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| results.read(cx).visible_captures.clone())
+        };
+        // Opens the full run limited to `arjo`, as Open Scenario Report does.
+        let open_scoped = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| {
+                view.update(cx, |this, cx| {
+                    this.runs.update(cx, |_, cx| {
+                        cx.emit(crate::desktop::ui::runs::RunEvent::ReviewSavedResults {
+                            root: output.clone(),
+                            targets: vec![("ui-test".into(), "full-run".into())],
+                            scenario_id: Some("arjo".into()),
+                        })
+                    })
+                })
+            });
+        };
+        open_scoped(cx);
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            let panel = results.read(cx);
+            !panel.loading && panel.capture == Some(1)
+        })
+        .await;
+        assert_eq!(visible(cx), vec![1]);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(view.read(cx).main_tab, 2);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("capture-scenario-scope").label(),
+                Some("Showing one scenario")
+            );
+            window.click("capture-show-all-scenarios", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("capture-scenario-scope").is_none());
+        })
+        .unwrap();
+        assert_eq!(visible(cx), vec![0, 1]);
+
+        // While the requested report loads, the list is not rebuilt from the previous
+        // catalog; completion applies the scope.
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |_, cx| {
+                    cx.emit(crate::desktop::ui::runs::RunEvent::ReviewSavedResults {
+                        root: output.clone(),
+                        targets: vec![("ui-test".into(), "full-run".into())],
+                        scenario_id: Some("anchor".into()),
+                    })
+                })
+            })
+        });
+        cx.update(|cx| assert!(results.read(cx).loading));
+        assert_eq!(
+            visible(cx),
+            Vec::<usize>::new(),
+            "no rows from the previous catalog"
+        );
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !results.read(cx).loading
+        })
+        .await;
+        assert_eq!(visible(cx), vec![0]);
+
+        // Leaving Results by its tab, or by any path that only changes the shown view
+        // (as the sidebar Overview and Git do), returns to every scenario.
+        for via_tab in [true, false] {
+            open_scoped(cx);
+            cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+                !results.read(cx).loading
+            })
+            .await;
+            assert_eq!(visible(cx), vec![1]);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                if via_tab {
+                    window.within("workbench-tabs").click(0_usize, cx);
+                } else {
+                    view.update(cx, |this, cx| {
+                        this.main_tab = 0;
+                        cx.notify();
+                    });
+                }
+                window.render_frame(cx);
+                window.within("workbench-tabs").click(2_usize, cx);
+            })
+            .unwrap();
+            cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+                !results.read(cx).loading
+            })
+            .await;
+            cx.update(|cx| {
+                let panel = results.read(cx);
+                assert!(panel.scenario_scope.is_none(), "via tab: {via_tab}");
+                assert!(panel.preferred_reports.is_none(), "via tab: {via_tab}");
+            });
+            assert_eq!(visible(cx), vec![0, 1], "via tab: {via_tab}");
+        }
+
+        // A failed load drops rows of the discarded catalog so the empty state shows.
+        let not_a_directory = directory.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, b"file").unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            results.update(cx, |panel, cx| {
+                panel.refresh(not_a_directory.clone(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            !results.read(cx).loading
+        })
+        .await;
+        cx.update(|cx| {
+            let panel = results.read(cx);
+            assert!(panel.visible_captures.is_empty());
+            assert!(panel.capture.is_none());
+            assert!(panel.status.contains("not a directory"), "{}", panel.status);
+        });
     }
 
     #[cfg(feature = "gui-tests")]

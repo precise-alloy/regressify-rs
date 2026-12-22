@@ -34,6 +34,20 @@ struct ReportConfig {
     tests: Vec<ReportTest>,
 }
 
+impl ReportConfig {
+    fn test(&self, file_name: &str) -> Option<&ReportTest> {
+        self.tests
+            .iter()
+            .find(|test| test.pair.file_name == file_name)
+    }
+
+    fn test_mut(&mut self, file_name: &str) -> Option<&mut ReportTest> {
+        self.tests
+            .iter_mut()
+            .find(|test| test.pair.file_name == file_name)
+    }
+}
+
 fn default_complete_inventory() -> bool {
     true
 }
@@ -307,6 +321,23 @@ fn read_report_urls(tests_dir: &Path) -> Result<Option<BTreeMap<String, ReportPa
         }
     }
     Ok(Some(manifest.captures))
+}
+
+/// Scenario IDs a capture run recorded, from its URL manifest. `None` for runs that
+/// predate scenario metadata: no manifest, or a URL-only manifest written before
+/// `scenarioId` existed. An empty set would wrongly claim the run captured no scenario.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn run_scenario_ids(
+    run_dir: &Path,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    Ok(read_report_urls(run_dir)?
+        .map(|captures| {
+            captures
+                .into_values()
+                .filter_map(|urls| urls.scenario_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .filter(|ids| !ids.is_empty()))
 }
 
 fn screenshot_prefix(file_name: &str) -> &str {
@@ -1765,7 +1796,7 @@ pub(crate) fn approve_screenshots_for_scenarios(
     preflight_approved_screenshots(&latest_test_dir, &screenshots)?;
 
     promote_screenshots(&latest_test_dir, &reference_dir, &screenshots)?;
-    Ok(())
+    merge_approved_into_full_run(suite_dir, &selected_run, &screenshots)
 }
 
 fn promote_screenshots(
@@ -1929,10 +1960,7 @@ pub(crate) fn approve_scenario_viewport(
         );
         anyhow::ensure!(
             pair.test == format!("../bitmaps_test/{run_id}/{}", pair.file_name)
-                && pair.mis_match_threshold.is_finite()
-                && (0.0..=100.0).contains(&pair.mis_match_threshold)
-                && pair.pixel_match_threshold.is_finite()
-                && (0.0..=100.0).contains(&pair.pixel_match_threshold)
+                && valid_pair_thresholds(pair)
                 && urls
                     .get(screenshot_key(&pair.file_name))
                     .is_some_and(|metadata| metadata.scenario_id == pair.scenario_id),
@@ -1983,7 +2011,522 @@ pub(crate) fn approve_scenario_viewport(
         &[],
         Some(&report),
     )
-    .context("Selected baselines were promoted, but report recalculation failed")
+    .context("Selected baselines were promoted, but report recalculation failed")?;
+    merge_approved_into_full_run(suite_dir, run_id, &selected)
+}
+
+/// Records which scenario-scoped run supplied each capture merged into a full-suite run.
+const MERGED_CAPTURES_FILE: &str = ".merged-captures.json";
+const MERGED_CAPTURES_VERSION: u8 = 1;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MergedCaptures {
+    version: u8,
+    captures: BTreeMap<String, MergedCapture>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MergedCapture {
+    run_id: String,
+    completed_at: u64,
+}
+
+impl MergedCapture {
+    /// Same ordering as [`crate::run_history::RunRecord::order_key`].
+    fn order_key(&self) -> (u64, &str) {
+        (self.completed_at, &self.run_id)
+    }
+}
+
+fn read_merged_captures(run_dir: &Path) -> Result<MergedCaptures> {
+    let path = run_dir.join(MERGED_CAPTURES_FILE);
+    let Some(bytes) =
+        read_bounded_regular_file(&path, MAX_REPORT_MANIFEST_BYTES, "merged capture manifest")?
+    else {
+        return Ok(MergedCaptures {
+            version: MERGED_CAPTURES_VERSION,
+            captures: BTreeMap::new(),
+        });
+    };
+    let manifest: MergedCaptures = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid merged capture manifest '{}'", path.display()))?;
+    anyhow::ensure!(
+        manifest.version == MERGED_CAPTURES_VERSION,
+        "Unsupported merged capture manifest version {} in '{}'",
+        manifest.version,
+        path.display()
+    );
+    Ok(manifest)
+}
+
+/// Writes `existing` (read during preflight, so a malformed manifest is rejected before
+/// any merge write) with `updates` applied.
+fn write_threshold_manifest(
+    run_dir: &Path,
+    file_name: &str,
+    existing: Option<HashMap<String, f64>>,
+    updates: &[(String, f64)],
+) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut thresholds = existing.unwrap_or_default();
+    thresholds.extend(updates.iter().cloned());
+    let sorted: BTreeMap<_, _> = thresholds.into_iter().collect();
+    write_file_atomically(
+        &run_dir.join(file_name),
+        &serde_json::to_vec_pretty(&sorted)?,
+    )
+}
+
+/// After approving captures from a scenario-scoped run, carries them into the latest
+/// full-suite run so the suite's default report shows the approved result alongside the
+/// scenarios that were not rerun. Approval is the user's acceptance of the new capture, so
+/// replacing the full run's older capture in place is intended; it avoids keeping a second
+/// copy of every unchanged capture. Callers hold the suite lease.
+///
+/// Captures are skipped, with a warning, when there is no older full-suite run, when the
+/// full run never captured that key (a new scenario or viewport needs a full run), or when a
+/// newer scoped run already supplied it. Errors after references were promoted are reported
+/// as such so the caller does not mistake them for a failed approval.
+fn merge_approved_into_full_run(
+    suite_dir: &Path,
+    source_run_id: &str,
+    screenshots: &[String],
+) -> Result<()> {
+    merge_approved_captures(suite_dir, source_run_id, screenshots).context(
+        "Reference images were approved, but they could not be merged into the full-suite report",
+    )
+}
+
+fn merge_approved_captures(
+    suite_dir: &Path,
+    source_run_id: &str,
+    screenshots: &[String],
+) -> Result<()> {
+    let tests_dir = suite_dir.join("bitmaps_test");
+    let runs = crate::run_history::capture_runs(&tests_dir)?;
+    let Some((source, target)) = merge_runs(&runs, source_run_id) else {
+        return Ok(());
+    };
+    let source_dir = tests_dir.join(&source.id);
+    let target_dir = tests_dir.join(&target.id);
+    // The recalculation writes the run's report and `html_report/config.js`; like viewport
+    // approval, refuse linked directories so those writes stay inside the suite. A missing
+    // `html_report` is created as a real directory.
+    for directory in [suite_dir, &tests_dir, &source_dir, &target_dir] {
+        crate::run_history::require_real_directory(directory)?;
+    }
+    let html = suite_dir.join("html_report");
+    match fs::symlink_metadata(&html) {
+        Ok(_) => crate::run_history::require_real_directory(&html)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let (Some(source_urls), Some(mut target_urls)) = (
+        read_report_urls(&source_dir)?,
+        read_report_urls(&target_dir)?,
+    ) else {
+        merge_warning(
+            "The runs have no scenario metadata; run the whole suite to update its report.",
+        );
+        return Ok(());
+    };
+    let mut merged = read_merged_captures(&target_dir)?;
+    let selected: Vec<_> = screenshots
+        .iter()
+        .filter(|name| {
+            mergeable_capture(
+                name,
+                &source_dir,
+                source,
+                target,
+                &source_urls,
+                &target_urls,
+                &merged,
+            )
+        })
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    // Validate everything before the first write, so a rejected merge leaves the
+    // full-suite run untouched.
+    preflight_approved_screenshots(&source_dir, &selected)?;
+    preflight_merge_destinations(&target_dir, &selected)?;
+    let mut report = read_optional_report(
+        &target_dir.join("report.json"),
+        "full-suite report",
+        "Cannot update the full-suite report; regenerate its comparison first",
+    )?;
+    validate_full_run(suite_dir, &target_dir, &target_urls, report.as_ref())?;
+    let target_thresholds = read_report_thresholds(&target_dir)?;
+    let target_pixel_thresholds = read_report_pixel_thresholds(&target_dir)?;
+    let source_report = read_optional_report(
+        &source_dir.join("report.json"),
+        "scoped report",
+        "Cannot read the approved run's report; regenerate its comparison first",
+    )?;
+    if let Some(source_report) = &source_report {
+        validate_source_rows(source_report, &selected, &source_urls)?;
+    }
+    let source_thresholds = read_report_thresholds(&source_dir)?;
+    let source_pixel_thresholds = read_report_pixel_thresholds(&source_dir)?;
+    // Diagnostic readers require the canonical output root that links are checked against.
+    let output = suite_dir.parent().unwrap_or(suite_dir).canonicalize()?;
+    let output = output.as_path();
+    // Replacing a link can drop the last reference to the full run's original capture
+    // journal; record it for cleanup first, attributed to the run that recorded it. Like
+    // other diagnostic failures this only warns: an unrecorded journal is left on disk,
+    // never deleted while linked, and approval outcomes stay unchanged.
+    if let Err(error) = crate::run_history::defer_log_cleanup(
+        suite_dir,
+        displaced_logs(output, &target_dir, target, &merged, &selected),
+    ) {
+        merge_warning(&format!(
+            "Replaced capture logs could not be scheduled for cleanup: {error:#}"
+        ));
+    }
+
+    let mut thresholds = Vec::new();
+    let mut pixel_thresholds = Vec::new();
+    for name in &selected {
+        let key = screenshot_key(name).to_string();
+        let source_path = source_dir.join(name);
+        let destination = target_dir.join(name);
+        copy_file_atomically(&source_path, &destination)?;
+        crate::test::capture::promote_capture_log(output, &source_path, &destination);
+        let marker = crate::test::capture::error_marker_path(&destination);
+        if marker.exists() {
+            fs::remove_file(&marker)?;
+        }
+        if let Some(urls) = source_urls.get(&key) {
+            target_urls.insert(key.clone(), urls.clone());
+        }
+        if let Some(value) = recorded_threshold(source_thresholds.as_ref(), name) {
+            thresholds.push((key.clone(), value));
+        }
+        if let Some(value) = recorded_threshold(source_pixel_thresholds.as_ref(), name) {
+            pixel_thresholds.push((key.clone(), value));
+        }
+        // The reviewed full-suite report keeps each pair's metadata, so take the scoped
+        // run's pair (current URLs and thresholds) for the replaced capture.
+        if let (Some(test), Some(source_test)) = (
+            report.as_mut().and_then(|report| report.test_mut(name)),
+            source_report.as_ref().and_then(|report| report.test(name)),
+        ) {
+            test.pair = source_test.pair.clone();
+        }
+        merged.captures.insert(
+            key,
+            MergedCapture {
+                run_id: source.id.clone(),
+                completed_at: source.order_key().0,
+            },
+        );
+    }
+    write_file_atomically(
+        &target_dir.join(REPORT_URLS_FILE),
+        &serde_json::to_vec_pretty(&ReportUrlsManifest {
+            version: REPORT_URLS_VERSION,
+            captures: target_urls,
+        })?,
+    )?;
+    write_threshold_manifest(
+        &target_dir,
+        REPORT_THRESHOLDS_FILE,
+        target_thresholds,
+        &thresholds,
+    )?;
+    write_threshold_manifest(
+        &target_dir,
+        REPORT_PIXEL_THRESHOLDS_FILE,
+        target_pixel_thresholds,
+        &pixel_thresholds,
+    )?;
+    write_file_atomically(
+        &target_dir.join(MERGED_CAPTURES_FILE),
+        &serde_json::to_vec_pretty(&merged)?,
+    )?;
+    eprintln!(
+        "  {} approved capture(s) merged into full-suite run: {}",
+        selected.len().to_string().green(),
+        target.id.cyan()
+    );
+    // Without a report, the default catalog compares the full run when it is next opened.
+    let Some(report) = report else {
+        return Ok(());
+    };
+    let suite_id = suite_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("The suite has no valid output ID"))?;
+    // The whole full-suite report is recompared here, so keep the bounded default rather
+    // than one worker per CPU: full-page images decoded at once can exhaust memory.
+    let workers = crate::config::DEFAULT_ASYNC_COMPARE_LIMIT;
+    progress::without_events(|| {
+        generate_selected_report(
+            suite_dir,
+            suite_id,
+            &target.id,
+            0.0,
+            workers,
+            &[],
+            Some(&report),
+        )
+    })
+}
+
+fn merge_warning(message: &str) {
+    eprintln!("  {} {message}", "WARNING:".yellow());
+}
+
+/// The approved run and the full-suite run it merges into, when the approved run is a
+/// completed partial run newer than the latest completed full-suite run.
+fn merge_runs<'a>(
+    runs: &'a [crate::run_history::RunRecord],
+    source_run_id: &str,
+) -> Option<(
+    &'a crate::run_history::RunRecord,
+    &'a crate::run_history::RunRecord,
+)> {
+    let source = runs.iter().find(|run| run.id == source_run_id)?;
+    if source.full_suite || source.state != crate::run_history::RunState::Completed {
+        return None;
+    }
+    let Some(target) = runs.iter().find(|run| run.is_default_candidate()) else {
+        merge_warning(
+            "No completed full-suite run exists; run the whole suite to build its report.",
+        );
+        return None;
+    };
+    if target.order_key() >= source.order_key() {
+        merge_warning(&format!(
+            "Full-suite run '{}' is newer than '{}'; its captures were kept.",
+            target.id, source.id
+        ));
+        return None;
+    }
+    Some((source, target))
+}
+
+/// Whether an approved capture replaces the full-suite run's capture: it must be a real
+/// capture of a key the full run already has for the same scenario, not superseded by a
+/// newer scoped run's merge.
+fn mergeable_capture(
+    name: &str,
+    source_dir: &Path,
+    source: &crate::run_history::RunRecord,
+    target: &crate::run_history::RunRecord,
+    source_urls: &BTreeMap<String, ReportPageUrls>,
+    target_urls: &BTreeMap<String, ReportPageUrls>,
+    merged: &MergedCaptures,
+) -> bool {
+    if read_error_marker(&source_dir.join(name)).is_some() {
+        return false;
+    }
+    let key = screenshot_key(name);
+    let same_scenario = source_urls
+        .get(key)
+        .zip(target_urls.get(key))
+        .is_some_and(|(source, target)| source.scenario_id == target.scenario_id);
+    if !same_scenario {
+        merge_warning(&format!(
+            "'{key}' is not part of full-suite run '{}'; run the whole suite to add it.",
+            target.id
+        ));
+        return false;
+    }
+    if merged
+        .captures
+        .get(key)
+        .is_some_and(|previous| previous.order_key() > source.order_key())
+    {
+        merge_warning(&format!(
+            "'{key}' already comes from a newer run in the full-suite report; it was kept."
+        ));
+        return false;
+    }
+    true
+}
+
+/// Checks, before any merge write, what the full-suite run's next comparison would only
+/// check after the merge changed it: its captures must match its URL manifest, whether or
+/// not it has a report yet.
+///
+/// An existing report is reused as the reviewed scope of the recalculation, which reads each
+/// row's capture, deletes its stale diff by filename, and keeps each row's thresholds. So
+/// every row must name a distinct capture of that run (an edited report then cannot point
+/// those reads or deletions outside it), carry thresholds in range, and, when the report
+/// claims a complete inventory, cover every capture; otherwise the recalculation would
+/// keep that claim for a report default consumers then never repair. Intentionally partial
+/// reports stay valid.
+fn validate_full_run(
+    suite_dir: &Path,
+    target_dir: &Path,
+    target_urls: &BTreeMap<String, ReportPageUrls>,
+    report: Option<&ReportConfig>,
+) -> Result<()> {
+    let inventory = validate_capture_run_inventory(target_dir)?;
+    validate_capture_inventory(
+        target_dir,
+        &target_urls.keys().cloned().collect::<Vec<_>>(),
+        &inventory,
+    )?;
+    let Some(report) = report else {
+        return Ok(());
+    };
+    let suite_id = suite_dir.file_name().and_then(|name| name.to_str());
+    anyhow::ensure!(
+        suite_id == Some(report.id.as_str()),
+        "The full-suite report's suite identity changed; regenerate its comparison first"
+    );
+    let screenshots: HashSet<String> = inventory.into_iter().collect();
+    let mut seen = HashSet::new();
+    for test in &report.tests {
+        anyhow::ensure!(
+            screenshots.contains(&test.pair.file_name) && seen.insert(&test.pair.file_name),
+            "The full-suite report contains a missing or duplicate capture; regenerate its comparison first"
+        );
+        anyhow::ensure!(
+            valid_pair_thresholds(&test.pair),
+            "The full-suite report has an invalid threshold; regenerate its comparison first"
+        );
+    }
+    anyhow::ensure!(
+        !report.capture_inventory_complete || seen.len() == screenshots.len(),
+        "The full-suite report is missing captures it claims to cover; regenerate its comparison first"
+    );
+    Ok(())
+}
+
+/// Scoped report rows replace the full report's rows by filename, so each one used must be
+/// unique, describe the scenario its URL manifest records, and carry thresholds in range.
+fn validate_source_rows(
+    report: &ReportConfig,
+    selected: &[String],
+    source_urls: &BTreeMap<String, ReportPageUrls>,
+) -> Result<()> {
+    for name in selected {
+        let rows: Vec<_> = report
+            .tests
+            .iter()
+            .filter(|test| &test.pair.file_name == name)
+            .collect();
+        let row = match rows.as_slice() {
+            [] => continue,
+            [row] => row,
+            _ => anyhow::bail!(
+                "The approved run's report lists '{name}' more than once; regenerate its comparison first"
+            ),
+        };
+        anyhow::ensure!(
+            source_urls
+                .get(screenshot_key(name))
+                .is_some_and(|urls| urls.scenario_id == row.pair.scenario_id)
+                && valid_pair_thresholds(&row.pair),
+            "The approved run's report metadata for '{name}' changed; regenerate its comparison first"
+        );
+    }
+    Ok(())
+}
+
+fn valid_pair_thresholds(pair: &ReportPair) -> bool {
+    [pair.mis_match_threshold, pair.pixel_match_threshold]
+        .iter()
+        .all(|value| value.is_finite() && (0.0..=100.0).contains(value))
+}
+
+/// Capture journals the selected links currently reference in the full run, paired with
+/// the run that recorded each: the full run itself, or the scoped run an earlier merge
+/// copied that capture from. Unreadable links are skipped with a warning; diagnostics
+/// never change approval outcomes.
+fn displaced_logs(
+    output: &Path,
+    target_dir: &Path,
+    target: &crate::run_history::RunRecord,
+    merged: &MergedCaptures,
+    selected: &[String],
+) -> Vec<(String, crate::diagnostics::record::OperationId)> {
+    selected
+        .iter()
+        .filter_map(|name| {
+            let link = target_dir.join(name).with_extension("log.json");
+            if !link.exists() {
+                return None;
+            }
+            let log: crate::test::capture::CaptureLog =
+                match crate::diagnostics::journal::read_json(&link, output, 64 * 1024) {
+                    Ok(log) => log,
+                    Err(error) => {
+                        merge_warning(&format!(
+                            "Cannot read the replaced capture log link '{}': {error:#}",
+                            link.display()
+                        ));
+                        return None;
+                    }
+                };
+            let owner = merged
+                .captures
+                .get(screenshot_key(name))
+                .map_or_else(|| target.id.clone(), |capture| capture.run_id.clone());
+            Some((owner, log.archive?.operation_id))
+        })
+        .collect()
+}
+
+/// Run that recorded each merged capture of `run_dir`, by capture key, so cleanup can
+/// attribute copied log links to the journal's actual owner.
+pub(crate) fn merged_capture_sources(run_dir: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(read_merged_captures(run_dir)?
+        .captures
+        .into_iter()
+        .map(|(key, capture)| (key, capture.run_id))
+        .collect())
+}
+
+fn preflight_merge_destinations(target_dir: &Path, selected: &[String]) -> Result<()> {
+    for name in selected {
+        let destination = target_dir.join(name);
+        for path in [
+            destination.clone(),
+            destination.with_extension("log.json"),
+            crate::test::capture::error_marker_path(&destination),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => anyhow::ensure!(
+                    metadata.file_type().is_file(),
+                    "Full-suite run artifacts must be regular files: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_optional_report(
+    path: &Path,
+    label: &str,
+    invalid: &'static str,
+) -> Result<Option<ReportConfig>> {
+    read_bounded_regular_file(path, MAX_REPORT_MANIFEST_BYTES, label)?
+        .map(|bytes| serde_json::from_slice::<ReportConfig>(&bytes).context(invalid))
+        .transpose()
+}
+
+/// A capture's threshold recorded at capture time, by its exact key or viewport prefix.
+fn recorded_threshold(values: Option<&HashMap<String, f64>>, name: &str) -> Option<f64> {
+    let values = values?;
+    values
+        .get(screenshot_key(name))
+        .or_else(|| values.get(screenshot_prefix(name)))
+        .copied()
 }
 
 fn build_diff(result: &CompareResult) -> ReportDiff {
@@ -2442,6 +2985,797 @@ mod tests {
         assert!(error.to_string().contains("no scenario metadata"));
         assert!(!suite_dir.join("bitmaps_reference").exists());
         approve_screenshots(suite_dir, Some("run")).unwrap();
+    }
+
+    /// A suite with a compared full-suite run and a newer scenario-scoped run that
+    /// recaptured `home` with a visual change. `runs` lists (id, completedAt, fullSuite).
+    fn scoped_merge_fixture(
+        scoped: &[(&str, u8)],
+        runs: &[(&str, u64, bool)],
+    ) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let suite = directory.path().join("shop");
+        let reference = suite.join("bitmaps_reference");
+        let full = suite.join("bitmaps_test/full");
+        fs::create_dir_all(&reference).unwrap();
+        fs::create_dir_all(&full).unwrap();
+        let urls = |ids: &[&str]| ReportUrlsManifest {
+            version: REPORT_URLS_VERSION,
+            captures: ids
+                .iter()
+                .map(|id| {
+                    (
+                        format!("{id}_desktop__FINAL"),
+                        ReportPageUrls {
+                            scenario_id: Some((*id).into()),
+                            scenario_label: Some((*id).into()),
+                            scenario_display_name: None,
+                            reference_url: format!("https://example.com/{id}"),
+                            url: format!("https://example.com/{id}"),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        for id in ["home", "about"] {
+            let name = format!("{id}_desktop__FINAL.png");
+            fs::write(reference.join(&name), png_bytes(10)).unwrap();
+            // The full run's `home` already differs, so its report has a stale diff.
+            let test = if id == "home" { 50 } else { 10 };
+            fs::write(full.join(&name), png_bytes(test)).unwrap();
+        }
+        fs::write(
+            full.join(REPORT_URLS_FILE),
+            serde_json::to_vec(&urls(&["home", "about"])).unwrap(),
+        )
+        .unwrap();
+        fs::write(full.join(REPORT_THRESHOLDS_FILE), r#"{"home_desktop":3.0}"#).unwrap();
+        for (run, red) in scoped {
+            let dir = suite.join("bitmaps_test").join(run);
+            fs::create_dir_all(&dir).unwrap();
+            let ids = if *red == 0 {
+                vec!["home", "contact"]
+            } else {
+                vec!["home"]
+            };
+            for id in &ids {
+                let value = if *red == 0 { 200 } else { *red };
+                fs::write(
+                    dir.join(format!("{id}_desktop__FINAL.png")),
+                    png_bytes(value),
+                )
+                .unwrap();
+            }
+            fs::write(
+                dir.join(REPORT_URLS_FILE),
+                serde_json::to_vec(&urls(&ids)).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join(REPORT_THRESHOLDS_FILE),
+                r#"{"home_desktop__FINAL":7.0}"#,
+            )
+            .unwrap();
+        }
+        fs::write(
+            suite.join("runs.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "runs": runs.iter().map(|(id, completed, full_suite)| serde_json::json!({
+                    "id": id,
+                    "state": "completed",
+                    "fullSuite": full_suite,
+                    "startedAt": completed - 1,
+                    "completedAt": completed,
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        generate_comparison_report(&suite, "shop", "full", 0.0, 1).unwrap();
+        for (run, _) in scoped {
+            generate_comparison_report_for_scenarios(&suite, "shop", run, 0.0, 1, &["home".into()])
+                .unwrap();
+        }
+        directory
+    }
+
+    fn full_report(suite: &Path) -> ReportConfig {
+        serde_json::from_slice(&fs::read(suite.join("bitmaps_test/full/report.json")).unwrap())
+            .unwrap()
+    }
+
+    fn status_of<'a>(report: &'a ReportConfig, name: &str) -> &'a str {
+        &report.test(name).unwrap().status
+    }
+
+    #[test]
+    fn scoped_run_approval_merges_into_full_suite_report() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        let home = "home_desktop__FINAL.png";
+        assert!(full.join("home_desktop__FINAL_diff.png").exists());
+        // Running the scoped test alone leaves the full-suite report untouched.
+        assert_eq!(fs::read(full.join(home)).unwrap(), png_bytes(50));
+
+        approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap();
+
+        assert_eq!(fs::read(full.join(home)).unwrap(), png_bytes(200));
+        assert_eq!(
+            fs::read(suite.join("bitmaps_test/scoped").join(home)).unwrap(),
+            png_bytes(200),
+            "the scoped run keeps its own report and captures"
+        );
+        assert_eq!(
+            fs::read(full.join("about_desktop__FINAL.png")).unwrap(),
+            png_bytes(10)
+        );
+        let report = full_report(&suite);
+        assert!(report.capture_inventory_complete);
+        assert_eq!(report.tests.len(), 2);
+        assert_eq!(status_of(&report, home), "pass");
+        assert_eq!(status_of(&report, "about_desktop__FINAL.png"), "pass");
+        let merged_pair = &report.test(home).unwrap().pair;
+        assert_eq!(merged_pair.mis_match_threshold, 7.0);
+        assert_eq!(merged_pair.test, format!("../bitmaps_test/full/{home}"));
+        assert!(!full.join("home_desktop__FINAL_diff.png").exists());
+        let thresholds = read_report_thresholds(&full).unwrap().unwrap();
+        assert_eq!(thresholds["home_desktop__FINAL"], 7.0);
+        assert_eq!(thresholds["home_desktop"], 3.0);
+        let merged = read_merged_captures(&full).unwrap();
+        assert_eq!(merged.captures["home_desktop__FINAL"].run_id, "scoped");
+        assert_eq!(merged.captures["home_desktop__FINAL"].completed_at, 20);
+    }
+
+    #[test]
+    fn scoped_cli_approval_merges_only_captures_the_full_run_has() {
+        // `0` makes the scoped run also capture a `contact` scenario the full run lacks.
+        let directory = scoped_merge_fixture(
+            &[("scoped", 0)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+
+        approve_screenshots_for_scenarios(
+            &suite,
+            Some("scoped"),
+            &["home".into(), "contact".into()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(suite.join("bitmaps_reference/contact_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert!(!full.join("contact_desktop__FINAL.png").exists());
+        let report = full_report(&suite);
+        assert_eq!(report.tests.len(), 2);
+        assert_eq!(status_of(&report, "home_desktop__FINAL.png"), "pass");
+        assert!(
+            !read_report_urls(&full)
+                .unwrap()
+                .unwrap()
+                .contains_key("contact_desktop__FINAL")
+        );
+    }
+
+    #[test]
+    fn scoped_approval_without_an_older_full_run_only_promotes_references() {
+        for runs in [
+            // No completed full-suite run.
+            vec![("full", 10, false), ("scoped", 20, false)],
+            // The full-suite run is newer than the scoped run.
+            vec![("full", 30, true), ("scoped", 20, false)],
+        ] {
+            let directory = scoped_merge_fixture(&[("scoped", 200)], &runs);
+            let suite = directory.path().join("shop");
+            let full = suite.join("bitmaps_test/full");
+            let before = fs::read(full.join("report.json")).unwrap();
+
+            approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap();
+
+            assert_eq!(
+                fs::read(suite.join("bitmaps_reference/home_desktop__FINAL.png")).unwrap(),
+                png_bytes(200)
+            );
+            assert_eq!(
+                fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+                png_bytes(50)
+            );
+            assert_eq!(fs::read(full.join("report.json")).unwrap(), before);
+            assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn older_scoped_approval_does_not_replace_a_newer_merged_capture() {
+        let directory = scoped_merge_fixture(
+            &[("older", 100), ("newer", 200)],
+            &[
+                ("full", 10, true),
+                ("older", 20, false),
+                ("newer", 30, false),
+            ],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+
+        approve_scenario_viewport(&suite, "newer", "home", "home_desktop__FINAL").unwrap();
+        approve_scenario_viewport(&suite, "older", "home", "home_desktop__FINAL").unwrap();
+
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert_eq!(
+            read_merged_captures(&full).unwrap().captures["home_desktop__FINAL"].run_id,
+            "newer"
+        );
+        let report = full_report(&suite);
+        let pair = &report.test("home_desktop__FINAL.png").unwrap().pair;
+        assert_eq!(pair.test, "../bitmaps_test/full/home_desktop__FINAL.png");
+    }
+
+    #[test]
+    fn scoped_approval_merges_into_an_uncompared_full_run_without_writing_a_report() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        fs::remove_file(full.join("report.json")).unwrap();
+
+        approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap();
+
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert!(!full.join("report.json").exists());
+        ensure_complete_capture_report(&suite, "shop", "full").unwrap();
+        assert_eq!(
+            status_of(&full_report(&suite), "home_desktop__FINAL.png"),
+            "pass"
+        );
+    }
+
+    #[test]
+    fn scoped_approval_reports_a_merge_failure_after_promoting_references() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        fs::write(full.join(MERGED_CAPTURES_FILE), b"not json").unwrap();
+
+        let error =
+            approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap_err();
+
+        assert!(format!("{error:#}").contains("could not be merged into the full-suite report"));
+        assert_eq!(
+            fs::read(suite.join("bitmaps_reference/home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+    }
+
+    #[test]
+    fn scoped_approval_with_an_unreadable_scoped_report_leaves_the_full_run_untouched() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        let report_before = fs::read(full.join("report.json")).unwrap();
+        fs::write(suite.join("bitmaps_test/scoped/report.json"), b"{").unwrap();
+
+        let error = approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()])
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("Cannot read the approved run's report"));
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+        assert_eq!(fs::read(full.join("report.json")).unwrap(), report_before);
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    #[test]
+    fn scoped_approval_rejects_full_run_report_rows_outside_its_captures() {
+        for row in ["../../../outside.png", "about_desktop__FINAL.png"] {
+            let directory = scoped_merge_fixture(
+                &[("scoped", 200)],
+                &[("full", 10, true), ("scoped", 20, false)],
+            );
+            let suite = directory.path().join("shop");
+            let full = suite.join("bitmaps_test/full");
+            // A diff outside the suite that an unchecked row would delete as stale.
+            let outside_diff = directory.path().join("outside_diff.png");
+            fs::write(&outside_diff, b"keep").unwrap();
+            let mut report: serde_json::Value =
+                serde_json::from_slice(&fs::read(full.join("report.json")).unwrap()).unwrap();
+            // An escaping filename, or a duplicate of a real capture.
+            let mut extra = report["tests"][0].clone();
+            extra["pair"]["fileName"] = serde_json::json!(row);
+            report["tests"].as_array_mut().unwrap().push(extra);
+            fs::write(
+                full.join("report.json"),
+                serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+            let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+
+            let error = approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL")
+                .unwrap_err();
+
+            assert!(
+                format!("{error:#}").contains("missing or duplicate capture"),
+                "{row}: {error:#}"
+            );
+            assert_eq!(fs::read(&outside_diff).unwrap(), b"keep");
+            assert_eq!(
+                fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+                png_bytes(50)
+            );
+            assert_eq!(fs::read(full.join(REPORT_URLS_FILE)).unwrap(), urls_before);
+            assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn scoped_approval_rejects_a_malformed_full_run_threshold_manifest_before_writing() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        fs::write(full.join(REPORT_PIXEL_THRESHOLDS_FILE), b"not json").unwrap();
+        let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+        let thresholds_before = fs::read(full.join(REPORT_THRESHOLDS_FILE)).unwrap();
+
+        let error = approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()])
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("threshold manifest"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+        assert_eq!(fs::read(full.join(REPORT_URLS_FILE)).unwrap(), urls_before);
+        assert_eq!(
+            fs::read(full.join(REPORT_THRESHOLDS_FILE)).unwrap(),
+            thresholds_before
+        );
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    #[test]
+    fn scoped_approval_rejects_a_full_run_whose_captures_miss_its_manifest_before_writing() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        // The manifest lists a capture the run never had and the report has no row for;
+        // recalculation would reject this only after the merge had replaced files.
+        let mut urls: serde_json::Value =
+            serde_json::from_slice(&fs::read(full.join(REPORT_URLS_FILE)).unwrap()).unwrap();
+        urls["captures"]["ghost_desktop__FINAL"] = serde_json::json!({
+            "referenceUrl": "https://example.com/ghost",
+            "url": "https://example.com/ghost",
+            "scenarioId": "ghost",
+        });
+        fs::write(
+            full.join(REPORT_URLS_FILE),
+            serde_json::to_vec(&urls).unwrap(),
+        )
+        .unwrap();
+        let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+
+        assert!(
+            approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").is_err()
+        );
+
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+        assert_eq!(fs::read(full.join(REPORT_URLS_FILE)).unwrap(), urls_before);
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    #[test]
+    fn run_scenario_ids_treat_url_only_manifests_as_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let run = directory.path();
+        assert_eq!(run_scenario_ids(run).unwrap(), None, "no manifest");
+        // Written before `scenarioId` was recorded.
+        fs::write(
+            run.join(REPORT_URLS_FILE),
+            r#"{"version":1,"captures":{"home_desktop__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(run_scenario_ids(run).unwrap(), None, "URL-only manifest");
+        fs::write(
+            run.join(REPORT_URLS_FILE),
+            r#"{"version":1,"captures":{"home_desktop__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com","scenarioId":"home"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_scenario_ids(run).unwrap(),
+            Some(BTreeSet::from(["home".to_string()]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_cli_approval_refuses_a_linked_html_report_before_merging() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        let outside = directory.path().join("outside-html");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("config.js"), b"keep").unwrap();
+        fs::remove_dir_all(suite.join("html_report")).unwrap();
+        std::os::unix::fs::symlink(&outside, suite.join("html_report")).unwrap();
+
+        let error = approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()])
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("real directory"), "{error:#}");
+        assert_eq!(fs::read(outside.join("config.js")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+    }
+
+    #[test]
+    fn scoped_approval_merges_when_html_report_is_absent() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        fs::remove_dir_all(suite.join("html_report")).unwrap();
+
+        approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).unwrap();
+
+        assert_eq!(
+            fs::read(suite.join("bitmaps_test/full/home_desktop__FINAL.png")).unwrap(),
+            png_bytes(200)
+        );
+        assert!(suite.join("html_report/config.js").is_file());
+    }
+
+    /// Asserts the full run of a `scoped_merge_fixture` was not modified.
+    fn assert_full_run_untouched(suite: &Path, urls_before: &[u8]) {
+        let full = suite.join("bitmaps_test/full");
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+        assert_eq!(fs::read(full.join(REPORT_URLS_FILE)).unwrap(), urls_before);
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    fn edit_json(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        edit(&mut value);
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn scoped_approval_rejects_out_of_range_thresholds_in_full_run_rows() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        // An unapproved sibling whose saved row would turn any mismatch into a pass.
+        edit_json(&full.join("report.json"), |report| {
+            for test in report["tests"].as_array_mut().unwrap() {
+                if test["pair"]["fileName"] == "about_desktop__FINAL.png" {
+                    test["pair"]["misMatchThreshold"] = serde_json::json!(101.0);
+                }
+            }
+        });
+        let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+
+        let error =
+            approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("invalid threshold"),
+            "{error:#}"
+        );
+        assert_full_run_untouched(&suite, &urls_before);
+    }
+
+    #[test]
+    fn scoped_approval_rejects_a_scoped_row_for_another_scenario() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        edit_json(&suite.join("bitmaps_test/scoped/report.json"), |report| {
+            report["tests"][0]["pair"]["scenarioId"] = serde_json::json!("other");
+        });
+        let urls_before = fs::read(suite.join("bitmaps_test/full").join(REPORT_URLS_FILE)).unwrap();
+
+        let error = approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()])
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("metadata"), "{error:#}");
+        assert_full_run_untouched(&suite, &urls_before);
+    }
+
+    #[test]
+    fn scoped_approval_checks_an_uncompared_full_run_inventory_before_writing() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        fs::remove_file(full.join("report.json")).unwrap();
+        fs::remove_file(full.join("about_desktop__FINAL.png")).unwrap();
+        let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+
+        assert!(
+            approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).is_err()
+        );
+
+        assert_full_run_untouched(&suite, &urls_before);
+    }
+
+    #[test]
+    fn scoped_approval_requires_a_complete_full_report_to_cover_every_capture() {
+        for complete in [true, false] {
+            let directory = scoped_merge_fixture(
+                &[("scoped", 200)],
+                &[("full", 10, true), ("scoped", 20, false)],
+            );
+            let suite = directory.path().join("shop");
+            let full = suite.join("bitmaps_test/full");
+            edit_json(&full.join("report.json"), |report| {
+                report["tests"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|test| test["pair"]["fileName"] != "about_desktop__FINAL.png");
+                report["captureInventoryComplete"] = serde_json::json!(complete);
+            });
+            let urls_before = fs::read(full.join(REPORT_URLS_FILE)).unwrap();
+
+            let result =
+                approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]);
+
+            if complete {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("claims to cover"),
+                    "{error:#}"
+                );
+                assert_full_run_untouched(&suite, &urls_before);
+            } else {
+                // An intentionally partial report stays valid and keeps its scope.
+                result.unwrap();
+                let report = full_report(&suite);
+                assert!(!report.capture_inventory_complete);
+                assert_eq!(status_of(&report, "home_desktop__FINAL.png"), "pass");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_approval_defers_cleanup_of_the_replaced_capture_log() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let output = directory.path().canonicalize().unwrap();
+        let suite = output.join("shop");
+        let name = "home_desktop__FINAL.png";
+        let archive = || crate::diagnostics::runtime::ArchiveReference {
+            operation_id: crate::diagnostics::record::OperationId::new(),
+            execution_id: None,
+            state: crate::diagnostics::journal::ArchiveState::Complete,
+            missing_records: None,
+        };
+        let (full_archive, scoped_archive) = (archive(), archive());
+        for (run, archive) in [("full", &full_archive), ("scoped", &scoped_archive)] {
+            crate::test::capture::write_capture_log(
+                &output,
+                &suite.join("bitmaps_test").join(run).join(name),
+                archive,
+            )
+            .unwrap();
+        }
+
+        approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).unwrap();
+
+        let registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(suite.join("runs.json")).unwrap()).unwrap();
+        assert_eq!(
+            registry["pendingLogs"],
+            serde_json::json!([{
+                "runId": "full",
+                "operationId": full_archive.operation_id.as_str(),
+            }]),
+            "the full run's original journal stays discoverable by cleanup"
+        );
+        let merged = crate::test::capture::read_capture_metadata(
+            &output,
+            &suite.join("bitmaps_test/full").join(name),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.log.archive.unwrap().operation_id,
+            scoped_archive.operation_id,
+            "the merged capture keeps its own journal link"
+        );
+    }
+
+    fn test_archive() -> crate::diagnostics::runtime::ArchiveReference {
+        crate::diagnostics::runtime::ArchiveReference {
+            operation_id: crate::diagnostics::record::OperationId::new(),
+            execution_id: None,
+            state: crate::diagnostics::journal::ArchiveState::Complete,
+            missing_records: None,
+        }
+    }
+
+    fn pending_logs(suite: &Path) -> serde_json::Value {
+        let registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(suite.join("runs.json")).unwrap()).unwrap();
+        registry["pendingLogs"].clone()
+    }
+
+    #[test]
+    fn scoped_approval_attributes_a_previously_merged_journal_to_its_source_run() {
+        let directory = scoped_merge_fixture(
+            &[("older", 100), ("newer", 200)],
+            &[
+                ("full", 10, true),
+                ("older", 20, false),
+                ("newer", 30, false),
+            ],
+        );
+        let output = directory.path().canonicalize().unwrap();
+        let suite = output.join("shop");
+        let name = "home_desktop__FINAL.png";
+        let (older_archive, newer_archive) = (test_archive(), test_archive());
+        for (run, archive) in [("older", &older_archive), ("newer", &newer_archive)] {
+            crate::test::capture::write_capture_log(
+                &output,
+                &suite.join("bitmaps_test").join(run).join(name),
+                archive,
+            )
+            .unwrap();
+        }
+        approve_screenshots_for_scenarios(&suite, Some("older"), &["home".into()]).unwrap();
+
+        // The full run's link now points at the older scoped run's journal; replacing it
+        // again must attribute that journal to the older run, not the full run.
+        approve_screenshots_for_scenarios(&suite, Some("newer"), &["home".into()]).unwrap();
+
+        assert_eq!(
+            pending_logs(&suite),
+            serde_json::json!([{
+                "runId": "older",
+                "operationId": older_archive.operation_id.as_str(),
+            }])
+        );
+    }
+
+    #[test]
+    fn scoped_approval_merges_despite_unreadable_or_unattributable_replaced_links() {
+        for case in ["unreadable link", "invalid source run"] {
+            let directory = scoped_merge_fixture(
+                &[("scoped", 200)],
+                &[("full", 10, true), ("scoped", 20, false)],
+            );
+            let output = directory.path().canonicalize().unwrap();
+            let suite = output.join("shop");
+            let full = suite.join("bitmaps_test/full");
+            let name = "home_desktop__FINAL.png";
+            if case == "unreadable link" {
+                fs::write(full.join(name).with_extension("log.json"), b"not json").unwrap();
+            } else {
+                crate::test::capture::write_capture_log(&output, &full.join(name), &test_archive())
+                    .unwrap();
+                // A run-local manifest naming an invalid source run for the replaced capture.
+                fs::write(
+                    full.join(MERGED_CAPTURES_FILE),
+                    r#"{"version":1,"captures":{"home_desktop__FINAL":{"runId":"../bad","completedAt":0}}}"#,
+                )
+                .unwrap();
+            }
+
+            // Diagnostics only warn: the approval and merge still succeed.
+            approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).unwrap();
+
+            assert_eq!(fs::read(full.join(name)).unwrap(), png_bytes(200), "{case}");
+            assert!(pending_logs(&suite).is_null(), "{case}: nothing recorded");
+        }
+    }
+
+    #[test]
+    fn scoped_approval_does_not_merge_failed_captures() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        fs::write(
+            crate::test::capture::error_marker_path(
+                &suite.join("bitmaps_test/scoped/home_desktop__FINAL.png"),
+            ),
+            r#"{"error":true,"message":"Capture failed"}"#,
+        )
+        .unwrap();
+
+        approve_screenshots_for_scenarios(&suite, Some("scoped"), &["home".into()]).unwrap();
+
+        assert_eq!(
+            fs::read(suite.join("bitmaps_reference/home_desktop__FINAL.png")).unwrap(),
+            png_bytes(10)
+        );
+        assert_eq!(
+            fs::read(full.join("home_desktop__FINAL.png")).unwrap(),
+            png_bytes(50)
+        );
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_approval_rejects_a_linked_full_run_capture_before_writing() {
+        let directory = scoped_merge_fixture(
+            &[("scoped", 200)],
+            &[("full", 10, true), ("scoped", 20, false)],
+        );
+        let suite = directory.path().join("shop");
+        let full = suite.join("bitmaps_test/full");
+        let outside = directory.path().join("outside.png");
+        fs::write(&outside, png_bytes(77)).unwrap();
+        fs::remove_file(full.join("home_desktop__FINAL.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, full.join("home_desktop__FINAL.png")).unwrap();
+
+        let error =
+            approve_scenario_viewport(&suite, "scoped", "home", "home_desktop__FINAL").unwrap_err();
+
+        assert!(format!("{error:#}").contains("must be regular files"));
+        assert_eq!(fs::read(&outside).unwrap(), png_bytes(77));
+        assert!(!full.join(MERGED_CAPTURES_FILE).exists());
     }
 
     #[test]

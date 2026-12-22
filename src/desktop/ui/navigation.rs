@@ -1416,9 +1416,7 @@ impl Workbench {
                         .map(|workspace| workspace.root.as_path()),
                 )
             };
-            let scenario_id = serde_json::from_value::<crate::types::TestScenario>(item.clone())
-                .ok()
-                .map(|scenario| workspace::ScenarioSummary::from_scenario(&scenario).id);
+            let scenario_id = scenario_id_of(item);
             let selected = if viewport {
                 current
             } else {

@@ -144,10 +144,14 @@
       },
       {
         "n": 6,
-        "key": "Run Scenario Test"
+        "key": "Open Scenario Report"
       },
       {
         "n": 7,
+        "key": "Run Scenario Test"
+      },
+      {
+        "n": 8,
         "key": "Run Scenario Reference"
       }
     ],

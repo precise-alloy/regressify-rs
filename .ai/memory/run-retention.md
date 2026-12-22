@@ -1,6 +1,6 @@
 # Run Retention
 
-Verified: 2026-10-17
+Verified: 2026-12-21
 
 - [Registry](../../src/run_history.rs) records each suite's run state, full-suite
   scope, completion order, comparison availability, and deferred log cleanup.
@@ -18,6 +18,15 @@ Verified: 2026-10-17
 - [Desktop catalogs](../../src/desktop/results.rs) separate existing-only reads
   from on-demand comparison. Background refresh/recovery must use existing-only
   loading. Partial completed runs stay in inventory for explicit IDs, not defaults.
+- Scoped runs (verified 2026-12-21): approving a newer completed partial run
+  copies approved captures over the same keys in the latest full-suite run and
+  recalculates its report ([report_gen](../../src/compare/report_gen.rs));
+  capture alone never merges. Scenario selection also adds the suite name, so
+  Activity Open Report must prefer the executed Test run
+  ([runs](../../src/desktop/ui/runs.rs)). Editor Open Scenario Report opens the
+  newest run listing the scenario and Results filters to it; hiding Results
+  drops pins. Deploy detects merges through output file metadata. Evidence:
+  `cargo test --lib scoped_` and the `scenario_report_` GUI tests.
 - Post-run snapshot scope (verified 2026-11-04): scoped and desktop runs no
   longer rebuild the combined report; Results has no Open HTML action. Rules and
   checks live in the [snapshot skill](../../.github/skills/snapshot-command/SKILL.md);

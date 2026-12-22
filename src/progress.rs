@@ -194,12 +194,41 @@ pub fn install(path: &Path) -> Result<()> {
     .map_err(|_| anyhow!("Progress transport is already initialized"))
 }
 
+// Thread-local on purpose: suppression must not hide another thread's events (for example
+// a concurrent scenario job). Callers must therefore emit from the thread that entered
+// `without_events`; report generation does, since its rayon workers return results and
+// only the calling thread emits progress after the parallel comparison finishes.
+thread_local! {
+    static SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs secondary work on this thread without reporting progress, so a command's live
+/// counts describe only what it was asked to do (for example, an approval that also
+/// recalculates another run's report).
+pub(crate) fn without_events<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPPRESSED.with(|suppressed| suppressed.set(self.0));
+        }
+    }
+    let _restore = Restore(SUPPRESSED.with(|suppressed| suppressed.replace(true)));
+    work()
+}
+
+fn suppressed() -> bool {
+    SUPPRESSED.with(std::cell::Cell::get)
+}
+
 pub fn enabled() -> bool {
-    SINK.get().is_some()
+    SINK.get().is_some() && !suppressed()
 }
 
 /// Telemetry failures must not interrupt sibling scenarios; finish reports them.
 pub fn emit(event: Event) {
+    if suppressed() {
+        return;
+    }
     if let Some(sink) = SINK.get()
         && let Ok(mut sink) = sink.lock()
         && sink.error.is_none()
@@ -866,6 +895,29 @@ fn bounded_log_message(mut message: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn without_events_suppresses_only_inside_and_restores_after_nesting_and_panics() {
+        assert!(!super::suppressed());
+        super::without_events(|| {
+            assert!(super::suppressed());
+            assert!(!super::enabled());
+            super::without_events(|| assert!(super::suppressed()));
+            assert!(
+                super::suppressed(),
+                "an inner scope keeps the outer one active"
+            );
+        });
+        assert!(!super::suppressed());
+        let panicked = std::panic::catch_unwind(|| super::without_events(|| panic!("work")));
+        assert!(panicked.is_err());
+        assert!(!super::suppressed(), "a panic restores reporting");
+        let other_thread = std::thread::spawn(super::suppressed);
+        super::without_events(|| {
+            assert!(!std::thread::spawn(super::suppressed).join().unwrap());
+        });
+        assert!(!other_thread.join().unwrap());
+    }
+
     #[test]
     fn deployed_events_carry_only_memberships_that_fit() {
         let few = vec!["checkout".to_owned(); 3];

@@ -2026,6 +2026,19 @@ same run ID cannot appear accidentally. Existing reports from multiple suites
 can be viewed together even when their run IDs differ. If report generation is
 needed for different run IDs, use each suite's Open Report control separately.
 
+When a scenario is selected in the editor, **Open Scenario Report** replaces the
+suite's Open Report. It opens the newest completed run that captured that
+scenario, so a scenario-only run stays reviewable, and approvable, after later
+runs of other scenarios. Results shows only that scenario's captures, whether
+the run is scenario-only or the full-suite default, with **Show all scenarios**
+to list the rest of that run. Older runs saved without scenario metadata,
+including those captured before v2.0.10, open unfiltered. The action follows the scenario selected in the edited document,
+including unsaved reorders, and is hidden while Source checking catches up. It
+ignores Run name, which targets Approve and Compare.
+Its tooltip names the run and when it finished.
+Select the suite itself to open the full-suite report. Overview's Open Report always opens the
+suite report, even when individual scenarios are checked.
+
 Run settings is independent of the last command. Search the Environment & output,
 Capture, Comparison, Report, Image optimization, and Diagnostics & network groups
 before running any action. Browser download has Auto/Always/Never choices;
@@ -2146,7 +2159,10 @@ use amber status indicators and offer View Log, not a link to uncompleted result
 After Run Test, Open Report stays available in the Runs header, including while
 viewing Log or Run settings. It opens the executed output folder and exact run
 with Reference and Current images side by side, never an older report when the
-requested run is missing. If Compare after test was off, Open Report compares
+requested run is missing. A scenario-only run opens its own report, showing only
+the scenarios it ran, rather than the suite's latest full-suite report. Approving
+there merges the approved captures into that full-suite report, so the suite's
+Open Report then shows the whole suite with the updated scenario. If Compare after test was off, Open Report compares
 that captured run first and opens its report automatically without recapturing
 or using the next run's changed settings/selection. Normal draft guards still
 apply to that comparison request. Compare This Run remains available after
@@ -2352,7 +2368,9 @@ Results refreshes on opening and after commands finish using current output
 options. It loads each suite's `bitmaps_test/<run>/report.json`, newest first,
 and shows the latest report for the active suite. Open Report pins its requested
 runs, including on refresh and while switching between their suites. Selecting a
-suite outside that request returns to latest-report browsing. Refresh retains a
+suite outside that request returns to latest-report browsing, and so does leaving
+Results by any route (its tab, Overview, Git, or opening a file): an opened run or scenario is a single review, so returning to
+Results shows every scenario of the latest full-suite reports. Refresh retains a
 selected capture by its unique capture key even when report rows are reordered;
 missing or ambiguous keys fall back within the current filter. Filter
 All/Failed/Passed and search labels or errors. The preview follows the filtered

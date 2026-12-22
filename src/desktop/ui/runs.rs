@@ -45,9 +45,11 @@ pub(super) enum RunEvent {
         root: PathBuf,
         run_id: String,
     },
+    /// Opens exact `(output ID, run ID)` reports, optionally listing one scenario only.
     ReviewSavedResults {
         root: PathBuf,
         targets: Vec<(String, String)>,
+        scenario_id: Option<String>,
     },
 }
 
@@ -417,14 +419,20 @@ impl RunPanel {
         self.can_open_saved_selection() || self.can_open_executed_report()
     }
     fn can_open_executed_report(&self) -> bool {
+        // Compare membership, not order: the selection follows catalog order while
+        // restored activity rebuilds executed suites in output-ID order.
+        let executed: BTreeSet<_> = self.executed_suites.iter().map(|(name, _)| name).collect();
+        let selected = self.selected_names();
         (self.selection.is_empty()
-            || self.selected_names()
-                == self
-                    .executed_suites
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>())
+            || selected.len() == executed.len()
+                && selected.iter().all(|name| executed.contains(name)))
             && self.executed_report_available()
+    }
+    fn opens_executed_test_run(&self) -> bool {
+        self.can_open_executed_report()
+            && self.manager.request.as_ref().is_some_and(|request| {
+                request.command == RunCommand::Test && !request.options.run_id.is_empty()
+            })
     }
     fn executed_report_available(&self) -> bool {
         !self.running()
@@ -442,7 +450,10 @@ impl RunPanel {
         if self.disabled || !self.can_open_report() {
             return;
         }
-        if self.can_open_saved_selection() {
+        // A finished Test must open its own run. Saved suite reports resolve to the latest
+        // full-suite default, which would hide a scenario-scoped run's results behind an
+        // older full run (selecting a scenario also selects its suite name).
+        if !self.opens_executed_test_run() && self.can_open_saved_selection() {
             self.open_saved_reports(self.selected_names(), cx);
             return;
         }
@@ -468,6 +479,7 @@ impl RunPanel {
                         .iter()
                         .map(|(_, id)| (id.clone(), request.options.run_id.clone()))
                         .collect(),
+                    scenario_id: None,
                 });
             } else {
                 cx.emit(RunEvent::ReviewResults {
@@ -3084,6 +3096,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn restored_executed_suites_match_the_selection_in_any_order(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, view) = super::super::tests::editor(cx, directory.path());
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, cx| {
+                    // Catalog order (by file name) differs from output-ID order.
+                    let mut suites = panel.suites.clone();
+                    suites[0].output_id = "zulu".into();
+                    let mut second = suites[0].clone();
+                    second.name = "zz-suite".into();
+                    second.output_id = "alpha".into();
+                    suites.push(second);
+                    panel.update_catalog(suites, None, cx);
+                    panel.select_all(true, cx);
+                    assert_eq!(panel.selected_names(), ["ui-test", "zz-suite"]);
+                    panel.manager.request = Some(RunRequest {
+                        root: directory.path().canonicalize().unwrap(),
+                        command: RunCommand::Test,
+                        options: RunOptions {
+                            suites: vec!["ui-test".into(), "zz-suite".into()],
+                            run_id: "scoped".into(),
+                            ..Default::default()
+                        },
+                    });
+                    // Restored activity rebuilds executed suites in output-ID order.
+                    panel.executed_suites = vec![
+                        ("zz-suite".into(), "alpha".into()),
+                        ("ui-test".into(), "zulu".into()),
+                    ];
+                    panel.manager.outcome = Some(RunOutcome::Completed);
+                    assert!(panel.opens_executed_test_run());
+                    panel.executed_suites.pop();
+                    assert!(
+                        !panel.can_open_executed_report(),
+                        "a missing suite still differs"
+                    );
+                })
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn different_suite_selection_does_not_offer_an_unrelated_previous_report(
         cx: &mut TestAppContext,
     ) {
@@ -3425,6 +3480,12 @@ mod tests {
         })
         .await;
         cx.update_window(handle.into(), |_, window, cx| {
+            // The suite's report action shows while the suite, not a scenario, is selected.
+            view.update(cx, |this, cx| {
+                this.session.selection = crate::desktop::session::Selection::Root;
+                cx.notify();
+            });
+            window.render_frame(cx);
             window.click("suite-open-report", cx);
         })
         .unwrap();
@@ -3436,6 +3497,392 @@ mod tests {
         assert_eq!(requests[0].suite_names, vec!["ui-test"]);
         assert!(requests[0].review_after_run);
         cx.update(|cx| assert!(!view.read(cx).runs.read(cx).running()));
+    }
+
+    #[gpui_kit::test]
+    async fn activity_open_report_opens_the_finished_scoped_test_run_not_the_full_default(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join(".regressify/ui-test");
+        for path in [
+            output.join("bitmaps_reference/home.png"),
+            output.join("bitmaps_test/full-run/home.png"),
+            output.join("bitmaps_test/scoped-run/home.png"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
+        }
+        for run in ["full-run", "scoped-run"] {
+            std::fs::write(
+                output.join("bitmaps_test").join(run).join("report.json"),
+                br#"{"id":"ui-test","tests":[]}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            output.join("runs.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "runs": [
+                    {"id": "full-run", "state": "completed", "fullSuite": true,
+                     "startedAt": 1, "completedAt": 2, "compared": true},
+                    {"id": "scoped-run", "state": "completed", "fullSuite": false,
+                     "startedAt": 3, "completedAt": 4, "compared": true},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (handle, view) = super::super::tests::editor(cx, directory.path());
+        let reviews = Rc::new(RefCell::new(Vec::<Vec<(String, String)>>::new()));
+        let received = reviews.clone();
+        let _subscription = cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                cx.subscribe(&this.runs, move |_, _, event, _| {
+                    if let RunEvent::ReviewSavedResults { targets, .. } = event {
+                        received.borrow_mut().push(targets.clone());
+                    }
+                })
+            })
+        });
+        cx.wait_for(handle.into(), std::time::Duration::from_secs(3), |_, cx| {
+            view.read(cx).runs.read(cx).can_open_saved_suite("ui-test")
+        })
+        .await;
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, cx| {
+                    let scenario = panel.suites[0].scenarios[0].id.clone();
+                    panel.manager.request = Some(RunRequest {
+                        root: directory.path().canonicalize().unwrap(),
+                        command: RunCommand::Test,
+                        options: RunOptions {
+                            run_id: "scoped-run".into(),
+                            suites: vec!["ui-test".into()],
+                            scenarios: vec![crate::cli::args::ScenarioFilter {
+                                suite: "ui-test".into(),
+                                scenario,
+                            }],
+                            ..Default::default()
+                        },
+                    });
+                    panel.executed_suites = vec![("ui-test".into(), "ui-test".into())];
+                    panel.manager.outcome = Some(RunOutcome::Completed);
+                    panel.select_all(true, cx);
+                    // The suite's saved report resolves to the full-suite default.
+                    assert!(panel.can_open_saved_selection());
+                    panel.open_report(cx);
+                })
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *reviews.borrow(),
+            vec![vec![("ui-test".to_string(), "scoped-run".to_string())]]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn editor_scenario_report_follows_the_draft_scenario_after_an_unsaved_reorder(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::desktop::session::Selection;
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join(".regressify/ui-test");
+        let (handle, view) = super::super::tests::editor(cx, directory.path());
+        let saved = cx.update(|cx| {
+            view.read(cx).runs.read(cx).suites[0].scenarios[0]
+                .id
+                .clone()
+        });
+        let run = output.join("bitmaps_test/full-run");
+        for path in [
+            output.join("bitmaps_reference/home.png"),
+            run.join("home.png"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
+        }
+        std::fs::write(
+            run.join(".report-urls.json"),
+            serde_json::to_vec(&serde_json::json!({"version": 1, "captures": {
+                format!("{saved}_desktop__FINAL"): {
+                    "referenceUrl": "https://example.com",
+                    "url": "https://example.com",
+                    "scenarioId": saved,
+                },
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs
+                    .update(cx, |panel, cx| panel.refresh_artifacts(cx))
+            })
+        });
+        cx.wait_for(handle.into(), std::time::Duration::from_secs(3), |_, cx| {
+            let panel = view.read(cx).runs.read(cx);
+            !panel.artifacts.loading && panel.can_open_saved_suite("ui-test")
+        })
+        .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                // An unsaved scenario moved above the saved one shifts draft indexes; the
+                // saved catalog still lists the saved scenario at index 0.
+                this.value["scenarios"].as_array_mut().unwrap().insert(
+                    0,
+                    serde_json::json!({"label": "Unsaved first", "url": "https://example.org"}),
+                );
+                this.main_tab = 0;
+                this.session.selection = Selection::Scenario(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("scenario-open-report").is_none(),
+                "the unsaved scenario has no saved run"
+            );
+            view.update(cx, |this, cx| {
+                this.session.selection = Selection::Scenario(1);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("scenario-open-report").is_some());
+            assert_eq!(
+                view.read(cx)
+                    .scenario_report_target(1, cx)
+                    .map(|target| target.scenario_id),
+                Some(saved.clone())
+            );
+            // While Source checking is stale the selection may not match the draft yet.
+            view.update(cx, |this, cx| this.defer_source_feedback(window, cx));
+            window.render_frame(cx);
+            assert!(view.read(cx).source_feedback.stale());
+            assert!(window.try_find("scenario-open-report").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn editor_scenario_report_opens_its_newest_run_after_other_scenario_runs(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::desktop::session::Selection;
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join(".regressify/ui-test");
+        let (handle, view) = super::super::tests::editor(cx, directory.path());
+        let first = cx.update(|cx| {
+            view.read(cx).runs.read(cx).suites[0].scenarios[0]
+                .id
+                .clone()
+        });
+        // A full run, then scenario A alone (not approved), then another scenario alone.
+        let runs = [
+            ("full-run", true, vec![first.as_str(), "other", "only-full"]),
+            ("scenario-a", false, vec![first.as_str()]),
+            ("scenario-b", false, vec!["other"]),
+        ];
+        for path in [output.join("bitmaps_reference/home.png")]
+            .into_iter()
+            .chain(
+                runs.iter()
+                    .map(|(run, _, _)| output.join("bitmaps_test").join(run).join("home.png")),
+            )
+        {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
+        }
+        for (run, _, scenarios) in &runs {
+            let captures: serde_json::Map<_, _> = scenarios
+                .iter()
+                .map(|id| {
+                    (
+                        format!("{id}_desktop__FINAL"),
+                        serde_json::json!({
+                            "referenceUrl": "https://example.com",
+                            "url": "https://example.com",
+                            "scenarioId": id,
+                        }),
+                    )
+                })
+                .collect();
+            std::fs::write(
+                output
+                    .join("bitmaps_test")
+                    .join(run)
+                    .join(".report-urls.json"),
+                serde_json::to_vec(&serde_json::json!({"version": 1, "captures": captures}))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            output.join("runs.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "runs": runs.iter().enumerate().map(|(index, (id, full, _))| serde_json::json!({
+                    "id": id, "state": "completed", "fullSuite": full,
+                    "startedAt": index * 10 + 1, "completedAt": index * 10 + 2,
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let reviews = Rc::new(RefCell::new(Vec::<((String, String), String)>::new()));
+        let received = reviews.clone();
+        let _subscription = cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                cx.subscribe(&this.runs, move |_, _, event, _| {
+                    if let RunEvent::ReviewSavedResults {
+                        targets,
+                        scenario_id: Some(scenario_id),
+                        ..
+                    } = event
+                    {
+                        received
+                            .borrow_mut()
+                            .push((targets[0].clone(), scenario_id.clone()));
+                    }
+                })
+            })
+        });
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs
+                    .update(cx, |panel, cx| panel.refresh_artifacts(cx))
+            })
+        });
+        cx.wait_for(handle.into(), std::time::Duration::from_secs(3), |_, cx| {
+            let panel = view.read(cx).runs.read(cx);
+            !panel.artifacts.loading && panel.can_open_saved_suite("ui-test")
+        })
+        .await;
+        cx.update(|cx| {
+            let panel = view.read(cx).runs.read(cx);
+            assert_eq!(
+                panel.scenario_run("ui-test", &first).unwrap().run_id,
+                "scenario-a"
+            );
+            assert_eq!(
+                panel.scenario_run("ui-test", "other").unwrap().run_id,
+                "scenario-b"
+            );
+            // A scenario never run alone comes from the full-suite run.
+            assert_eq!(
+                panel.scenario_run("ui-test", "only-full").unwrap().run_id,
+                "full-run"
+            );
+            assert!(panel.scenario_run("ui-test", "never-captured").is_none());
+        });
+        // A Run name targets Approve/Compare; the newest result still wins here.
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, _| {
+                    panel.options["runId"] = serde_json::json!("full-run");
+                    assert_eq!(
+                        panel.scenario_run("ui-test", &first).unwrap().run_id,
+                        "scenario-a"
+                    );
+                    panel.options["runId"] = serde_json::json!("");
+                })
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.main_tab = 0;
+                this.session.selection = Selection::Root;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("suite-open-report").is_some());
+            assert!(window.try_find("scenario-open-report").is_none());
+            view.update(cx, |this, cx| {
+                this.main_tab = 0;
+                this.session.selection = Selection::Scenario(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("suite-open-report").is_none());
+            assert_eq!(
+                window.find("scenario-open-report").label(),
+                Some("Open Scenario Report")
+            );
+            window.click("scenario-open-report", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            *reviews.borrow(),
+            vec![(
+                ("ui-test".to_string(), "scenario-a".to_string()),
+                first.clone()
+            )]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn legacy_run_without_scenario_metadata_opens_unfiltered(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join(".regressify/ui-test");
+        // An untracked legacy run without `.report-urls.json`: its captures carry no
+        // scenario IDs, so a scenario filter would hide all of them.
+        for path in [
+            output.join("bitmaps_reference/home.png"),
+            output.join("bitmaps_test/legacy-run/home.png"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            lodepng::encode32_file(path, &[255_u8; 4], 1, 1).unwrap();
+        }
+        // A URL manifest written before `scenarioId` existed is legacy metadata too.
+        std::fs::write(
+            output.join("bitmaps_test/legacy-run/.report-urls.json"),
+            r#"{"version":1,"captures":{"home__FINAL":{"referenceUrl":"https://example.com","url":"https://example.com"}}}"#,
+        )
+        .unwrap();
+        let (handle, view) = super::super::tests::editor(cx, directory.path());
+        let reviews = Rc::new(RefCell::new(Vec::new()));
+        let received = reviews.clone();
+        let _subscription = cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                cx.subscribe(&this.runs, move |_, _, event, _| {
+                    if let RunEvent::ReviewSavedResults {
+                        targets,
+                        scenario_id,
+                        ..
+                    } = event
+                    {
+                        received
+                            .borrow_mut()
+                            .push((targets.clone(), scenario_id.clone()));
+                    }
+                })
+            })
+        });
+        cx.wait_for(handle.into(), std::time::Duration::from_secs(3), |_, cx| {
+            view.read(cx).runs.read(cx).can_open_saved_suite("ui-test")
+        })
+        .await;
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.runs.update(cx, |panel, cx| {
+                    let scenario = panel.suites[0].scenarios[0].id.clone();
+                    let run = panel.scenario_run("ui-test", &scenario).unwrap();
+                    assert_eq!(run.run_id, "legacy-run");
+                    assert!(run.scenario_ids.is_none());
+                    panel.open_scenario_report("ui-test", &scenario, cx);
+                })
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *reviews.borrow(),
+            vec![(
+                vec![("ui-test".to_string(), "legacy-run".to_string())],
+                None
+            )]
+        );
     }
 
     #[gpui_kit::test]

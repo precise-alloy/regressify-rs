@@ -233,6 +233,61 @@ are historical evidence, not open implementation tasks.
 - Not covered by the comparison: the blog post layout (no posts exist yet) and
   the image viewer while open. Both were converted rule by rule.
 
+## Scenario-Scoped Run Approval (2026-12-18)
+
+- Resolved: after a scenario-only Test, Activity Open Report showed the older
+  full-suite report because selecting a scenario also selects its suite, which
+  routed to the saved default. It now opens the executed run. Approving there
+  merges approved captures into the latest full-suite run and recalculates its
+  report (`scoped_` tests and `activity_open_report_opens_the_finished_scoped`).
+- Resolved: a scenario-only run became unreachable after a later run of another
+  scenario. Editor Open Scenario Report now opens the newest run that captured
+  the selected scenario and lists only that scenario; leaving the Results tab
+  returns to the full-suite reports (`editor_scenario_report_opens`,
+  `scenario_report_shows_one_scenario_until_results_is_left`).
+- Resolved (PR review): Open Scenario Report looked up the saved catalog by the
+  draft's selection index, so an unsaved reorder opened another scenario's run.
+  It now derives the selected draft scenario's stable ID and hides while Source
+  checking is stale
+  (`editor_scenario_report_follows_the_draft_scenario_after_an_unsaved_reorder`).
+  The merge also validates the full-suite report's rows, its capture/manifest
+  inventory, and its threshold manifests before writing (`scoped_approval_rejects_`).
+  URL-only manifests from before `scenarioId` count as legacy metadata, so those
+  runs open unfiltered (`run_scenario_ids_treat_url_only_manifests_as_legacy`).
+  The merge refuses linked suite, run, and `html_report` directories before
+  writing, as viewport approval does (`scoped_cli_approval_refuses_a_linked_html_report_before_merging`).
+- Resolved (second PR review): the merge now records the full run's displaced capture
+  journal in `pendingLogs` before replacing its link, and cleanup attributes copied
+  links to their source run via `.merged-captures.json`
+  (`cleanup_removes_journals_displaced_or_copied_by_a_scoped_merge`). It also checks
+  full-run row thresholds, scoped rows' scenario IDs, the uncompared run's inventory,
+  and complete-report coverage before writing, and recompares with the bounded
+  default worker count. Restored Activity matches executed suites by membership,
+  Results no longer rebuilds a scenario scope from the previous catalog while
+  loading, and Open Scenario Report ignores Run name.
+- Open (pre-existing): approval, test captures, and the scoped merge write artifacts
+  under the shared artifact lease that snapshot/deploy readers also take, so a
+  concurrent reader in another process can combine an old report with new captures.
+  Desktop runs one command at a time; fixing it means an exclusive lease or staged
+  atomic replacement for the whole approval flow.
+- Open (pre-existing): CLI `compare` and the comparison inside `test`
+  (`StagedSuiteComparison`) write `html_report/config.js` without refusing a
+  linked `html_report`; only on-demand report generation and approvals check it.
+- Declined (PR review, rare): CLI approval of a `--skip-compare` scoped run keeps
+  the full report's previous pair metadata for merged captures; a run compared
+  for only some captured scenarios can show an empty scenario-filtered list.
+- Open: after a scenario-only Test, Results still follows the full-suite default
+  until Open Report is used, as documented for capture completion.
+- Open: Overview's Open Report always opens the suite report. Checked scenarios
+  can come from different scoped runs, so it has no single run to open.
+- Open: when a capture is not merged (no older full run, a key the full run lacks,
+  or a newer scoped source), its reference is still promoted but the full-suite
+  report is not recalculated, so that capture's status there can be stale until
+  the next comparison. Approval never recalculated other runs' reports.
+- Open: the merge is not crash-atomic. Images and manifests are replaced before
+  the full-suite report is recalculated; an interruption between them leaves that
+  report stale until it is compared again.
+
 ## Desktop Capture Results Refresh (2026-11-11)
 
 - Resolved: after a successful Test or Reference, Results could retain a pinned

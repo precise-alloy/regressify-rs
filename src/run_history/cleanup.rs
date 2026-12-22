@@ -271,6 +271,36 @@ fn plan_locked(root: &Path, suites: &[String], keep_runs: usize) -> Result<Clean
     Ok(plan)
 }
 
+/// Journals of captures a scoped-run approval copied into `run_dir`, mapped to the run that
+/// recorded them. Ownership checks then accept the copied links, and pending entries stay
+/// valid after both runs are gone.
+fn merged_link_owners(root: &Path, run_dir: &Path) -> Result<BTreeMap<OperationId, String>> {
+    let mut owners = BTreeMap::new();
+    if !run_dir.try_exists()? {
+        return Ok(owners);
+    }
+    for (key, source) in crate::compare::report_gen::merged_capture_sources(run_dir)? {
+        // Keys come from a run-local manifest; accept only plain file names.
+        let mut components = Path::new(&key).components();
+        ensure!(
+            matches!(components.next(), Some(std::path::Component::Normal(_)))
+                && components.next().is_none(),
+            "Invalid merged capture key"
+        );
+        crate::cli::args::run_id_parser(&source).map_err(anyhow::Error::msg)?;
+        let link = run_dir.join(format!("{key}.log.json"));
+        if !link.try_exists()? {
+            continue;
+        }
+        let log: crate::test::capture::CaptureLog =
+            crate::diagnostics::journal::read_json(&link, root, 64 * 1024)?;
+        if let Some(archive) = log.archive {
+            owners.insert(archive.operation_id, source);
+        }
+    }
+    Ok(owners)
+}
+
 fn linked_operations(
     root: &Path,
     directory: &Path,
@@ -362,13 +392,23 @@ fn plan_logs(plan: &mut CleanupPlan) -> Result<()> {
                 .join(&suite.id)
                 .join("bitmaps_test")
                 .join(run_id);
+            let owners = merged_link_owners(&plan.output, &directory).unwrap_or_else(|error| {
+                plan.warnings.push(format!(
+                    "Merged capture links in '{}/{}' could not be attributed: {error:#}",
+                    suite.id, run_id
+                ));
+                BTreeMap::new()
+            });
             match linked_operations(&plan.output, &directory, &[]) {
-                Ok(operations) => {
-                    candidates.extend(operations.into_iter().map(|operation_id| PendingLog {
-                        run_id: run_id.clone(),
+                Ok(operations) => candidates.extend(operations.into_iter().map(|operation_id| {
+                    PendingLog {
+                        run_id: owners
+                            .get(&operation_id)
+                            .cloned()
+                            .unwrap_or_else(|| run_id.clone()),
                         operation_id,
-                    }))
-                }
+                    }
+                })),
                 Err(error) => plan.warnings.push(format!(
                     "Some diagnostic links in '{}/{}' could not be read: {error:#}",
                     suite.id, run_id
@@ -676,6 +716,94 @@ mod tests {
         execute(&preview(temp.path(), &["shop".into()], 1).unwrap()).unwrap();
         assert!(!promoted_log.exists());
         assert!(full_log.is_dir());
+    }
+
+    #[test]
+    fn cleanup_removes_journals_displaced_or_copied_by_a_scoped_merge() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        run(&root, "shop", "full", true, RunState::Completed);
+        let full_log = log(&root, "full");
+        run(&root, "shop", "scoped", false, RunState::Completed);
+        let scoped_log = log(&root, "scoped");
+        // What approving the scoped capture does to the full run: defer the displaced
+        // journal, copy the scoped link over, and record the merged capture's source.
+        let full = root.join("shop/bitmaps_test/full");
+        let full_metadata: crate::diagnostics::journal::OperationMetadata =
+            serde_json::from_slice(&fs::read(full_log.join("operation.json")).unwrap()).unwrap();
+        crate::run_history::defer_log_cleanup(
+            &root.join("shop"),
+            [("full".to_string(), full_metadata.operation_id)],
+        )
+        .unwrap();
+        fs::copy(
+            root.join("shop/bitmaps_test/scoped/capture.log.json"),
+            full.join("capture.log.json"),
+        )
+        .unwrap();
+        fs::write(
+            full.join(".merged-captures.json"),
+            r#"{"version":1,"captures":{"capture":{"runId":"scoped","completedAt":1}}}"#,
+        )
+        .unwrap();
+        run(&root, "shop", "newer", true, RunState::Completed);
+        let newer_log = log(&root, "newer");
+
+        let plan = preview(&root, &["shop".into()], 1).unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        execute(&plan).unwrap();
+
+        assert!(!full_log.exists(), "the displaced journal is removed");
+        assert!(
+            !scoped_log.exists(),
+            "the copied link is attributed to its own run"
+        );
+        assert!(newer_log.is_dir());
+        assert!(
+            read_registry(&root.join("shop"))
+                .unwrap()
+                .unwrap()
+                .pending_logs
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_journals_when_merged_capture_sources_are_invalid() {
+        for manifest in [
+            r#"{"version":1,"captures":{"../capture":{"runId":"scoped","completedAt":1}}}"#,
+            r#"{"version":1,"captures":{"nested/capture":{"runId":"scoped","completedAt":1}}}"#,
+            r#"{"version":1,"captures":{"capture":{"runId":"../scoped","completedAt":1}}}"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            run(&root, "shop", "scoped", false, RunState::Completed);
+            let scoped_log = log(&root, "scoped");
+            run(&root, "shop", "full", true, RunState::Completed);
+            let full = root.join("shop/bitmaps_test/full");
+            fs::copy(
+                root.join("shop/bitmaps_test/scoped/capture.log.json"),
+                full.join("capture.log.json"),
+            )
+            .unwrap();
+            fs::remove_dir_all(root.join("shop/bitmaps_test/scoped")).unwrap();
+            fs::write(full.join(".merged-captures.json"), manifest).unwrap();
+            run(&root, "shop", "newer", true, RunState::Completed);
+
+            let plan = preview(&root, &["shop".into()], 1).unwrap();
+
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|warning| warning.contains("could not be attributed")),
+                "{manifest}: {:?}",
+                plan.warnings
+            );
+            execute(&plan).unwrap();
+            // Unattributed, the copied link fails the ownership check, so its journal is
+            // kept pending rather than deleted on untrusted metadata.
+            assert!(scoped_log.is_dir(), "{manifest}");
+        }
     }
 
     #[test]

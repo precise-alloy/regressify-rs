@@ -4,16 +4,18 @@ description: Compare captures with references, inspect capture details, approve 
 sidebar:
   label: Review results
   order: 6
-lastUpdated: 2026-10-27
+lastUpdated: 2026-12-21
 ---
 
 :::tip
 On macOS, use `Cmd` where this page says `Ctrl`, except `Ctrl+Space`. Click any screenshot to view it full screen.
 :::
 
-**Open Report** in Runs opens the report, comparing first if needed. **Results** (`Ctrl+3`) shows each suite's latest
-completed full-suite run. Partial, stopped, or failed runs don't replace it; open those right after the run or by
-**Run name**.
+**Open Report** in Runs opens the report of the run that just finished, comparing first if needed. **Results**
+(`Ctrl+3`) shows each suite's latest completed full-suite run. Partial, stopped, or failed runs don't replace it; open
+those right after the run, by **Run name**, or with **Open Scenario Report** on a selected scenario in the editor, which
+lists only that scenario. Click **Show all scenarios** to see the rest of the run. Leaving Results ends that review, so
+returning shows the full-suite reports again.
 
 1. Filter with **Failed** ①, **All**, or **Passed**.
 1. Pick a capture ②.
@@ -68,6 +70,10 @@ is never saved as a reference; existing references stay.
 
 Only the viewport shown is approved. Failed captures can't be approved. Use [**Approve Results**](/docs/desktop-app/running-tests/) in Runs for a whole
 run.
+
+Approving in a run of only some scenarios also updates the suite's full-suite report: the approved captures replace
+the same captures there, so the suite report shows the whole suite with the updated scenario. To report a failure
+instead, share the failed run's report; approving would make the failure the new reference.
 
 ## Clean up old test runs
 
