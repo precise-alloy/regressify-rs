@@ -1742,7 +1742,9 @@ starting with the scenario. Reset to inherit, use `[]` to clear inherited rules,
 or use `disabled: true` on a matching rule to disable just that rule. The
 resolved text omits these rules to keep header values private. Source and
 Fields reject duplicate YAML and JSON keys, including repeated headers and
-destinations. Correct the draft in place; the last value does not win.
+destinations. Source reports syntax errors such as a missing JSON colon
+separately from duplicate keys. Correct the draft in place; the last value
+does not win.
 
 ### Source and Save Safety
 

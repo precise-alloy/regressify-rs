@@ -65,15 +65,20 @@ impl Format {
             source.len() <= MAX_DOCUMENT_BYTES,
             "Document exceeds the 4 MiB editing limit"
         );
+        // Override redaction can mask syntax errors. On failure only, recover
+        // the parser's reason and location without reading duplicate keys.
         match self {
             Self::Json => serde_json::from_str::<UniqueJsonValue>(source)
                 .map(|value| value.0)
+                .map_err(|error| {
+                    serde_json::from_str::<serde::de::IgnoredAny>(source)
+                        .err()
+                        .unwrap_or(error)
+                })
                 .context("Invalid JSON"),
             Self::Yaml => serde_yaml::from_str::<UniqueJsonValue>(source)
                 .map(|value| value.0)
                 .map_err(|error| {
-                    // Redaction inside requestOverrides also masks YAML syntax
-                    // locations. Recover those without deserializing any keys.
                     serde_yaml::from_str::<serde::de::IgnoredAny>(source)
                         .err()
                         .unwrap_or(error)

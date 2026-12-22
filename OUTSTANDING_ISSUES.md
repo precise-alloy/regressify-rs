@@ -5,6 +5,8 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [JSON Source](src/desktop/document.rs) now distinguishes syntax
+  errors inside request overrides from redacted duplicate-key diagnostics.
 - Resolved: [tab confirmation](src/test/tabs.rs) could miss popup handler loss
   just after a checkpoint or during a target lookup. The selected popup now
   fails immediately; the opener waits for confirmed cleanup with Basic Auth alone.
