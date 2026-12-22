@@ -809,8 +809,9 @@ frames, and popup pages. A stylesheet's font files are separate requests:
 add matching rules if they also need a header. If Chromium cannot enable
 interception on an owned popup or frame, the scenario fails even if you
 never switch to it. Before accepting a screenshot, Regressify waits for
-pending override setup and request handling within `elementTimeout` and the
-overall scenario deadline. It does not wait for the site to become idle.
+pending override setup and request handling, including replacement frame
+sessions, within `elementTimeout` and the overall scenario deadline. It does
+not wait for the site to become idle.
 A failed or timed-out check marks that capture failed and leaves its reference
 untouched. Earlier successful checkpoints remain valid. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.
@@ -823,6 +824,9 @@ request, the first match wins in **scenario, suite, workspace** order, top
 to bottom within each list. There is no chaining. A redirect is a new request
 and its URL is matched separately. An explicit `Referer` is cleared on the
 next hop unless that hop has its own rule setting it.
+
+Each list entry must be an object, not a URL string. Invalid entries are
+reported by position without printing the rejected value.
 
 - A more specific rule with the same matcher replaces the entire inherited
   rule, not just individual headers. Other rules remain active.
