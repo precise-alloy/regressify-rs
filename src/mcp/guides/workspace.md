@@ -262,7 +262,9 @@ flags or flags without regex fail. Do not assume JavaScript-only regex features
 such as look-around or backreferences work. Write capture groups as `${1}` when
 a letter, digit, or underscore follows, because `$1a` names a group `1a`.
 Profile items may also be `{script: "common/..."}` transformations that read
-the suite JSON from `stdin` and write the updated suite JSON to `stdout`.
+the suite JSON from `stdin` and write one updated suite object to `stdout`.
+Use unique JSON keys at every level, including request headers. Duplicate
+keys fail the run; script output is not shown in errors.
 `--replacement-profile` overrides `REPLACEMENT_PROFILE`, which overrides suite
 `replacementProfile`; otherwise the `default` profile applies when present. An
 explicitly selected profile, or its file, must exist; an absent implicit

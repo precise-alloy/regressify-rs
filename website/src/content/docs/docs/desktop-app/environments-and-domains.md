@@ -30,7 +30,8 @@ Use `find` with a placeholder such as `{STORE}` so both commands get their own a
 with reference URLs; only tests change them.
 
 A profile item can also be a `script` in `common/` that rewrites the whole suite, for changes a find and replace can't
-make. Scripts run with your permissions, so review them like code.
+make. Return a single JSON object with unique keys, including inside `headers`.
+Scripts run with your permissions, so review them like code.
 
 ## Set up a profile
 

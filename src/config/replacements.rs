@@ -669,8 +669,11 @@ pub fn run_profile_script_with_limits(
         );
     };
 
-    let transformed: Value = serde_json::from_slice(&stdout)
-        .with_context(|| format!("{describe} did not output valid JSON on stdout"))?;
+    // Duplicate names must not silently replace a destination or header. Do
+    // not chain the parser error: even the rejected key can be private.
+    let UniqueJsonValue(transformed) = serde_json::from_slice(&stdout).map_err(|_| {
+        anyhow!("{describe} did not output valid JSON with unique fields on stdout")
+    })?;
     if !transformed.is_object() {
         anyhow::bail!("{describe} must return a JSON object on stdout");
     }
@@ -1458,6 +1461,35 @@ $obj | ConvertTo-Json -Depth 10 -Compress
             format!("{err:#}").contains("did not output valid JSON"),
             "{err:#}"
         );
+
+        for duplicate in [
+            r#"{"requestOverrides":[{"from":"https://example.com","to":"https://example.com/private-sentinel","to":"https://example.com/other"}]}"#,
+            r#"{"scenarios":[{"requestOverrides":[{"headers":{"private-sentinel":"one","private-sentinel":"two"}}]}]}"#,
+            r#"{"private-sentinel":1,"private-sentinel":2}"#,
+        ] {
+            // Emit raw JSON rather than an object literal that already lost the first key.
+            std::fs::write(
+                common.join("duplicate.js"),
+                format!("process.stdout.write('{duplicate}');\n"),
+            )
+            .unwrap();
+            let original = suite.clone();
+            let err = apply_profile_items_to_suite_value(
+                workspace.path(),
+                &[ReplacementProfileItem::Script(ScriptReplacement {
+                    script: "common/duplicate.js".into(),
+                })],
+                &mut suite,
+                ReplacementMode::Test,
+                "broken",
+                "basic",
+            )
+            .expect_err("duplicate script output must be rejected");
+            let message = format!("{err:#}");
+            assert!(!message.contains("private-sentinel"));
+            assert!(message.contains("did not output valid JSON"), "{message}");
+            assert_eq!(suite, original);
+        }
 
         let err = apply_profile_items_to_suite_value(
             workspace.path(),
