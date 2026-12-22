@@ -459,6 +459,9 @@ automatic `FINAL` screenshot, including a singular scenario `selector` capture.
 This is evaluated per viewport after action filtering. Explicit scenario
 `selectors` still run. Saves inherited through `needs` do not suppress the
 consuming scenario's final capture.
+When a `save` replaces `FINAL`, it stays pending through the closing hooks
+and browser checks. A failure there prevents that image from replacing a
+reference. Earlier successful saves remain eligible for approval.
 
 Each checkpoint uses the same resolved `delay`, animation freezing, and bounded
 font/image/layout settling as the final capture. This does not repeat lazy-load

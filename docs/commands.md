@@ -833,7 +833,8 @@ replacement listener must be ready within that same deadline. Regressify
 does not wait for HTTP responses or for the site to become idle. Use an
 explicit `wait` for visible content that depends on a response.
 A failed or timed-out check marks that capture failed and leaves its reference
-untouched. Earlier successful checkpoints remain valid. Rules do not edit responses,
+untouched. A `save` that replaces `FINAL` is confirmed only after the closing
+hooks and browser checks. Earlier successful checkpoints remain valid. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.
 When a capture has active request overrides, Regressify disables Chromium's
 back/forward cache. History navigation loads the document again so its frames

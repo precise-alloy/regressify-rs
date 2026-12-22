@@ -19,7 +19,8 @@ description: 'Use when changing or reviewing regressify ref, baseline capture, r
    never delete good baselines first or promote error placeholders/sidecars.
    The pending error marker must precede the PNG and survive interruption until
    its post-capture check succeeds. On error, replace the pending target even if
-   it exists, preserving confirmed saves and selectors.
+   it exists, preserving confirmed saves and selectors. A `save` replacing
+   `FINAL` is not confirmed until the closing hooks and interception checkpoint succeed.
 1. `promote_reference_captures` copies each PNG atomically, then rewrites its
    `.log.json` through `promote_capture_log`, carrying the capture's archive
    reference and recorded image simplification setting. The link binds to the

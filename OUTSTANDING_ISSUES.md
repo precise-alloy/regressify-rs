@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [terminal saves](src/test/test_scenario.rs) could be promoted
+  before a closing hook triggered an interception failure. The final
+  checkpoint now runs before confirmation without delaying earlier saves.
 - Resolved: [queued Fetch commands](src/test/cdp.rs) could resume a request
   or answer an authentication challenge after timing out. The connection now
   checks expiry before submission; both pause IDs remain usable in Chromium.
