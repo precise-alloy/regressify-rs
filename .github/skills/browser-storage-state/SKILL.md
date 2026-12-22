@@ -19,7 +19,7 @@ description: 'Use when changing persist/restore, cookies, origin-scoped localSto
 1. Close an owned popup after failed Fetch setup or listener loss, including Basic Auth alone. Queue handler exit and first overflow on the target tracker even without session detachment. Confirm target absence before accepting captures. Ignore unrelated sessions and preserve frame replacement. Without overrides, drain and recheck only the selected tab's Fetch queue, not healthy background traffic.
 1. A checkpoint covers a fixed backlog. Check queued popup loss and in-progress cleanup under the same tab-state lock before confirming a capture. Never remove the listener and then await target lookup without publishing its cleanup state.
 1. Keep each Basic Auth popup's failure latch alive by target through detach and destruction. A rejected continuation can arrive before or after listener removal; check the selected target only. Verify both continuation commands with `child_continuation_errors_survive_popup_removal`.
-1. Use the same selected-tab rule for original listener errors during actions, queue draining and confirmation. Keep the original CDP registration alive after its listener stops: original session loss and override failures remain capture-wide.
+1. Use the same selected-tab rule for original listener errors during actions, queue draining and confirmation. Recheck the opener after `switchTab` and `closeTab` update selection, before applying ready hooks. Keep the original CDP registration alive after its listener stops: original session loss and override failures remain capture-wide.
 1. Treat state, cookies, and Basic Auth as secrets. Never log their contents or place real account data in fixtures, reports, examples, or completion help.
 
 ## Checks

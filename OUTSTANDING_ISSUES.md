@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [tab actions](src/test/test_scenario.rs) could run hooks on a
+  failed Basic Auth opener or hide its failure by immediately switching
+  away. Both switch and close now check the destination before hooks.
 - Resolved: a late success or cancellation could retire an expired Fetch
   command before the next timeout check. [CDP](src/test/cdp.rs) now records
   expiry before releasing the pending entry on both reply and pruning.

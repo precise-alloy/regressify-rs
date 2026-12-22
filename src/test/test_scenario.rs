@@ -435,52 +435,37 @@ impl ScenarioPage<'_> {
         }
         // A popup can close itself. Handle switching before touching the old
         // document so returning to a surviving tab does not depend on that page.
-        if let TestAction::SwitchTab(selection) = action {
-            self.runtime.ensure_no_pending_dialog()?;
+        if matches!(action, TestAction::SwitchTab(_) | TestAction::CloseTab(_)) {
             use crate::diagnostics::{record::Stage, runtime as diagnostics};
             let fields = super::test_action::action_diagnostic_fields(
                 action,
                 diagnostics::next_action_index(),
             );
-            let tabs = self
-                .tabs
-                .as_mut()
-                .ok_or_else(|| anyhow!("Tab tracking was not initialized"))?;
-            let (page, runtime, first_visit) = diagnostics::action_scope(
-                fields.clone(),
-                diagnostics::stage(
-                    Stage::ActionsFrames,
-                    fields,
-                    tabs.switch(browser, selection, ctx.url_replacements),
-                ),
-            )
-            .await?;
-            self.page = page;
-            self.runtime = runtime;
-            hooks.apply(&self.page).await?;
-            if first_visit {
-                prepare_page_for_actions(&self.page, &self.runtime, ctx.resolved, ctx.log_prefix)
-                    .await?;
-            }
-            return Ok(());
-        }
-        if let TestAction::CloseTab(close) = action {
-            use crate::diagnostics::{record::Stage, runtime as diagnostics};
-            let fields = super::test_action::action_diagnostic_fields(
-                action,
-                diagnostics::next_action_index(),
-            );
-            let tabs = self
-                .tabs
-                .as_mut()
-                .ok_or_else(|| anyhow!("Tab tracking was not initialized"))?;
             let switched = diagnostics::action_scope(
                 fields.clone(),
-                diagnostics::stage(
-                    Stage::ActionsFrames,
-                    fields,
-                    tabs.close(browser, &self.runtime, action, close),
-                ),
+                diagnostics::stage(Stage::ActionsFrames, fields, async {
+                    let tabs = self
+                        .tabs
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("Tab tracking was not initialized"))?;
+                    let selected = match action {
+                        TestAction::SwitchTab(selection) => {
+                            self.runtime.ensure_no_pending_dialog()?;
+                            Some(
+                                tabs.switch(browser, selection, ctx.url_replacements)
+                                    .await?,
+                            )
+                        }
+                        TestAction::CloseTab(close) => {
+                            tabs.close(browser, &self.runtime, action, close).await?
+                        }
+                        _ => unreachable!("only tab actions are dispatched here"),
+                    };
+                    // Tabs checks its child listeners. The scenario owns the
+                    // opener and must reject its failure before running hooks.
+                    self.check_original()?;
+                    Ok(selected)
+                }),
             )
             .await?;
             if let Some((page, runtime, first_visit)) = switched {
@@ -1655,10 +1640,21 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("auth-opener", Default::default()).await?;
         let result: Result<()> = async {
-            for (method, path, overrides, detach) in [
-                ("Fetch.continueRequest", "/held", false, false),
-                ("Fetch.continueWithAuth", "/auth", false, true),
-                ("Fetch.continueRequest", "/held", true, false),
+            for (method, path, overrides, return_action) in [
+                (
+                    "Fetch.continueRequest",
+                    "/held",
+                    false,
+                    Some(json!({"switchTab":"original"})),
+                ),
+                (
+                    "Fetch.continueRequest",
+                    "/held",
+                    false,
+                    Some(json!({"closeTab":"current"})),
+                ),
+                ("Fetch.continueWithAuth", "/auth", false, None),
+                ("Fetch.continueRequest", "/held", true, None),
             ] {
                 let page = browser.new_page(site.origin.as_str()).await?;
                 let runtime = Runtime::new(&browser, &page).await?;
@@ -1739,7 +1735,49 @@ mod tests {
                 anyhow::ensure!(active.pending.is_some() == overrides);
                 if !overrides {
                     *active.pending = Some(pending_fixture(temp.path(), ScreenshotType::Final)?);
-                    if detach {
+                    if let Some(return_action) = return_action {
+                        let scenario = TestScenario::default();
+                        let suite = TestSuite::default();
+                        let resolved = ResolvedConfig::default();
+                        let ctx = CaptureContext {
+                            is_reference: false,
+                            test_suite: &suite,
+                            scenario: &scenario,
+                            all_scenarios: &[],
+                            resolved: &resolved,
+                            url: &site.origin,
+                            url_replacements: &[],
+                            viewport: None,
+                            log_prefix: "auth-opener",
+                        };
+                        let common = temp.path().join("common");
+                        std::fs::create_dir(&common)?;
+                        std::fs::write(
+                            common.join("_on-ready.js"),
+                            "window.openerHookRan = true;",
+                        )?;
+                        let hooks = super::super::hooks::DocumentHooks::load(
+                            temp.path(),
+                            &scenario,
+                            &resolved,
+                        )?;
+                        let action = serde_json::from_value(return_action.clone())?;
+                        let returned = active.exec(&browser, ctx, &hooks, &action).await;
+                        let hook_ran: bool = page
+                            .evaluate("window.openerHookRan === true")
+                            .await?
+                            .into_value()?;
+                        anyhow::ensure!(
+                            !hook_ran,
+                            "{return_action} ran a hook on the failed opener"
+                        );
+                        anyhow::ensure!(
+                            returned.is_err_and(|error| error
+                                .to_string()
+                                .contains("Cannot continue browser request")),
+                            "{return_action} did not surface the opener failure"
+                        );
+                    } else {
                         let session = &active.interception.as_ref().unwrap().session;
                         client
                             .call(
@@ -1748,19 +1786,10 @@ mod tests {
                                 json!({"sessionId":session.as_ref()}),
                             )
                             .await?;
-                    } else {
-                        let (opener, runtime, _) = active
-                            .tabs
-                            .as_mut()
-                            .unwrap()
-                            .switch(&browser, &action(TabTarget::Original), &[])
-                            .await?;
-                        active.page = opener;
-                        active.runtime = runtime;
                     }
                     anyhow::ensure!(
                         active.confirm_capture().await.is_err(),
-                        "lost opener failure; detached={detach}"
+                        "lost opener failure"
                     );
                     anyhow::ensure!(
                         active.check_interception().await.is_err() && active.pending.is_some()

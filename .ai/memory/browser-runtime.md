@@ -94,7 +94,7 @@ Verified: 2026-12-22
 - [Tab selection](../../src/test/tabs.rs) is explicit: `new` selects an unvisited
   direct popup of the active page (including iframe openers and `noopener`),
   `previous` steps through selection history, and `original` selects the initial
-  page. URL filters share wait matching/replacements; multiple matches fail.
+  page. [Tab actions](../../src/test/test_scenario.rs) recheck opener health before hooks, including returns via `closeTab`. URL filters share wait matching/replacements; multiple matches fail.
 - Confirm `Fetch.enable` before resuming a popup. Batch Page and Network with
   resume; only the popup main frame with a matching Network ID may proceed
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
