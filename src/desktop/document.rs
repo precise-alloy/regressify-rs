@@ -69,7 +69,16 @@ impl Format {
             Self::Json => serde_json::from_str::<UniqueJsonValue>(source)
                 .map(|value| value.0)
                 .context("Invalid JSON"),
-            Self::Yaml => serde_yaml::from_str(source).context("Invalid YAML"),
+            Self::Yaml => serde_yaml::from_str::<UniqueJsonValue>(source)
+                .map(|value| value.0)
+                .map_err(|error| {
+                    // Redaction inside requestOverrides also masks YAML syntax
+                    // locations. Recover those without deserializing any keys.
+                    serde_yaml::from_str::<serde::de::IgnoredAny>(source)
+                        .err()
+                        .unwrap_or(error)
+                })
+                .context("Invalid YAML"),
             Self::Text => {
                 ensure!(is_text(source), "Binary content cannot be edited as text");
                 Ok(Value::String(source.to_string()))
@@ -1075,6 +1084,41 @@ mod tests {
             );
             assert_eq!(document.source(), source);
             assert!(!document.can_undo());
+        }
+    }
+
+    #[test]
+    fn source_validation_duplicate_yaml_overrides_keep_the_draft_intact() {
+        for duplicate in [
+            "    to: https://example.test/first\n    to: https://example.test/second",
+            "    headers:\n      X-Sentinel: first\n      'X-Sentinel': second",
+        ] {
+            let source =
+                format!("requestOverrides:\n  - from: https://example.test/\n{duplicate}\n");
+            let mut document =
+                Document::new(DocumentKind::Workspace, Format::Yaml, "{}\n".into()).unwrap();
+            document.set_source(source.clone()).unwrap();
+            let error = format!("{:#}", document.validate().unwrap_err());
+            assert!(
+                error.contains("duplicate field in requestOverrides"),
+                "{error}"
+            );
+            for private in ["X-Sentinel", "first", "second"] {
+                assert!(!error.contains(private));
+            }
+            assert!(
+                document
+                    .apply(Edit::Set {
+                        parent: String::new(),
+                        key: "debug".into(),
+                        value: Some(json!(true)),
+                    })
+                    .is_err()
+            );
+            assert_eq!(document.source(), source);
+            document.undo();
+            assert_eq!(document.source(), "{}\n");
+            document.validate().unwrap();
         }
     }
 

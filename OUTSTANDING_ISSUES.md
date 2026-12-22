@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [YAML Source](src/desktop/document.rs) could show a clean draft
+  for a repeated destination or header that Save rejected. Source now reports
+  duplicates before schema validation without rewriting the draft.
 - Resolved: a stopped Basic Auth handler could leave a background popup paused
   without detaching. The [tab tracker](src/test/tabs.rs) now closes it on
   handler exit or overflow and checks that it is gone before accepting the opener.
