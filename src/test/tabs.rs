@@ -164,9 +164,14 @@ impl Tabs {
                     .await
                     .map_err(|_| anyhow!("New tab setup exceeded {}ms", timeout.as_millis()))
                     .and_then(|result| result);
+                    // A frame can swap sessions during navigation. For a protected
+                    // popup, session loss alone does not prove the target is gone.
                     if prepared
                         .as_ref()
                         .is_err_and(super::interception::target_detached)
+                        && (!owned
+                            || !protected
+                            || matches!(popup_is_gone(&connection, target).await, Ok(true)))
                     {
                         continue;
                     }
@@ -577,16 +582,20 @@ async fn close_failed_popup(client: &Client, target: &str) -> Result<()> {
     };
     // A popup may have closed itself. Keep its setup error, but only stop the
     // tracker if the browser cannot confirm that the failed target is gone.
-    let current = client.call(None, "Target.getTargets", json!({})).await?;
-    if current["targetInfos"].as_array().is_some_and(|targets| {
-        targets
-            .iter()
-            .all(|info| info["targetId"].as_str().is_some_and(|id| id != target))
-    }) {
+    if popup_is_gone(client, target).await? {
         Ok(())
     } else {
         Err(error)
     }
+}
+
+async fn popup_is_gone(client: &Client, target: &str) -> Result<bool> {
+    let current = client.call(None, "Target.getTargets", json!({})).await?;
+    Ok(current["targetInfos"].as_array().is_some_and(|targets| {
+        targets
+            .iter()
+            .all(|info| info["targetId"].as_str().is_some_and(|id| id != target))
+    }))
 }
 
 fn new_tab_candidates(
@@ -724,10 +733,11 @@ mod tests {
             launch_browser("paused-child", Default::default()).await?;
         let result: Result<()> = async {
             let popup = format!("setTimeout(() => window.open('{child}'), 0); true");
-            for (script, reject_method, close_popup) in [
-                (popup.clone(), "Fetch.enable", true),
-                (format!("setTimeout(() => document.body.appendChild(document.createElement('iframe')).src = '{child}', 0); true"), "Fetch.enable", false),
-                (popup, "Network.enable", true),
+            for (script, reject_method, close_popup, reason) in [
+                (popup.clone(), "Fetch.enable", true, "Fetch rejected"),
+                (popup.clone(), "Fetch.enable", true, "Session with given id not found."),
+                (format!("setTimeout(() => document.body.appendChild(document.createElement('iframe')).src = '{child}', 0); true"), "Fetch.enable", false, "Fetch rejected"),
+                (popup, "Network.enable", true, "Network rejected"),
             ] {
                 let page = browser.new_page("about:blank").await?;
                 let resumed = Arc::new(AtomicBool::new(false));
@@ -778,8 +788,9 @@ mod tests {
                     ensure!(tokio::time::timeout(Duration::from_millis(200), continued.notified()).await.is_err(),
                         "continued a request before Network.enable was acknowledged");
                 }
-                reject.send(Err(anyhow!("CDP command failed: rejected {reject_method}"))).map_err(|_| anyhow!("setup command was not held"))?;
-                ensure!(confirmation.await.unwrap_err().to_string().contains("interception"));
+                reject.send(Err(anyhow!("CDP command failed: {reason}"))).map_err(|_| anyhow!("setup command was not held"))?;
+                let error = confirmation.await.err().ok_or_else(|| anyhow!("unprotected live popup was ignored"))?;
+                ensure!(error.to_string().contains("interception"));
                 let error = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         if let Err(error) = tabs.check().await && (!close_popup || closed.load(Ordering::SeqCst)) {
