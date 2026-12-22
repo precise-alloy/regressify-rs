@@ -197,9 +197,7 @@ impl Tabs {
                     // Never resume a protected child after failed setup. Close a
                     // popup; a paused iframe stays with its page until teardown.
                     if failed && protected && owned {
-                        connection
-                            .call(None, "Target.closeTarget", json!({"targetId":target}))
-                            .await?;
+                        close_failed_popup(&connection, target).await?;
                     } else if failed && !protected {
                         let _ = connection
                             .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -562,6 +560,29 @@ impl Drop for Tabs {
     }
 }
 
+async fn close_failed_popup(client: &Client, target: &str) -> Result<()> {
+    let error = match client
+        .call(None, "Target.closeTarget", json!({"targetId":target}))
+        .await
+    {
+        Ok(reply) if reply["success"] == true => return Ok(()),
+        Ok(_) => anyhow!("Chromium did not confirm popup closure"),
+        Err(error) => error,
+    };
+    // A popup may have closed itself. Keep its setup error, but only stop the
+    // tracker if the browser cannot confirm that the failed target is gone.
+    let current = client.call(None, "Target.getTargets", json!({})).await?;
+    if current["targetInfos"].as_array().is_some_and(|targets| {
+        targets
+            .iter()
+            .all(|info| info["targetId"].as_str().is_some_and(|id| id != target))
+    }) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 fn new_tab_candidates(
     targets: &[Value],
     opener: &str,
@@ -797,7 +818,7 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("auth-child", Default::default()).await?;
         let result: Result<()> = async {
-            for during_setup in [true, false] {
+            for (during_setup, disappears) in [(true, false), (true, true), (false, false)] {
                 let page = browser.new_page("about:blank").await?;
                 let method = if during_setup {
                     "Emulation.setTouchEmulationEnabled"
@@ -808,9 +829,10 @@ mod tests {
                 let resumed = Arc::new(AtomicUsize::new(0));
                 let closed = Arc::new(AtomicBool::new(false));
                 let (enable, resume, close) = (enabled.clone(), resumed.clone(), closed.clone());
+                let observer = Client::connect(&browser).await?;
                 let (client, reject) =
-                    Client::connect(&browser)
-                        .await?
+                    observer
+                        .clone()
                         .with_held_command(method, move |name| match name {
                             "Fetch.enable" => enable.store(true, Ordering::SeqCst),
                             "Runtime.runIfWaitingForDebugger" => {
@@ -819,6 +841,19 @@ mod tests {
                             "Target.closeTarget" => close.store(true, Ordering::SeqCst),
                             _ => {}
                         });
+                let (client, hold_close) = if disappears {
+                    let started = Arc::new(tokio::sync::Notify::new());
+                    let signal = started.clone();
+                    let (client, release) =
+                        client.with_held_command("Target.closeTarget", move |name| {
+                            if name == "Target.closeTarget" {
+                                signal.notify_one();
+                            }
+                        });
+                    (client, Some((started, release)))
+                } else {
+                    (client, None)
+                };
                 let storage = Arc::new(
                     StorageState::install_with_client(client.clone(), &page, None, &site.origin)
                         .await?,
@@ -850,6 +885,55 @@ mod tests {
                 reject
                     .send(Err(anyhow!("CDP command failed: rejected {method}")))
                     .map_err(|_| anyhow!("setup command was not held"))?;
+                if let Some((started, release)) = hold_close {
+                    tokio::time::timeout(Duration::from_secs(30), started.notified()).await?;
+                    let target = tabs
+                        .state
+                        .lock()
+                        .await
+                        .errors
+                        .keys()
+                        .next()
+                        .unwrap()
+                        .clone();
+                    let (denied, reject_close) = observer
+                        .clone()
+                        .with_held_command("Target.closeTarget", |_| {});
+                    reject_close.send(Err(anyhow!("close rejected"))).unwrap();
+                    ensure!(
+                        close_failed_popup(&denied, &target).await.is_err(),
+                        "ignored a rejected close for a still-live popup"
+                    );
+                    let mut events = observer.subscribe();
+                    observer
+                        .call(None, "Target.closeTarget", json!({"targetId":target}))
+                        .await?;
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        loop {
+                            let event = events.recv().await?;
+                            if event.method == "Target.targetDestroyed"
+                                && event.params["targetId"] == target
+                            {
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                        }
+                    })
+                    .await??;
+                    release
+                        .send(Ok(()))
+                        .map_err(|_| anyhow!("close was not held"))?;
+                    // A later popup must still be processed by the same tracker.
+                    page.evaluate("setTimeout(() => window.open('about:blank'), 0); true")
+                        .await?;
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while tabs.state.lock().await.prepared.len() < 2 {
+                            tabs.check().await?;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                }
                 let target = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         let state = tabs.state.lock().await;
@@ -878,7 +962,7 @@ mod tests {
                         "left a failed popup with Fetch enabled"
                     );
                     ensure!(
-                        resumed.load(Ordering::SeqCst) == 1,
+                        resumed.load(Ordering::SeqCst) == if disappears { 2 } else { 1 },
                         "resumed the popup again after failure"
                     );
                 }
