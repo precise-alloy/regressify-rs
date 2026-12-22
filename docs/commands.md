@@ -836,8 +836,10 @@ to bottom within each list. There is no chaining. A redirect is a new request
 and its URL is matched separately. An explicit `Referer` is cleared on the
 next hop unless that hop has its own rule setting it.
 
-Each list entry must be an object, not a URL string. Invalid entries are
-reported by position without printing the rejected value.
+Each list entry must be an object, not a URL string. Rule validation reports
+the entry's 1-based position. Errors that prevent the list from being read,
+such as duplicate keys, identify `requestOverrides` without printing the
+rejected key or value.
 
 - A more specific rule with the same matcher replaces the entire inherited
   rule, not just individual headers. Other rules remain active.

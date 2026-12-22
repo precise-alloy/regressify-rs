@@ -124,6 +124,11 @@ sent only in response to a Basic challenge from a matching server origin, never
 to a proxy or an unrelated redirect origin. A failed credential challenge is not
 retried indefinitely. Do not commit literal passwords in suite files.
 
+With Basic Auth alone, a failed background popup does not block capture of
+the selected tab if Regressify closes the popup or confirms it is already
+gone. If setup fails and Chromium cannot confirm cleanup, the scenario fails
+rather than leaving a popup running without its request handler.
+
 ### Required properties
 
 {% spoiler() %}
