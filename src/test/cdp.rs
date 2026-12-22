@@ -181,7 +181,7 @@ impl Client {
         method: &'static str,
         mut observe: impl FnMut(&'static str) + Send + 'static,
     ) -> (Self, oneshot::Sender<Result<()>>) {
-        // Hold one response without blocking later commands in the same CDP batch.
+        // Withhold the command itself, simulating unavailable or rejected setup.
         let (sender, mut receiver) = mpsc::channel::<Request>(64);
         let downstream = std::mem::replace(&mut self.requests, sender);
         let (release, wait) = oneshot::channel::<Result<()>>();
@@ -210,6 +210,40 @@ impl Client {
             }
         });
         (self, release)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_held_reply(
+        mut self,
+        method: &'static str,
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        // Forward the command immediately, withholding only its real response.
+        let (sender, mut receiver) = mpsc::channel::<Request>(64);
+        let downstream = std::mem::replace(&mut self.requests, sender);
+        let (received, held) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut gate = Some((received, wait));
+            while let Some(mut request) = receiver.recv().await {
+                if request.method == method
+                    && let Some((received, wait)) = gate.take()
+                {
+                    let (reply, response) = oneshot::channel();
+                    let original = std::mem::replace(&mut request.reply, reply);
+                    tokio::spawn(async move {
+                        if let Ok(result) = response.await {
+                            let _ = received.send(());
+                            let _ = wait.await;
+                            let _ = original.send(result);
+                        }
+                    });
+                }
+                if downstream.send(request).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (self, held, release)
     }
 
     pub async fn execute<C: Command>(&self, session: &str, command: C) -> Result<C::Response> {
