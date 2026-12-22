@@ -807,8 +807,9 @@ Rules apply in **both `ref` and `test`** to HTTP(S) requests intercepted by
 Chromium, including navigations, stylesheets, fonts, scripts, fetch/XHR,
 frames, and popup pages. A stylesheet's font files are separate requests:
 add matching rules if they also need a header. If Chromium cannot enable
-interception on an owned popup or frame, the scenario fails without resuming
-that target unprotected. Rules do not edit responses,
+interception on an owned popup or frame, the scenario fails. If interception
+fails during a screenshot, that capture is marked failed and cannot replace
+its reference. Earlier successful checkpoints remain valid. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.
 Do not rely on interception for requests served from cache or by service workers.
 

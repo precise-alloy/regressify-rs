@@ -12,7 +12,7 @@ use crate::{
         capture::{
             final_screenshot_order_key, final_screenshot_types, load_persisted_state,
             save_screenshot, saved_screenshot_types, validate_cookie_value,
-            validate_screenshot_types, write_error_screenshots,
+            validate_screenshot_types, write_error_screenshots_with_pending,
         },
         image_simplification::{ImageSimplifier, restore_after},
         page_stability::{prepare_screenshot, stabilize_capture_animations, trigger_lazy_loading},
@@ -322,12 +322,13 @@ struct CaptureContext<'a> {
     log_prefix: &'a str,
 }
 
-struct ScenarioPage {
+struct ScenarioPage<'a> {
     page: chromiumoxide::Page,
     runtime: super::runtime::Runtime,
     storage: Arc<super::storage_state::StorageState>,
     interception: Option<super::interception::Interception>,
     tabs: Option<super::tabs::Tabs>,
+    pending: &'a mut Option<ScreenshotType>,
 }
 
 async fn install_tab_tracker_for_actions<'a>(
@@ -355,7 +356,7 @@ async fn install_tab_tracker_for_actions<'a>(
     }
 }
 
-impl ScenarioPage {
+impl ScenarioPage<'_> {
     async fn check_interception(&self) -> Result<()> {
         if let Some(tabs) = &self.tabs {
             tabs.check().await?;
@@ -452,6 +453,9 @@ impl ScenarioPage {
         }
         self.check_interception().await?;
         hooks.apply(&self.page).await?;
+        if let TestAction::Save(save) = action {
+            *self.pending = Some(ScreenshotType::Step(save.save.clone()));
+        }
         exec_test_action(
             ActionExecutionContext {
                 page: &self.page,
@@ -466,7 +470,12 @@ impl ScenarioPage {
             },
             action,
         )
-        .await
+        .await?;
+        if self.pending.is_some() {
+            self.check_interception().await?;
+            *self.pending = None;
+        }
+        Ok(())
     }
 }
 
@@ -606,10 +615,13 @@ async fn run_scenario_capture(browser: &Browser, ctx: CaptureContext<'_>) -> Res
     let error_screenshot_types =
         scenario_screenshot_types(ctx.scenario, ctx.all_scenarios, viewport_label)?;
 
+    // Keep the in-flight target outside the timed future so cancellation during
+    // rendering or cleanup cannot make an unchecked PNG eligible for promotion.
+    let mut pending = None;
     match run_with_scenario_timeout(
         timeout,
         label,
-        run_scenario_capture_inner(browser, ctx, &final_screenshot_types),
+        run_scenario_capture_inner(browser, ctx, &final_screenshot_types, &mut pending),
     )
     .await
     {
@@ -629,12 +641,13 @@ async fn run_scenario_capture(browser: &Browser, ctx: CaptureContext<'_>) -> Res
                     },
                 );
             }
-            write_error_screenshots(
+            write_error_screenshots_with_pending(
                 ctx.test_suite,
                 ctx.scenario,
                 &error_screenshot_types,
                 viewport_label,
                 &diagnostics::failure_summary(&e),
+                pending.as_ref(),
             )?;
             Err(e)
         }
@@ -670,6 +683,7 @@ async fn run_scenario_capture_inner(
     browser: &Browser,
     ctx: CaptureContext<'_>,
     screenshot_types: &[ScreenshotType],
+    pending: &mut Option<ScreenshotType>,
 ) -> Result<()> {
     let CaptureContext {
         is_reference,
@@ -765,6 +779,7 @@ async fn run_scenario_capture_inner(
         storage,
         interception,
         tabs,
+        pending,
     };
 
     let before_hook = hooks.install_before(&active.page).await?;
@@ -879,9 +894,10 @@ async fn run_scenario_capture_inner(
     let simplifier = ImageSimplifier::from_config(resolved)?;
     let captured = async {
         prepare_screenshot(&active.page, &active.runtime, resolved, log_prefix).await?;
-        for screenshot_type in screenshot_types {
+        for (index, screenshot_type) in screenshot_types.iter().enumerate() {
             hooks.apply(&active.page).await?;
             active.check_interception().await?;
+            *active.pending = Some(screenshot_type.clone());
             save_screenshot(
                 test_suite,
                 scenario,
@@ -892,13 +908,19 @@ async fn run_scenario_capture_inner(
                 simplifier.as_ref(),
             )
             .await?;
+            if index + 1 < screenshot_types.len() {
+                active.check_interception().await?;
+                *active.pending = None;
+            }
         }
         Ok(())
     }
     .await;
     restore_after(simplifier.as_ref(), &active.page, captured).await?;
     // Requests can start while Chromium is rendering the final screenshot.
-    active.check_interception().await
+    active.check_interception().await?;
+    *active.pending = None;
+    Ok(())
 }
 
 /// Apply urlReplacements from the test suite to a URL.
@@ -1531,6 +1553,122 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires managed Chromium; isolated CLI uses temporary references"]
+    async fn request_overrides_late_errors_preserve_baselines_and_completed_saves() -> Result<()> {
+        use crate::test::capture;
+        use clap::Parser;
+        use serde_json::{Value, json};
+        if let Some(root) = std::env::var_os("REGRESSIFY_LATE_OVERRIDE_FIXTURE") {
+            let mode = std::env::var("REGRESSIFY_LATE_OVERRIDE_MODE")?;
+            let arguments: Vec<std::ffi::OsString> = vec![
+                "regressify".into(),
+                "--root".into(),
+                root,
+                "--run-id".into(),
+                mode.clone().into(),
+                mode.into(),
+                "--fetch-browser".into(),
+                "false".into(),
+            ];
+            return crate::application::execute(crate::cli::Cli::try_parse_from(arguments)?).await;
+        }
+        let site = super::super::browser_tests::Site::new(|request| {
+            // The selector capture scrolls after its pre-capture interception check.
+            let _ = request.respond(tiny_http::Response::from_string(r#"
+                <body style="height:3900px;margin:0;background:green">
+                <div id="card" style="position:absolute;top:3000px;width:150px;height:150px;background:red"></div>
+                <script>addEventListener('scroll', () => {
+                  if (scrollY > 0) fetch('/blocked').catch(() => {});
+                }, {once:true});</script>"#)
+                .with_header(tiny_http::Header::from_bytes("Content-Type","text/html").unwrap()));
+        })?;
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        std::fs::create_dir(root.join("visual_tests"))?;
+        std::fs::write(
+            root.join("regressify.yaml"),
+            serde_yaml::to_string(&json!({
+                "noScrollTop":true, "delay":0, "postInteractionWait":0,
+                "requestOverrides":[{"from":format!("{}/blocked",regex::escape(&site.origin)),
+                    "regex":true,"to":"https://localhost/blocked"}]
+            }))?,
+        )?;
+        std::fs::write(
+            root.join("visual_tests/late.tests.json"),
+            serde_json::to_vec(&json!({
+                "scenarios":[
+                    {"id":"last","url":site.origin,"actions":[
+                        {"save":"early","selector":"viewport"},{"save":"late","selector":"#card"}]},
+                    {"id":"final","url":site.origin,"selector":"#card"},
+                    {"id":"many","url":site.origin,"selectors":["viewport","#card"]}
+                ]
+            }))?,
+        )?;
+        let suite = root.join(".regressify/late");
+        let references = suite.join("bitmaps_reference");
+        std::fs::create_dir_all(&references)?;
+        let targets = [
+            ("last", ScreenshotType::Step("early".into()), false),
+            ("last", ScreenshotType::Step("late".into()), true),
+            ("final", ScreenshotType::Final, true),
+            ("many", ScreenshotType::Viewport, false),
+            ("many", ScreenshotType::Selector("#card".into()), true),
+        ]
+        .map(|(id, kind, failed)| {
+            (
+                format!("{}.png", final_screenshot_order_key(id, None, &kind)),
+                failed,
+            )
+        });
+        let old = image::RgbaImage::from_pixel(2, 2, image::Rgba([7, 8, 9, 255]));
+        for (name, _) in &targets {
+            old.save(references.join(name))?;
+        }
+        let baseline = std::fs::read(references.join(&targets[0].0))?;
+        for mode in ["ref", "test"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--ignored","--exact","test::test_scenario::tests::request_overrides_late_errors_preserve_baselines_and_completed_saves","--nocapture"])
+                .env("REGRESSIFY_LATE_OVERRIDE_FIXTURE",root)
+                .env("REGRESSIFY_LATE_OVERRIDE_MODE",mode)
+                .env_remove("REPLACEMENT_PROFILE").output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{mode} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let run = suite.join("bitmaps_test").join(mode);
+            let report: Value = serde_json::from_slice(&std::fs::read(run.join("report.json"))?)?;
+            let tests = report["tests"].as_array().unwrap();
+            assert_eq!(tests.len(), targets.len());
+            for (name, failed) in &targets {
+                let capture = run.join(name);
+                assert_eq!(
+                    capture::read_error_marker(&capture).is_some(),
+                    *failed,
+                    "{mode}: {name}"
+                );
+                let reference = std::fs::read(references.join(name))?;
+                assert_eq!(reference == baseline, *failed, "{mode}: {name}");
+                let row = tests
+                    .iter()
+                    .find(|row| row["pair"]["fileName"] == *name)
+                    .unwrap();
+                assert_eq!(
+                    row["status"],
+                    if *failed { "fail" } else { "pass" },
+                    "{mode}: {name}"
+                );
+                assert_eq!(
+                    row["pair"]["engineErrorMsg"].is_string(),
+                    *failed,
+                    "{mode}: {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires managed Chromium; run regressify install"]
     async fn filtered_reference_and_test_manifests_preserve_baselines() -> Result<()> {
         use crate::test::capture;
@@ -1912,6 +2050,7 @@ mod tests {
                     storage,
                     interception: None,
                     tabs: None,
+                    pending: &mut None,
                 };
                 let viewport = config::viewports::ViewportDef { label: label.into(), width: 800, height: 600 };
                 let context = CaptureContext {
@@ -2116,7 +2255,7 @@ mod tests {
                 is_reference: false, test_suite: &suite, scenario: &current,
                 all_scenarios: &all_scenarios, resolved: &resolved, url: &current.url,
                 url_replacements: &[], viewport: Some(&viewport), log_prefix: "popup-capture",
-            }, &final_screenshot_types(&current)?).await?;
+            }, &final_screenshot_types(&current)?, &mut None).await?;
             for (kind, color) in [
                 (ScreenshotType::Step("popup".into()), (0, 255, 0)),
                 (ScreenshotType::Step("changed".into()), (0, 0, 255)),
@@ -2258,6 +2397,7 @@ mod tests {
                                 log_prefix: kind,
                             },
                             &[],
+                            &mut None,
                         ),
                     )
                     .await?;
