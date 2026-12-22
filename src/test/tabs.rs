@@ -891,7 +891,7 @@ mod tests {
             let page = browser.new_page("about:blank").await?;
             let (client, held, release) = Client::connect(&browser)
                 .await?
-                .with_held_reply("Network.enable");
+                .with_held_reply("Network.enable", |_| {});
             let storage = Arc::new(
                 StorageState::install_with_client(client.clone(), &page, None, &site.origin)
                     .await?,
@@ -911,7 +911,7 @@ mod tests {
                 .await?;
             // A paused subresource proves the initial document actually executed.
             tokio::time::timeout(Duration::from_secs(30), async {
-                held.await?;
+                ensure!(held.await?, "Network.enable failed");
                 loop {
                     let event = events.recv().await?;
                     if event.method == "Fetch.requestPaused"
@@ -1157,19 +1157,19 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("child-continuation", Default::default()).await?;
         let result: Result<()> = async {
-            for (method, path) in [
-                ("Fetch.continueRequest", "/unmatched"),
-                ("Fetch.continueWithAuth", "/auth"),
+            for (method, path, close_before_delivery) in [
+                ("Fetch.continueRequest", "/unmatched", true),
+                ("Fetch.continueWithAuth", "/auth", true),
+                ("Fetch.continueRequest", "/unmatched", false),
+                ("Fetch.continueWithAuth", "/auth", false),
             ] {
                 let page = browser.new_page("about:blank").await?;
                 let observer = Client::connect(&browser).await?;
-                let waiting = Arc::new(tokio::sync::Notify::new());
-                let signal = waiting.clone();
-                let (client, reject) = observer.clone().with_held_command(method, move |name| {
-                    if name == method {
-                        signal.notify_one();
-                    }
-                });
+                let (client, received, release) =
+                    observer.clone().with_held_reply(method, |params| {
+                        // Force a real protocol rejection, not a canceled interception ID.
+                        params["requestId"] = Value::Null;
+                    });
                 let storage = Arc::new(
                     StorageState::install_with_client(client, &page, None, &site.origin).await?,
                 );
@@ -1214,23 +1214,32 @@ mod tests {
                 .await?;
                 page.evaluate(format!("window.child.location = '{path}'; true"))
                     .await?;
-                tokio::time::timeout(Duration::from_secs(30), waiting.notified()).await?;
-                reject
-                    .send(Err(anyhow!("CDP command failed: private-sentinel")))
-                    .map_err(|_| anyhow!("command not held"))?;
+                ensure!(
+                    !tokio::time::timeout(Duration::from_secs(30), received).await??,
+                    "expected Chromium to reject {method}"
+                );
+                if close_before_delivery {
+                    // Close from outside the Fetch listener while its reply is withheld.
+                    observer
+                        .call(None, "Target.closeTarget", json!({"targetId":target}))
+                        .await?;
+                } else {
+                    release.send(()).map_err(|_| anyhow!("reply not held"))?;
+                }
                 tokio::time::timeout(Duration::from_secs(30), async {
-                    while !popup_is_gone(&observer, &target).await? {
+                    while tabs.state.lock().await.prepared.contains_key(&target)
+                        || !popup_is_gone(&observer, &target).await?
+                    {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;
-                ensure!(!tabs.state.lock().await.prepared.contains_key(&target));
                 let error = original
                     .check()
                     .err()
                     .ok_or_else(|| anyhow!("lost {method} failure after popup removal"))?;
-                ensure!(!error.to_string().contains("private-sentinel"));
+                ensure!(!error.to_string().contains("CDP command failed"));
                 ensure!(tabs.confirm_capture(Some(&original)).await.is_err());
                 page.close().await?;
             }

@@ -830,10 +830,10 @@ Do not rely on interception for requests served from cache or by service workers
 
 Request events are queued separately for each Chromium session. With overrides
 enabled, a lost event or a failure to continue a request or authentication
-challenge fails the capture, even for an unmatched URL or a child that later
-closes. If a live popup loses its request handler, Regressify closes it and
-fails the capture. Normal request cancellation, popup closure and frame
-replacement are allowed.
+challenge fails the capture, even for an unmatched URL or a child that closes
+immediately after Chromium rejects the request. If a live popup loses its
+request handler, Regressify closes it and fails the capture. Normal request
+cancellation, popup closure and frame replacement are allowed.
 
 A capture can track up to 4,096 redirect chains at once. Chromium does not always
 provide a Network ID, so some chains cannot be retired until the capture
