@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    cdp::{Checkpoint, Client, POPUP_HANDLER_LOST, RequestFailure},
+    cdp::{Checkpoint, Client, POPUP_HANDLER_LOST, RequestFailure, RequestTarget},
     interception::{Interception, Policy},
     runtime::Runtime,
     storage_state::StorageState,
@@ -172,8 +172,13 @@ impl Tabs {
                         // Confirm interception before queuing any resume. Page.enable
                         // can block while paused, so keep it in the later resume batch.
                         let mut listener = if owned || intercept {
+                            let kind = if owned {
+                                RequestTarget::Popup
+                            } else {
+                                RequestTarget::Frame
+                            };
                             policy
-                                .install_session(connection.clone(), session, owned)
+                                .install_session(connection.clone(), session, kind)
                                 .await?
                         } else {
                             None

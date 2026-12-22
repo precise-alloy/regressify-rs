@@ -189,8 +189,8 @@ impl Drop for TrackedEvents {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(session);
-            if let Some(popup) = route.and_then(|route| route.popup_session) {
-                router.popup_handler_lost(&popup);
+            if route.and_then(|route| route.target) == Some(RequestTarget::Popup) {
+                router.popup_handler_lost(session);
             }
         }
     }
@@ -199,10 +199,17 @@ impl Drop for TrackedEvents {
 const EVENT_CAPACITY: usize = 1024;
 pub(super) const POPUP_HANDLER_LOST: &str = "Regressify.popupHandlerLost";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestTarget {
+    Original,
+    Popup,
+    Frame,
+}
+
 struct RequestRoute {
     sender: mpsc::Sender<Event>,
     failure: RequestFailure,
-    popup_session: Option<Arc<str>>,
+    target: Option<RequestTarget>,
 }
 
 struct EventRouter {
@@ -228,7 +235,7 @@ impl EventRouter {
         self: &Arc<Self>,
         session: Arc<str>,
         failure: RequestFailure,
-        watch_popup: bool,
+        target: RequestTarget,
     ) -> Result<(TrackedEvents, Checkpoint)> {
         let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         let mut sessions = self
@@ -244,7 +251,7 @@ impl EventRouter {
             RequestRoute {
                 sender,
                 failure,
-                popup_session: watch_popup.then(|| session.clone()),
+                target: Some(target),
             },
         );
         let (mut events, checkpoint) = TrackedEvents::new(EventQueue::Requests(receiver));
@@ -265,24 +272,28 @@ impl EventRouter {
     fn dispatch(&self, event: Event) {
         // Route inline on the connection task: a forwarding task could lag
         // behind a later command reply and let a checkpoint miss a pause.
+        if event.method == "Target.detachedFromTarget"
+            && let Some(id) = event.params["sessionId"].as_str()
+            && let Some(route) = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(id)
+        {
+            // Invalidate before publishing the detach, even before Tabs subscribes.
+            // The original Fetch session has no replacement. Rendering can
+            // continue on a separate session, so a screenshot is not proof of health.
+            let target = route.target.take();
+            if target == Some(RequestTarget::Original) {
+                route.failure.record("Original page lost its Fetch session");
+            }
+        }
         if self.targets.receiver_count() > 0
             && matches!(
                 event.method.as_str(),
                 "Target.attachedToTarget" | "Target.detachedFromTarget" | "Target.targetDestroyed"
             )
         {
-            // A detach can arrive just after the tracker snapshots its backlog.
-            // Mark the route unavailable before publishing the cleanup event.
-            if event.method == "Target.detachedFromTarget"
-                && let Some(id) = event.params["sessionId"].as_str()
-                && let Some(route) = self
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(id)
-            {
-                route.popup_session = None;
-            }
             let _ = self.targets.send(event.clone());
         }
         if let Some(id) = event.session_id.as_deref()
@@ -305,10 +316,14 @@ impl EventRouter {
                 {
                     // Record loss at enqueue time. Detach can abort a listener
                     // before it gets another chance to detect a full queue.
-                    if let Err(mpsc::error::TrySendError::Full(_)) = route.sender.try_send(event) {
+                    if let Err(mpsc::error::TrySendError::Full(lost)) = route.sender.try_send(event)
+                    {
                         route.failure.record("Fetch event queue overflowed");
-                        if let Some(popup) = route.popup_session.take() {
-                            self.popup_handler_lost(&popup);
+                        if route.target == Some(RequestTarget::Popup)
+                            && let Some(id) = lost.session_id.as_deref()
+                        {
+                            route.target = None;
+                            self.popup_handler_lost(id);
                         }
                     }
                 }
@@ -401,16 +416,16 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(session)
-            .is_some_and(|route| route.popup_session.is_some())
+            .is_some_and(|route| route.target == Some(RequestTarget::Popup))
     }
 
     pub fn request_events(
         &self,
         session: Arc<str>,
         failure: RequestFailure,
-        watch_popup: bool,
+        target: RequestTarget,
     ) -> Result<(TrackedEvents, Checkpoint)> {
-        self.events.request_events(session, failure, watch_popup)
+        self.events.request_events(session, failure, target)
     }
 
     #[cfg(test)]
@@ -675,12 +690,36 @@ mod tests {
     }
 
     #[test]
+    fn original_detach_is_sticky_even_before_tab_tracking_starts() {
+        let router = Arc::new(EventRouter::new());
+        let failure = RequestFailure::default();
+        let _original = router
+            .request_events("main".into(), failure.clone(), RequestTarget::Original)
+            .unwrap();
+        let _frame = router
+            .request_events("frame".into(), failure.clone(), RequestTarget::Frame)
+            .unwrap();
+        let detach = |id| {
+            router.dispatch(Event {
+                method: "Target.detachedFromTarget".into(),
+                session_id: None,
+                params: json!({"sessionId":id}),
+            })
+        };
+        detach("other");
+        detach("frame");
+        failure.check().unwrap();
+        detach("main");
+        assert!(failure.check().is_err());
+    }
+
+    #[test]
     fn popup_loss_notifies_the_tracker_once_on_exit_or_first_overflow() {
         let router = Arc::new(EventRouter::new());
         let mut targets = router.targets.subscribe();
         for (id, overflow) in [("stopped", false), ("overloaded", true)] {
             let (events, _) = router
-                .request_events(id.into(), RequestFailure::default(), true)
+                .request_events(id.into(), RequestFailure::default(), RequestTarget::Popup)
                 .unwrap();
             if overflow {
                 for _ in 0..EVENT_CAPACITY + 3 {
@@ -706,10 +745,10 @@ mod tests {
         let child_failure = RequestFailure::default();
         let peer_failure = RequestFailure::default();
         let (mut requests, checkpoint) = router
-            .request_events("child".into(), child_failure.clone(), false)
+            .request_events("child".into(), child_failure.clone(), RequestTarget::Frame)
             .unwrap();
         let (peer, _) = router
-            .request_events("peer".into(), peer_failure.clone(), false)
+            .request_events("peer".into(), peer_failure.clone(), RequestTarget::Frame)
             .unwrap();
         let mut general = router.general.subscribe();
         let mut targets = router.targets.subscribe();
@@ -757,13 +796,21 @@ mod tests {
         assert_eq!(targets.try_recv().unwrap().params["id"], 6);
         assert!(
             router
-                .request_events("child".into(), RequestFailure::default(), false)
+                .request_events(
+                    "child".into(),
+                    RequestFailure::default(),
+                    RequestTarget::Frame
+                )
                 .is_err()
         );
         drop(requests);
         assert!(
             router
-                .request_events("child".into(), RequestFailure::default(), false)
+                .request_events(
+                    "child".into(),
+                    RequestFailure::default(),
+                    RequestTarget::Frame
+                )
                 .is_ok()
         );
     }
