@@ -5,6 +5,10 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [YAML Data](src/helpers/unique_json.rs) no longer treats nested
+  keys named `requestOverrides` as configuration. Same-format saves retain
+  non-finite values in these mappings and lists. JSON conversion rejects
+  them rather than turning an invalid header into a removal.
 - Resolved: a screenshot could succeed after the original page lost Fetch.
   The [CDP router](src/test/cdp.rs) now records the exact session loss even
   before tab tracking starts. The pending capture stays invalid.

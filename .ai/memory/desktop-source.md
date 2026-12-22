@@ -90,7 +90,7 @@ Verified: 2026-10-21
   and menu screenshots. Interactive execution requires the isolation guards in
   the [native UI skill](../../.github/skills/desktop-native-ui/SKILL.md).
 - [Workspace saves](../../src/desktop/workspace.rs) validate the corrected draft, not the previous saved source; unparseable old metadata only skips optional report-label migration.
-  [YAML and JSON Source](../../src/desktop/document.rs) reject duplicates before Fields; `source_validation_` checks redaction and syntax locations. Only YAML Data maps non-finite numbers to null outside overrides; `yaml_data_non_finite_values` checks saved bytes (verified 2026-12-22).
+  [YAML and JSON Source](../../src/desktop/document.rs) reject duplicates before Fields; `source_validation_` checks redaction and syntax locations. Only YAML Data maps non-finite numbers to null outside root `requestOverrides`; `yaml_data_non_finite_values` checks saved bytes (verified 2026-12-22).
   Dependency checks run without viewport filters and retain independent viewport errors. `source_validation_` also covers pointer-bearing semantics, bounded fallback headers, and literal Markdown diagnostics.
 - Create/Save As validates resolved suite destinations, including Windows case
   aliases, and promotes Data templates to Suite validation before writing.
