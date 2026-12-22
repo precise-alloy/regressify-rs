@@ -271,6 +271,18 @@ impl EventRouter {
                 "Target.attachedToTarget" | "Target.detachedFromTarget" | "Target.targetDestroyed"
             )
         {
+            // A detach can arrive just after the tracker snapshots its backlog.
+            // Mark the route unavailable before publishing the cleanup event.
+            if event.method == "Target.detachedFromTarget"
+                && let Some(id) = event.params["sessionId"].as_str()
+                && let Some(route) = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(id)
+            {
+                route.popup_session = None;
+            }
             let _ = self.targets.send(event.clone());
         }
         if let Some(id) = event.session_id.as_deref()
@@ -381,6 +393,15 @@ impl Client {
 
     pub fn target_events(&self) -> (TrackedEvents, Checkpoint) {
         TrackedEvents::new(EventQueue::Targets(self.events.targets.subscribe()))
+    }
+
+    pub fn popup_handler_active(&self, session: &str) -> bool {
+        self.events
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session)
+            .is_some_and(|route| route.popup_session.is_some())
     }
 
     pub fn request_events(

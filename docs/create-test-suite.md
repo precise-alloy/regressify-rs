@@ -129,8 +129,10 @@ scenario has no tab actions. With Basic Auth alone, Regressify waits for
 popup setup and cleanup before accepting a screenshot, but not for healthy
 background requests.
 If setup fails, the handler stops, or its queue overflows, Regressify closes
-the affected popup. The selected tab can still pass once Chromium confirms
-the background popup is gone. If cleanup cannot be confirmed, the scenario fails.
+the affected popup. A screenshot of that popup fails. A screenshot of the
+opener can still pass once Chromium confirms the background popup is gone,
+even if the failure arrived during screenshot confirmation. If cleanup
+cannot be confirmed, the scenario fails.
 
 ### Required properties
 

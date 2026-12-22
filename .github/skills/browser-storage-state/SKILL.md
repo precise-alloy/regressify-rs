@@ -17,6 +17,7 @@ description: 'Use when changing persist/restore, cookies, origin-scoped localSto
 1. Surface state-stream overflow/closure, malformed files, and write failures. Keep tracker shutdown tied to browser/scenario ownership.
 1. Share origin tracking across a scenario's tabs. Install the tracker for Basic Auth even without tab or touch actions: page scripts can open a popup. Seed popup document scripts from live tracked state, register storage/auth listeners before resuming the target, and preserve origins from other tabs when persisting the selected page.
 1. Close an owned popup after failed Fetch setup or listener loss, including Basic Auth alone. Queue handler exit and first overflow on the target tracker even without session detachment. Confirm target absence before accepting captures. Ignore unrelated sessions and preserve frame replacement. Without overrides, fail only the selected popup after successful cleanup; do not drain healthy background Fetch traffic.
+1. A checkpoint covers a fixed backlog. Check queued popup loss and in-progress cleanup under the same tab-state lock before confirming a capture. Never remove the listener and then await target lookup without publishing its cleanup state.
 1. Treat state, cookies, and Basic Auth as secrets. Never log their contents or place real account data in fixtures, reports, examples, or completion help.
 
 ## Checks
