@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [tab confirmation](src/test/tabs.rs) could miss popup handler loss
+  just after a checkpoint or during a target lookup. The selected popup now
+  fails immediately; the opener waits for confirmed cleanup with Basic Auth alone.
 - Resolved: a popup could close between Chromium rejecting a continuation
   and the listener reading its reply. The [CDP connection](src/test/cdp.rs)
   now records the rejection first, including for authentication challenges.

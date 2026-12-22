@@ -100,7 +100,7 @@ Verified: 2026-12-22
   before the Network reply (`rejected_fetch_setup_never_releases_a_protected_child`).
   Match launch emulation to the viewport: Chromiumoxide reapplies it to popups.
 - [CDP](../../src/test/cdp.rs) records Fetch rejections before handing replies to listeners.
-  [Tab confirmation](../../src/test/tabs.rs) waits for cleanup, not healthy Basic Auth traffic.
+  [Tab confirmation](../../src/test/tabs.rs) rechecks popup loss after the fixed backlog and waits for cleanup, not healthy Basic Auth traffic.
 - The [popup capture regression](../../src/test/test_scenario.rs) verifies actual
   `_blank` screenshot pixels, cross-origin Basic Auth and pre-script storage,
   persistence across tabs, once-per-document hooks, and return after popup closure.

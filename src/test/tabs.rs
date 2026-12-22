@@ -30,6 +30,7 @@ struct TabState {
     prepared: BTreeMap<String, Option<Interception>>,
     errors: BTreeMap<String, String>,
     failure: Option<String>,
+    popup_cleanup: Option<String>,
 }
 
 impl TabState {
@@ -39,8 +40,14 @@ impl TabState {
         let target = self.prepared.iter().find_map(|(target, listener)| {
             (listener.as_ref()?.session.as_ref() == session).then(|| target.clone())
         })?;
+        // The tracker is serial. Keep the affected popup visible to health
+        // checks throughout both the target lookup and any asynchronous close.
+        let popup = self.owned.contains(&target);
+        if popup {
+            self.popup_cleanup = Some(target.clone());
+        }
         self.prepared.remove(&target);
-        self.owned.contains(&target).then_some(target)
+        popup.then_some(target)
     }
 
     fn child_failure(&mut self, target: &str, error: String, overrides: bool) {
@@ -111,17 +118,17 @@ impl Tabs {
                             if let Some(target) = popup {
                                 let gone =
                                     matches!(popup_is_gone(&connection, &target).await, Ok(true));
-                                if gone && event.method == "Target.detachedFromTarget" {
-                                    continue;
+                                if !gone || event.method == POPUP_HANDLER_LOST {
+                                    shared.lock().await.child_failure(
+                                        &target,
+                                        "Popup lost its request handler".into(),
+                                        intercept,
+                                    );
                                 }
-                                shared.lock().await.child_failure(
-                                    &target,
-                                    "Popup lost its request handler".into(),
-                                    intercept,
-                                );
                                 if !gone {
                                     close_failed_popup(&connection, &target, timeout).await?;
                                 }
+                                shared.lock().await.popup_cleanup = None;
                             }
                         }
                         continue;
@@ -223,6 +230,9 @@ impl Tabs {
                                 state.prepared.insert(target.to_string(), listener);
                             }
                             Err(error) => {
+                                if protected && owned {
+                                    state.popup_cleanup = Some(target.to_owned());
+                                }
                                 state.child_failure(target, format!("{error:#}"), intercept)
                             }
                         }
@@ -231,6 +241,7 @@ impl Tabs {
                     // popup; a paused iframe stays with its page until teardown.
                     if failed && protected && owned {
                         close_failed_popup(&connection, target, timeout).await?;
+                        shared.lock().await.popup_cleanup = None;
                     } else if failed && !protected {
                         let _ = connection
                             .call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -291,15 +302,22 @@ impl Tabs {
     }
 
     pub async fn check(&self) -> Result<()> {
+        let state = self.state.lock().await;
+        self.check_state(&state)
+    }
+
+    fn check_state(&self, state: &TabState) -> Result<()> {
         if let Some(failure) = &self.override_failure {
             failure.check()?;
         }
-        let state = self.state.lock().await;
         if let Some(error) = &state.failure {
             bail!("{error}");
         }
         if let Some(error) = state.errors.get(&self.active) {
             bail!("Cannot initialize selected tab: {error}");
+        }
+        if state.popup_cleanup.as_ref() == Some(&self.active) {
+            bail!("Selected popup lost its request handler");
         }
         // Only overrides apply capture-wide. Basic Auth on an unused popup
         // must not change the result of the selected tab.
@@ -308,9 +326,31 @@ impl Tabs {
                 && let Some(listener) = listener
             {
                 listener.check()?;
+                if target == &self.active && !self.client.popup_handler_active(&listener.session) {
+                    bail!("Selected popup lost its request handler");
+                }
             }
         }
         Ok(())
+    }
+
+    fn capture_ready(&self, state: &TabState) -> Result<bool> {
+        self.check_state(state)?;
+        // A loss outside the last checkpoint is still visible on its route
+        // until the tracker atomically replaces the listener with popup_cleanup.
+        if state.popup_cleanup.is_some() {
+            return Ok(false);
+        }
+        for (target, listener) in &state.prepared {
+            if state.owned.contains(target)
+                && let Some(listener) = listener
+                && (listener.check().is_err()
+                    || !self.client.popup_handler_active(&listener.session))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub async fn confirm_capture(&self, mut original: Option<&Interception>) -> Result<()> {
@@ -326,7 +366,10 @@ impl Tabs {
                     .call(None, "Target.getTargets", json!({}))
                     .await?;
                 setups.wait().await?;
-                self.check().await?;
+                let state = self.state.lock().await;
+                if !self.capture_ready(&state)? {
+                    continue;
+                }
                 // Auth-only captures must observe failed cleanup, but need not
                 // drain unrelated background requests on a healthy popup.
                 if self.override_failure.is_none() {
@@ -334,16 +377,14 @@ impl Tabs {
                 }
                 // A frame can swap sessions while its old listener drains.
                 // Revisit only new sessions, never extending the capture deadline.
-                let children: Vec<_> = self
-                    .state
-                    .lock()
-                    .await
+                let children: Vec<_> = state
                     .prepared
                     .values()
                     .flatten()
                     .filter(|listener| drained.insert(listener.session.clone()))
                     .map(|listener| (listener.session.clone(), listener.checkpoint.clone()))
                     .collect();
+                drop(state);
                 if children.is_empty() && original.is_none() {
                     return Ok(());
                 }
@@ -1019,14 +1060,24 @@ mod tests {
                 for end in [End::Close, End::Detach, End::Overflow] {
                     let page = browser.new_page("about:blank").await?;
                     let client = Client::connect(&browser).await?;
+                    let (tracker, probe) = if !overrides && end != End::Close {
+                        let started = Arc::new(tokio::sync::Notify::new());
+                        let signal = started.clone();
+                        let (tracker, release) =
+                            client
+                                .clone()
+                                .with_held_command("Target.getTargets", move |method| {
+                                    if method == "Target.getTargets" {
+                                        signal.notify_one();
+                                    }
+                                });
+                        (tracker, Some((started, release)))
+                    } else {
+                        (client.clone(), None)
+                    };
                     let storage = Arc::new(
-                        StorageState::install_with_client(
-                            client.clone(),
-                            &page,
-                            None,
-                            &site.origin,
-                        )
-                        .await?,
+                        StorageState::install_with_client(tracker, &page, None, &site.origin)
+                            .await?,
                     );
                     let policy = if overrides {
                         let rule = serde_json::from_value(
@@ -1047,7 +1098,7 @@ mod tests {
                         .install_with_client(client.clone(), &page)
                         .await?
                         .unwrap();
-                    let tabs =
+                    let mut tabs =
                         Tabs::install(&page, storage, &Default::default(), None, false, policy)
                             .await?;
                     page.goto(site.origin.as_str()).await?;
@@ -1079,12 +1130,19 @@ mod tests {
                         tabs.confirm_capture(Some(&original)).await?;
                         ensure!(tabs.state.lock().await.prepared.contains_key(&target));
                     } else if end == End::Overflow {
+                        tabs.protected_setups.as_ref().unwrap().wait().await?;
                         client.overflow_request_queue(&session);
                         let state = tabs.state.lock().await;
                         ensure!(
                             state.prepared[&target].as_ref().unwrap().check().is_err(),
                             "overflow must be visible before the listener runs again"
                         );
+                        if !overrides {
+                            ensure!(
+                                !tabs.capture_ready(&state)?,
+                                "accepted the opener after a post-checkpoint loss"
+                            );
+                        }
                     }
                     if end == End::Detach {
                         client
@@ -1098,6 +1156,28 @@ mod tests {
                         client
                             .call(None, "Target.closeTarget", json!({"targetId":target}))
                             .await?;
+                    }
+                    if let Some((started, release)) = probe {
+                        tokio::time::timeout(Duration::from_secs(30), started.notified()).await?;
+                        // Simulate the final health check after an earlier checkpoint:
+                        // the tracker is still asking Chromium whether the popup exists.
+                        tabs.active = target.clone();
+                        ensure!(
+                            tabs.check().await.is_err(),
+                            "accepted the selected popup during {end:?} cleanup"
+                        );
+                        tabs.active = tabs.original.clone();
+                        tabs.check().await?;
+                        {
+                            let state = tabs.state.lock().await;
+                            ensure!(
+                                !tabs.capture_ready(&state)?,
+                                "accepted the opener before confirming {end:?} cleanup"
+                            );
+                        }
+                        release
+                            .send(Ok(()))
+                            .map_err(|_| anyhow!("target probe not held"))?;
                     }
                     tokio::time::timeout(Duration::from_secs(30), async {
                         while tabs.state.lock().await.prepared.contains_key(&target) {
