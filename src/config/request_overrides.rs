@@ -69,6 +69,9 @@ impl Rule {
             );
             Matcher::Pattern(
                 Regex::new(&format!(r"\A(?:{})\z", rule.from))
+                    // A trailing (?x) comment can consume the closing anchor.
+                    // Retry only on failure: newlines are literal outside extended mode.
+                    .or_else(|_| Regex::new(&format!("\\A(?:{}\n)\\z", rule.from)))
                     .map_err(|_| anyhow!("invalid full-URL regex in from"))?,
             )
         } else {
@@ -340,6 +343,30 @@ mod tests {
                 .request_overrides
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn full_url_regex_allows_trailing_extended_mode_comments() {
+        let rule: RequestOverride = serde_yaml::from_str(
+            r#"
+from: |-
+  (?x) https://cdn\.example/ (v\d+) \.css # versioned stylesheet
+regex: true
+to: https://cdn.example/archive/$1.css
+"#,
+        )
+        .unwrap();
+        let compiled = Rule::compile(&rule).unwrap();
+        let run = |url| compiled.apply(&Url::parse(url).unwrap()).unwrap();
+        assert_eq!(
+            run("https://cdn.example/v2.css")
+                .unwrap()
+                .url
+                .unwrap()
+                .as_str(),
+            "https://cdn.example/archive/v2.css"
+        );
+        assert!(run("https://cdn.example/v2.css?extra").is_none());
     }
 
     #[test]
