@@ -24,7 +24,8 @@ and [desktop workspace paths](../../../src/desktop/workspace.rs).
    before treating a differing spelling as a case-only rename.
 1. Handle missing optional files separately from I/O errors. Revalidate at write,
    copy, delete, package, and open boundaries rather than trusting earlier UI input.
-1. Use short, destination-independent temporary names in the same directory.
+1. Use short, fixed-prefix temporary names in the same directory. Preserve
+   `.owner.json.*.tmp` for staging owner writes so older sweepers recognize them.
    Create exclusively and clean only files this write created. Keep the
    [staging sweep](../../../src/run_history/staging.rs) compatible with interrupted
    owner writes. Preserve a valid destination on failure; atomic replacement is
