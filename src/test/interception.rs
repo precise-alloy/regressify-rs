@@ -32,6 +32,9 @@ pub(super) struct Policy {
     entries: Arc<[BasicAuth]>,
     rules: Arc<[Rule]>,
     failure: Arc<OnceLock<&'static str>>,
+    // A document redirect can move from a child session to its parent before
+    // the next pause. Network request IDs follow the chain across that swap.
+    redirects: Arc<tokio::sync::Mutex<HashMap<String, RedirectPolicy>>>,
 }
 
 impl Policy {
@@ -46,15 +49,15 @@ impl Policy {
                 .map(Rule::compile)
                 .collect::<Result<Vec<_>>>()?
                 .into(),
-            failure: Arc::default(),
+            ..Self::default()
         })
     }
 
-    pub fn commands(&self) -> Vec<(&'static str, Value)> {
+    fn commands(&self, popup: bool) -> Vec<(&'static str, Value)> {
         let mut commands = Vec::new();
-        if self.overrides_requests() {
-            // Without Network enabled on this target, CORS redirects in OOPIFs
-            // lose both Fetch's previous ID and the stable Network request ID.
+        if self.overrides_requests() && !popup {
+            // Frames need Network for stable IDs on CORS redirects. A paused popup
+            // defers its Network reply, so it enables Network in its resume batch.
             commands.push(("Network.enable", json!({})));
         }
         if self.overrides_requests() || !self.entries.is_empty() {
@@ -87,31 +90,41 @@ impl Policy {
         client: Client,
         page: &Page,
     ) -> Result<Option<Interception>> {
-        let commands = self.commands();
-        if commands.is_empty() {
+        if self.entries.is_empty() && !self.overrides_requests() {
             return Ok(None);
         }
         let session = client.attach(page.target_id().as_ref()).await?;
-        let listener = self.prepare_session(client.clone(), &session);
-        client.call_all(&session, commands).await?;
-        Ok(listener)
+        self.install_session(client, &session, false).await
     }
 
-    pub(super) fn prepare_session(&self, client: Client, session: &str) -> Option<Interception> {
-        if self.entries.is_empty() && !self.overrides_requests() {
-            return None;
+    pub(super) async fn install_session(
+        &self,
+        client: Client,
+        session: &str,
+        popup: bool,
+    ) -> Result<Option<Interception>> {
+        let commands = self.commands(popup);
+        if commands.is_empty() {
+            return Ok(None);
         }
+        let listener = self.listen(client.clone(), session);
+        client.call_all(session, commands).await?;
+        listener.check()?;
+        Ok(Some(listener))
+    }
+
+    fn listen(&self, client: Client, session: &str) -> Interception {
         let Self {
             entries,
             rules,
             failure,
+            redirects,
         } = self.clone();
         let id: Arc<str> = session.into();
         let session = id.clone();
         let mut events = client.subscribe();
         let task = tokio::spawn(async move {
             let mut attempted = HashSet::new();
-            let mut redirects = HashMap::new();
             loop {
                 let event = events
                     .recv()
@@ -123,11 +136,12 @@ impl Policy {
                 match event.method.as_str() {
                     "Network.loadingFinished" | "Network.loadingFailed" => {
                         if let Some(id) = event.params["requestId"].as_str() {
-                            redirects.remove(id);
+                            redirects.lock().await.remove(id);
                         }
                     }
                     "Fetch.requestPaused" => {
-                        let params = continuation(&event.params, &rules, &mut redirects);
+                        let params =
+                            continuation(&event.params, &rules, &mut *redirects.lock().await);
                         let pass_through = params.as_ref().is_ok_and(|params| {
                             params.get("url").is_none() && params.get("headers").is_none()
                         });
@@ -191,11 +205,11 @@ impl Policy {
                 }
             }
         });
-        Some(Interception {
+        Interception {
             session: id,
             task,
             failure: self.failure.clone(),
-        })
+        }
     }
 }
 
@@ -296,6 +310,10 @@ fn continuation(
     }
     if let Some(url) = url {
         params["url"] = json!(url.as_str());
+    } else if event["redirectedRequestId"].is_string() && headers.contains_key("referer") {
+        // Chromium's FollowRedirect only diffs ordinary headers. Reassert the
+        // current URL to apply the separately stored referrer before this hop.
+        params["url"] = request["url"].clone();
     }
     if filter || !headers.is_empty() {
         params["headers"] = request_headers(&request["headers"], headers, filter)?;

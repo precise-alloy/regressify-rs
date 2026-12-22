@@ -817,7 +817,9 @@ or action URL itself.
 Rules apply in **both `ref` and `test`** to HTTP(S) requests intercepted by
 Chromium, including navigations, stylesheets, fonts, scripts, fetch/XHR,
 frames, and popup pages. A stylesheet's font files are separate requests:
-add matching rules if they also need a header. Rules do not edit responses,
+add matching rules if they also need a header. If Chromium cannot enable
+interception on an owned popup or frame, the scenario fails without resuming
+that target unprotected. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.
 Do not rely on interception for requests served from cache or by service workers.
 
@@ -853,7 +855,8 @@ Use Rust regex syntax (no lookaround or pattern backreferences). With
 `regex: true`, `$1` and `${name}` insert captured text once in the destination
 path, query or header values. Use `${1}` before letters, digits or underscores,
 and `$$` for a literal dollar. An unmatched optional group inserts an empty
-string. Without regex, dollar signs are literal. Unknown groups, invalid
+string. Rust extended mode (`(?x)`) supports trailing `#` comments, including
+in YAML `|-` blocks. Without regex, dollar signs are literal. Unknown groups, invalid
 rules and invalid header names are configuration errors, even if shadowed.
 
 ### Headers and destinations

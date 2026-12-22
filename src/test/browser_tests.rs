@@ -2333,6 +2333,7 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
     let explicit = format!("{}/explicit-landing", destination.origin);
     let rejected = Arc::new(AtomicBool::new(false));
     let received = rejected.clone();
+    let log = inspect(observed.clone());
     let site = Site::new(move |request| {
         if request.url() == "/reject" {
             received.store(true, Ordering::Relaxed);
@@ -2350,6 +2351,7 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
                 .with_status_code(302)
                 .with_header(Header::from_bytes("Location", landing.as_str()).unwrap());
         } else if request.url() == "/explicit" {
+            log(&request);
             response = response
                 .with_status_code(302)
                 .with_header(Header::from_bytes("Location", explicit.as_str()).unwrap());
@@ -2362,6 +2364,7 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
         {"from":format!("{frame_origin}/start"),"to":format!("{}/entry",destination.origin)},
         {"from":format!("{}/hop",site.origin),"headers":{"X-Version":"1"}},
         {"from":format!("{}/explicit",site.origin),"headers":{"Referer":"https://reference.example/page"}},
+        {"from":format!("{frame_origin}/explicit"),"headers":{"Referer":"https://reference.example/page"}},
         {"from":format!("{}/reject",regex::escape(&site.origin)),"regex":true,"to":"https://localhost/reject"},
         {"from":format!("{}/api",final_site.origin),"to":format!("{}/strict",destination.origin)}
     ]))?;
@@ -2401,6 +2404,22 @@ async fn request_overrides_filter_redirect_chains_and_preserve_preflights() -> R
             ensure!(frame_success && frame_log.iter().any(|(url, method, private, _)|
                 url == path && *method == Method::Get && !private), "failed frame hop {path}: {frame_log:?}");
         }
+        // A document redirect back to the parent's site swaps the OOPIF out.
+        // Check both ends so a missing first-hop override cannot pass this test.
+        page.evaluate(format!(r#"new Promise(resolve => {{
+            const frame = document.querySelector('iframe');
+            frame.onload = () => resolve(true);
+            frame.src = '{frame_origin}/explicit';
+        }})"#)).await?;
+        tabs.check().await?;
+        let navigation = std::mem::take(&mut *observed.lock().unwrap());
+        ensure!(navigation.iter().any(|(url, _, _, referer)| url == "/explicit" && *referer),
+            "frame navigation did not set the requested referrer: {navigation:?}");
+        ensure!(navigation.iter().any(|(url, _, _, referer)| url == "/explicit-landing" && !referer),
+            "frame redirect retained the overridden referrer: {navigation:?}");
+        let after = client.call(None, "Target.getTargets", json!({})).await?;
+        ensure!(!after["targetInfos"].as_array().unwrap().iter().any(|info| info["type"] == "iframe"),
+            "frame did not return to the parent process");
         // A regex can match the wrong protocol at runtime. Fail that request,
         // keep the loop responsive, and surface the failure even if the page hides it.
         let blocked: bool = page.evaluate(r#"fetch('/reject').then(() => false,

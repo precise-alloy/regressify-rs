@@ -5,6 +5,14 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [child setup](src/test/tabs.rs) could resume a popup or frame
+  without confirming interception. A rejected `Fetch.enable` now fails the
+  scenario without releasing that child. The iframe document redirect test
+  also showed that a header-only change could leave `Referer` on the wire.
+  Reasserting the redirect URL makes Chromium apply the referrer change.
+- Resolved: [regex validation](src/config/request_overrides.rs) now accepts a
+  trailing extended-mode comment, and [desktop validation](src/desktop/document.rs)
+  no longer mistakes a `delay` request header for a numeric capture setting.
 - Resolved during development: Chromium restored original custom headers on
   redirects after a cross-origin rewrite, and kept explicit referrers across
   hops. [Interception](src/test/interception.rs) now scopes overrides per hop
