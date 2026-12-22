@@ -420,6 +420,7 @@ pub async fn exec_single_scenario(
     let launch_options = LaunchOptions {
         debug: resolved.debug,
         ignore_ssl_errors: resolved.ignore_ssl_errors,
+        request_overrides: !resolved.request_overrides.is_empty(),
         viewport: req
             .viewport
             .map(|viewport| (viewport.width, viewport.height)),

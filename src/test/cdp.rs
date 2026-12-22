@@ -410,13 +410,13 @@ impl Client {
         TrackedEvents::new(EventQueue::Targets(self.events.targets.subscribe()))
     }
 
-    pub fn popup_handler_active(&self, session: &str) -> bool {
+    pub fn request_handler_active(&self, session: &str) -> bool {
         self.events
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(session)
-            .is_some_and(|route| route.target == Some(RequestTarget::Popup))
+            .is_some_and(|route| route.target.is_some())
     }
 
     pub fn request_events(

@@ -33,6 +33,9 @@ struct TabState {
     errors: BTreeMap<String, String>,
     failure: Option<String>,
     popup_cleanup: Option<String>,
+    // A frame can swap sessions without losing its target. Until a replacement
+    // is ready, only an exact target lookup or destruction proves it is gone.
+    pending_frames: BTreeMap<String, String>,
 }
 
 impl TabState {
@@ -47,6 +50,9 @@ impl TabState {
         let popup = self.owned.contains_key(&target);
         if popup {
             self.popup_cleanup = Some(target.clone());
+        } else {
+            self.pending_frames
+                .insert(target.clone(), session.to_owned());
         }
         self.prepared.remove(&target);
         popup.then_some(target)
@@ -107,7 +113,9 @@ impl Tabs {
                         .map_err(|_| anyhow!("Tab event stream closed or overflowed"))?;
                     if event.method == "Target.targetDestroyed" {
                         if let Some(target) = event.params["targetId"].as_str() {
-                            shared.lock().await.prepared.remove(target);
+                            let mut state = shared.lock().await;
+                            state.prepared.remove(target);
+                            state.pending_frames.remove(target);
                         }
                         continue;
                     }
@@ -228,6 +236,13 @@ impl Tabs {
                             || !protected
                             || matches!(popup_is_gone(&connection, target).await, Ok(true)))
                     {
+                        if frame && intercept {
+                            shared
+                                .lock()
+                                .await
+                                .pending_frames
+                                .insert(target.to_owned(), session.to_owned());
+                        }
                         continue;
                     }
                     let failed = prepared.is_err();
@@ -239,6 +254,9 @@ impl Tabs {
                         let mut state = shared.lock().await;
                         match prepared {
                             Ok(listener) => {
+                                if frame && listener.is_some() {
+                                    state.pending_frames.remove(target);
+                                }
                                 if !intercept && let Some(status) = state.owned.get_mut(target) {
                                     *status =
                                         listener.as_ref().map(|handler| handler.failure.clone());
@@ -345,7 +363,8 @@ impl Tabs {
                 && let Some(listener) = listener
             {
                 listener.check()?;
-                if target == &self.active && !self.client.popup_handler_active(&listener.session) {
+                if target == &self.active && !self.client.request_handler_active(&listener.session)
+                {
                     bail!("Selected popup lost its request handler");
                 }
             }
@@ -364,16 +383,40 @@ impl Tabs {
         if state.popup_cleanup.is_some() {
             return Ok(false);
         }
-        for (target, listener) in &state.prepared {
-            if state.owned.contains_key(target)
-                && let Some(listener) = listener
-                && (listener.check().is_err()
-                    || !self.client.popup_handler_active(&listener.session))
-            {
+        for listener in state.prepared.values().flatten() {
+            if listener.check().is_err() || !self.client.request_handler_active(&listener.session) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    async fn check_pending_frames(&self) -> Result<()> {
+        let frames = self.state.lock().await.pending_frames.clone();
+        for (target, session) in frames {
+            // getTargets can omit a live iframe paused during setup. Ask for
+            // this target explicitly, and never clear a newer session's loss.
+            match self
+                .client
+                .call(None, "Target.getTargetInfo", json!({"targetId":target}))
+                .await
+            {
+                Ok(reply) => ensure!(
+                    reply["targetInfo"]["targetId"] == target,
+                    "Cannot verify child frame target"
+                ),
+                Err(error)
+                    if error.to_string() == "CDP command failed: No target with given id found" =>
+                {
+                    let mut state = self.state.lock().await;
+                    if state.pending_frames.get(&target) == Some(&session) {
+                        state.pending_frames.remove(&target);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     pub async fn confirm_capture(&self, mut original: Option<&Interception>) -> Result<()> {
@@ -391,12 +434,20 @@ impl Tabs {
             loop {
                 // Screenshots use another CDP connection. Order each setup
                 // checkpoint after events already sent to this connection.
+                if all_sessions {
+                    self.check_pending_frames().await?;
+                }
                 self.client
                     .call(None, "Target.getTargets", json!({}))
                     .await?;
                 setups.wait().await?;
                 let state = self.state.lock().await;
                 if !self.capture_ready(&state)? {
+                    continue;
+                }
+                if !state.pending_frames.is_empty() {
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
                 }
                 // A frame can swap sessions while its old listener drains.
@@ -1003,6 +1054,198 @@ mod tests {
                 );
                 release.send(()).map_err(|_| anyhow!("Network reply was not held"))?;
                 tokio::time::timeout(Duration::from_secs(30), resource.notified()).await?;
+                tabs.confirm_capture(None).await?;
+                page.close().await?;
+            }
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and cross-site history navigation"]
+    async fn prior_document_frame_does_not_block_captures_after_navigation() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+
+        let frame = Site::new(|request| {
+            let _ = request.respond(Response::from_string("child"));
+        })?;
+        let child = frame.origin.replace("127.0.0.1", "localhost");
+        let start = format!(
+            "<body id='start'><a href='/next'>Next</a><iframe src='{child}/frame'></iframe></body>"
+        );
+        let site = Site::new(move |request| {
+            let body = if request.url() == "/next" {
+                "<body id='next'>Next</body>"
+            } else {
+                &start
+            };
+            let _ = request.respond(
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let rule = serde_json::from_value(json!({"from":child,"headers":{"Referer":null}}))?;
+        let options = super::super::browsers::LaunchOptions {
+            request_overrides: true,
+            ..Default::default()
+        };
+        let (mut browser, handler, directory) = launch_browser("frame-history", options).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let client = Client::connect(&browser).await?;
+            let storage = Arc::new(
+                StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                    .await?,
+            );
+            let policy = Policy::new(&[], &[rule])?;
+            let original = policy.install_with_client(client.clone(), &page).await?;
+            let mut tabs =
+                Tabs::install(&page, storage, &Default::default(), None, false, policy).await?;
+            page.goto(site.origin.as_str()).await?;
+            tabs.confirm_capture(original.as_ref()).await?;
+            let first = tabs
+                .state
+                .lock()
+                .await
+                .prepared
+                .values()
+                .flatten()
+                .next()
+                .ok_or_else(|| anyhow!("no OOPIF listener"))?
+                .session
+                .clone();
+            page.find_element("a").await?.click().await?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while page.find_element("#next").await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await?;
+            tabs.timeout = Duration::from_secs(2);
+            page.screenshot(chromiumoxide::page::ScreenshotParams::builder().build())
+                .await?;
+            tabs.confirm_capture(original.as_ref()).await?;
+            page.evaluate("history.back(); true").await?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !tabs
+                    .state
+                    .lock()
+                    .await
+                    .prepared
+                    .values()
+                    .flatten()
+                    .any(|listener| listener.session != first)
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await?;
+            tabs.confirm_capture(original.as_ref()).await
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a cross-site iframe"]
+    async fn live_frame_session_loss_blocks_confirmation_until_target_removal() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let _ = request.respond(
+                Response::from_string("<body>fixture</body>")
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let child = site.origin.replace("127.0.0.1", "localhost");
+        let rule = serde_json::from_value(json!({"from":child,"headers":{"Referer":null}}))?;
+        let (mut browser, handler, directory) =
+            launch_browser("lost-frame", Default::default()).await?;
+        let result: Result<()> = async {
+            for during_setup in [false, true] {
+                let page = browser.new_page("about:blank").await?;
+                let observer = Client::connect(&browser).await?;
+                let (client, reject) = observer.clone().with_held_command("Fetch.enable", |_| {});
+                let storage = Arc::new(
+                    StorageState::install_with_client(client, &page, None, &site.origin).await?,
+                );
+                let mut tabs = Tabs::install(
+                    &page,
+                    storage,
+                    &Default::default(),
+                    None,
+                    false,
+                    Policy::new(&[], std::slice::from_ref(&rule))?,
+                )
+                .await?;
+                page.goto(site.origin.as_str()).await?;
+                let mut events = observer.subscribe();
+                page.evaluate(format!(
+                    "document.body.innerHTML = '<iframe src=\"{child}/frame\"></iframe>'; true"
+                ))
+                .await?;
+                let (target, session, parent) =
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        loop {
+                            let event = events.recv().await?;
+                            if event.method == "Target.attachedToTarget"
+                                && event.params["targetInfo"]["type"] == "iframe"
+                            {
+                                return Ok::<_, anyhow::Error>((
+                                    event.params["targetInfo"]["targetId"].clone(),
+                                    event.params["sessionId"].clone(),
+                                    event.session_id,
+                                ));
+                            }
+                        }
+                    })
+                    .await??;
+                if !during_setup {
+                    reject
+                        .send(Ok(()))
+                        .map_err(|_| anyhow!("frame setup not held"))?;
+                    tabs.confirm_capture(None).await?;
+                } else {
+                    reject
+                        .send(Err(anyhow!(
+                            "CDP command failed: Session with given id not found."
+                        )))
+                        .map_err(|_| anyhow!("frame setup not held"))?;
+                }
+                if !during_setup {
+                    observer
+                        .call(
+                            parent.as_deref(),
+                            "Target.detachFromTarget",
+                            json!({"sessionId":session}),
+                        )
+                        .await?;
+                }
+                let info = observer
+                    .call(None, "Target.getTargetInfo", json!({"targetId":target}))
+                    .await?;
+                ensure!(
+                    info["targetInfo"]["targetId"] == target,
+                    "fixture frame vanished; during setup={during_setup}"
+                );
+                tabs.timeout = Duration::from_millis(300);
+                let error = tabs.confirm_capture(None).await.err().ok_or_else(|| {
+                    anyhow!("accepted live unprotected frame; during setup={during_setup}")
+                })?;
+                ensure!(error.to_string().contains("within 300ms"), "{error}");
+                tabs.timeout = Duration::from_secs(5);
+                page.evaluate("document.querySelector('iframe').remove(); true")
+                    .await?;
                 tabs.confirm_capture(None).await?;
                 page.close().await?;
             }

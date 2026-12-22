@@ -121,6 +121,10 @@ Keep the protocol unchanged and the destination origin literal. Only use
 trusted destinations: even POST bodies go to the new server. Never put secrets
 in headers. Cross-origin rewrites drop original credentials and custom headers.
 
+With active overrides, back and forward load the page again instead of restoring
+a frozen copy, so its frames get the same rules. The browser's HTTP cache and
+service workers can still serve resources without making a request.
+
 ## Use one profile for a whole run
 
 **Run settings** > **Replacement profile** ① applies one profile to every suite in the run. The CLI's

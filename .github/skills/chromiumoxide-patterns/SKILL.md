@@ -34,6 +34,8 @@ description: 'Use when changing Chromium launch, CDP commands, request intercept
 1. Gate popup requests until setup succeeds. The initial main document can block the Network reply; require its `Network.requestWillBeSent` ID and the popup target ID as `frameId` on both events. An iframe can be the first Document in a blank popup. Test a held reply separately from a withheld command. Track redirects under both Network and Fetch IDs; retire both aliases together.
 1. Route interception events on the [connection task](../../../src/test/cdp.rs) before buffering in bounded session queues. Record overflow at enqueue time, shared across override sessions but local to each Basic Auth-only listener. Keep target setup separate and preserve general navigation events. Never evict a live redirect policy: Fetch-only chains may lack a terminal event, so fail at the shared capture limit.
 1. Distinguish original, popup and frame Fetch sessions. Latch original detachment on the connection task even before tab tracking starts. Rendering has a separate session; allow unrelated detaches and iframe replacement.
+1. Keep a detached override frame pending, including session loss during setup, until destruction, exact `Target.getTargetInfo` absence, or a prepared replacement. `Target.getTargets` can omit a live paused iframe. Never block the event tracker waiting for a replacement.
+1. Disable the back/forward cache only for jobs with resolved request overrides. Cached pages can retain detached iframe targets across navigations. Verify navigation away and back with `prior_document_frame_does_not_block_captures_after_navigation`.
 1. Latch non-cancellation Fetch rejections on the connection task before reply delivery, even for unmatched requests and auth challenges. Keep local validation and timeout errors sticky too. Test an independently closed child with a real rejected reply withheld from its listener.
 1. Before confirming a capture, checkpoint the serial target tracker and then the Fetch listeners. Recheck the tracker for replacement sessions after each drain. Drain each session once within one deadline, not until network idle.
 
@@ -52,6 +54,7 @@ cargo test --lib rejected_fetch_setup_never_releases -- --ignored
 cargo test --lib protected_popup_detach_and_overflow -- --ignored
 cargo test --lib child_continuation_errors_survive_popup_removal -- --ignored
 cargo test --lib original_fetch_detach_invalidates -- --ignored
+cargo test --lib live_frame_session_loss_blocks -- --ignored
 cargo test --lib capture_waits_for_in_flight_and_queued -- --ignored
 cargo test --lib -- --ignored popup_document_can_bootstrap capture_waits_for_replacement_frame
 ```

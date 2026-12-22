@@ -240,6 +240,9 @@ Scenario, suite, then workspace, in list order: first match wins per request,
 including each redirect hop. The same matcher replaces a whole inherited rule.
 Use `disabled: true` with just the same `from` and optional `regex` to mask it,
 or `requestOverrides: []` to clear all inherited rules.
+Active overrides disable Chromium's back/forward cache so frames receive
+fresh interception sessions on history navigation. The HTTP cache and
+service workers can still serve resources without an outgoing request.
 
 ## Files, Replacements, and Credentials
 

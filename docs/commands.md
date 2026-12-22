@@ -812,12 +812,17 @@ never switch to it. Only a popup's main document may start while Chromium
 acknowledges network tracking. An iframe in a blank popup must wait for
 setup like other resources. Before accepting a screenshot, Regressify waits for
 pending override setup and request handling, including replacement frame
-sessions, within `elementTimeout` and the overall scenario deadline. It does
-not wait for the site to become idle.
+sessions, within `elementTimeout` and the overall scenario deadline. If a
+frame loses interception, Chromium must confirm the frame is gone or a
+replacement listener must be ready within that same deadline. Regressify
+does not wait for the site to become idle.
 A failed or timed-out check marks that capture failed and leaves its reference
 untouched. Earlier successful checkpoints remain valid. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.
-Do not rely on interception for requests served from cache or by service workers.
+When a capture has active request overrides, Regressify disables Chromium's
+back/forward cache. History navigation loads the document again so its frames
+receive fresh interception sessions. This does not disable the HTTP cache;
+do not rely on interception for responses served from cache or by service workers.
 
 Request events are queued separately for each Chromium session. With overrides
 enabled, a lost event or a failure to continue a request or authentication
