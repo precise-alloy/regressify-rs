@@ -30,7 +30,7 @@ Verified: 2026-12-22
   placeholders, peer isolation, and unchanged historical references.
 - [Capture selectors](../../src/test/capture.rs) keep `save.selector` independent
   from scenario `selector` and retain save/`FINAL` filenames. The last applicable
-  own save suppresses the automatic final and its wait/preparation, not explicit
+  own save stays pending through closing hooks and replaces `FINAL`, not explicit
   plural `selectors` or a consumer's final after prerequisite saves. The ignored
   `selector_saves_and_final_captures_match_pixels_and_inventory` regression in
   [scenario tests](../../src/test/test_scenario.rs) checks pixels, filtering,

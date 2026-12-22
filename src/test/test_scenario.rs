@@ -253,17 +253,23 @@ pub(crate) fn capture_progress_keys(
     )
 }
 
+fn terminal_save_index(scenario: &TestScenario, viewport: Option<&str>) -> Option<usize> {
+    if scenario.selectors.is_some() {
+        return None;
+    }
+    let actions = scenario.actions.as_ref()?;
+    let index = actions
+        .iter()
+        .rposition(|action| action_applies_to_viewport(action, viewport))?;
+    matches!(actions[index], TestAction::Save(_)).then_some(index)
+}
+
 fn scenario_final_screenshot_types(
     scenario: &TestScenario,
     viewport: Option<&str>,
 ) -> Result<Vec<ScreenshotType>> {
     let screenshot_types = final_screenshot_types(scenario)?;
-    let last_action = scenario
-        .actions
-        .iter()
-        .flatten()
-        .rfind(|action| action_applies_to_viewport(action, viewport));
-    if scenario.selectors.is_none() && matches!(last_action, Some(TestAction::Save(_))) {
+    if terminal_save_index(scenario, viewport).is_some() {
         Ok(Vec::new())
     } else {
         Ok(screenshot_types)
@@ -399,11 +405,15 @@ impl ScenarioPage<'_> {
         self.check_original()
     }
 
-    async fn confirm_capture(&mut self) -> Result<()> {
+    async fn confirm_interception(&self) -> Result<()> {
         if let Some(tabs) = &self.tabs {
             tabs.confirm_capture(self.interception.as_ref()).await?;
         }
-        self.check_original()?;
+        self.check_original()
+    }
+
+    async fn confirm_capture(&mut self) -> Result<()> {
+        self.confirm_interception().await?;
         let pending = self.pending.as_ref().ok_or_else(|| {
             super::capture::artifact_write_error(
                 "Failed to confirm screenshot",
@@ -503,11 +513,7 @@ impl ScenarioPage<'_> {
             },
             action,
         )
-        .await?;
-        if self.pending.is_some() {
-            self.confirm_capture().await?;
-        }
-        Ok(())
+        .await
     }
 }
 
@@ -878,6 +884,9 @@ async fn run_scenario_capture_inner(
         );
         for action in &needs_actions {
             active.exec(browser, ctx, &hooks, action).await?;
+            if active.pending.is_some() {
+                active.confirm_capture().await?;
+            }
         }
     }
 
@@ -891,8 +900,14 @@ async fn run_scenario_capture_inner(
                 .filter(|action| action_applies_to_viewport(action, viewport_label))
                 .count()
         );
-        for action in actions {
+        let terminal = terminal_save_index(scenario, viewport_label);
+        for (index, action) in actions.iter().enumerate() {
             active.exec(browser, ctx, &hooks, action).await?;
+            // A terminal save replaces FINAL. Keep its marker through closing
+            // hooks, including when trailing actions are skipped for this viewport.
+            if active.pending.is_some() && terminal.is_none_or(|last| index < last) {
+                active.confirm_capture().await?;
+            }
         }
     }
 
@@ -906,7 +921,11 @@ async fn run_scenario_capture_inner(
 
     active.runtime.ensure_no_pending_dialog()?;
     if screenshot_types.is_empty() {
-        return active.check_interception().await;
+        return if active.pending.is_some() {
+            active.confirm_capture().await
+        } else {
+            active.confirm_interception().await
+        };
     }
 
     // Apply postInteractionWait from resolved config
@@ -2008,7 +2027,21 @@ mod tests {
                 <body style="height:3900px;margin:0;background:green">
                 <div id="card" style="position:absolute;top:3000px;width:150px;height:150px;background:red"></div>
                 <script>addEventListener('scroll', () => {
-                  if (scrollY > 0) fetch('/blocked').catch(() => {});
+                  if (scrollY <= 0) return;
+                  if (location.pathname !== '/closing') {
+                    fetch('/blocked').catch(() => {});
+                    return;
+                  }
+                  // The closing hook checks readiness after save has written its PNG.
+                  // Hold it until the rejected override is observable, not on a timer.
+                  let started = false, settled = false;
+                  Object.defineProperty(document, 'readyState', {get() {
+                    if (!started) {
+                      started = true;
+                      fetch('/blocked').catch(() => {}).finally(() => settled = true);
+                    }
+                    return settled ? 'complete' : 'loading';
+                  }});
                 }, {once:true});</script>"#)
                 .with_header(tiny_http::Header::from_bytes("Content-Type","text/html").unwrap()));
         })?;
@@ -2029,6 +2062,8 @@ mod tests {
                 "scenarios":[
                     {"id":"last","url":site.origin,"actions":[
                         {"save":"early","selector":"viewport"},{"save":"late","selector":"#card"}]},
+                    {"id":"closing","url":format!("{}/closing",site.origin),"actions":[
+                        {"save":"early","selector":"viewport"},{"save":"terminal","selector":"#card"}]},
                     {"id":"final","url":site.origin,"selector":"#card"},
                     {"id":"many","url":site.origin,"selectors":["viewport","#card"]}
                 ]
@@ -2040,6 +2075,8 @@ mod tests {
         let targets = [
             ("last", ScreenshotType::Step("early".into()), false),
             ("last", ScreenshotType::Step("late".into()), true),
+            ("closing", ScreenshotType::Step("early".into()), false),
+            ("closing", ScreenshotType::Step("terminal".into()), true),
             ("final", ScreenshotType::Final, true),
             ("many", ScreenshotType::Viewport, false),
             ("many", ScreenshotType::Selector("#card".into()), true),
