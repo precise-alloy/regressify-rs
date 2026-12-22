@@ -1777,8 +1777,10 @@ can add the first setting, and undo restores the original text. Explicit `null`
 or `~` values remain invalid, as do blank suite, viewport, structured data, and JSON documents.
 
 In YAML data files, `.inf`, `-.inf`, and `.nan` appear as `null` in the
-parsed view. Saving unrelated edits keeps the original YAML values. This
-does not allow non-finite numbers in configuration or request overrides.
+parsed view. Saving unrelated edits keeps the original YAML values, even
+under nested data keys named `requestOverrides`. The top-level override
+list and configuration documents still reject non-finite numbers. Save As
+rejects conversion to JSON rather than replacing these numbers with `null`.
 
 Source has local YAML/JSON schema completion. Suggestions appear while typing
 property names, supported values, and documented examples; Ctrl+Space opens the menu

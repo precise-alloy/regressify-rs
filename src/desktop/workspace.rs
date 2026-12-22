@@ -725,6 +725,10 @@ impl Workspace {
         );
         let source = if format == open.document.format {
             open.document.source().to_string()
+        } else if open.document.kind == DocumentKind::Data && format == Format::Json {
+            // The Data view maps non-finite YAML numbers to null. A conversion
+            // must not write those nulls, especially as suite header removals.
+            format.serialize(&Format::Yaml.parse(open.document.source())?)?
         } else {
             format.serialize(&open.document.value()?)?
         };
@@ -1954,15 +1958,39 @@ mod tests {
             open.document.value().unwrap(),
             json!({"upperBound":null,"limits":[null,null,3.5],"name":"updated"})
         );
+        for (data, expected) in [
+            (
+                "items: [{requestOverrides: {x: .inf}}]\n",
+                json!({"items":[{"requestOverrides":{"x":null}}]}),
+            ),
+            (
+                "nested: {requestOverrides: [-.inf]}\n",
+                json!({"nested":{"requestOverrides":[null]}}),
+            ),
+            (
+                "- requestOverrides: .nan\n",
+                json!([{"requestOverrides":null}]),
+            ),
+        ] {
+            open.document.set_source(data.into()).unwrap();
+            workspace.save(&mut open).unwrap();
+            assert_eq!(open.document.value().unwrap(), expected);
+            assert_eq!(
+                fs::read_to_string(directory.path().join(&path)).unwrap(),
+                data
+            );
+        }
+        let saved = open.document.saved_source().to_owned();
         for invalid in [
             "upperBound: .inf\nupperBound: 5\n",
+            "items: [{requestOverrides: {x: .inf, x: 1}}]\n",
             "requestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Test: .inf\n",
         ] {
             open.document.set_source(invalid.into()).unwrap();
             assert!(workspace.save(&mut open).is_err());
             assert_eq!(
                 fs::read_to_string(directory.path().join(&path)).unwrap(),
-                draft
+                saved
             );
         }
         let mut suite = workspace.create_suite("invalid-number").unwrap();
@@ -2551,6 +2579,22 @@ mod tests {
         assert!(workspace.save_as(&template, relative).is_err());
         assert!(!directory.path().join(relative).exists());
         assert_eq!(template.document.source(), "unknownSuiteField: true\n");
+
+        let template = workspace.create_document(
+            Path::new("common/limits.yaml"),
+            DocumentKind::Data,
+            "scenarios:\n  - url: https://example.test/\n    requestOverrides:\n      - from: https://example.test/\n        headers: {X-Test: .inf}\n",
+        ).unwrap();
+        for path in [
+            "visual_tests/limits.tests.yaml",
+            "visual_tests/limits.tests.json",
+        ] {
+            assert!(
+                workspace.save_as(&template, Path::new(path)).is_err(),
+                "{path}"
+            );
+            assert!(!directory.path().join(path).exists());
+        }
     }
 
     #[cfg(unix)]

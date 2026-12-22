@@ -26,6 +26,7 @@ impl UniqueJsonValue {
         #[derive(Clone, Copy)]
         struct Visitor {
             data: bool,
+            root: bool,
         }
 
         impl<'de> serde::de::DeserializeSeed<'de> for Visitor {
@@ -83,7 +84,10 @@ impl UniqueJsonValue {
                 mut sequence: A,
             ) -> Result<Value, A::Error> {
                 let mut values = Vec::new();
-                while let Some(value) = sequence.next_element_seed(self)? {
+                while let Some(value) = sequence.next_element_seed(Visitor {
+                    root: false,
+                    ..self
+                })? {
                     values.push(value);
                 }
                 Ok(Value::Array(values))
@@ -101,7 +105,9 @@ impl UniqueJsonValue {
                     // Suite profiles and desktop drafts read this tree before typed
                     // validation. A duplicate key inside a header can itself be private.
                     let child = Visitor {
-                        data: self.data && key != "requestOverrides",
+                        // Nested Data keys can share a setting's name without being settings.
+                        data: self.data && !(self.root && key == "requestOverrides"),
+                        root: false,
                     };
                     let value = map.next_value_seed(child).map_err(|error| {
                         if key == "requestOverrides" {
@@ -117,6 +123,8 @@ impl UniqueJsonValue {
                 Ok(Value::Object(values))
             }
         }
-        deserializer.deserialize_any(Visitor { data }).map(Self)
+        deserializer
+            .deserialize_any(Visitor { data, root: true })
+            .map(Self)
     }
 }
