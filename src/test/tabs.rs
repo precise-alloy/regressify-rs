@@ -430,6 +430,7 @@ impl Tabs {
         // Basic Auth is tab-local. Checkpoint the selected session, not healthy
         // background requests. Overrides still cover every session.
         let all_sessions = self.override_failure.is_some();
+        let original_session = original.map(|listener| listener.session.clone());
         if !self.includes_original_requests() {
             original = None;
         }
@@ -446,10 +447,22 @@ impl Tabs {
                     .await?;
                 setups.wait().await?;
                 let state = self.state.lock().await;
+                // Retired sessions no longer have a listener checkpoint. Their
+                // submitted continuations still have to settle before promotion.
+                let retiring = self.override_failure.as_ref().is_some_and(|failure| {
+                    failure.has_retired_continuation(|session| {
+                        original_session.as_deref() == Some(session)
+                            || state
+                                .prepared
+                                .values()
+                                .flatten()
+                                .any(|listener| listener.session.as_ref() == session)
+                    })
+                });
                 if !self.capture_ready(&state)? {
                     continue;
                 }
-                if !state.pending_frames.is_empty() {
+                if retiring || !state.pending_frames.is_empty() {
                     drop(state);
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
@@ -1251,6 +1264,127 @@ mod tests {
                 page.evaluate("document.querySelector('iframe').remove(); true")
                     .await?;
                 tabs.confirm_capture(None).await?;
+                page.close().await?;
+            }
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and loopback child targets"]
+    async fn retired_override_sessions_wait_for_outstanding_continuations() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let html = if request.url() == "/frame" {
+                "<script>fetch('/held').catch(() => {})</script>"
+            } else {
+                "<body>fixture</body>"
+            };
+            let _ = request.respond(
+                Response::from_string(html)
+                    .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let child = site.origin.replace("127.0.0.1", "localhost");
+        let rule = serde_json::from_value(json!({"from":child,"headers":{"Referer":null}}))?;
+        let (mut browser, handler, directory) =
+            launch_browser("retired", Default::default()).await?;
+        let result: Result<()> = async {
+            for (popup, canceled) in [(true, false), (false, false), (true, true), (false, true)] {
+                let page = browser.new_page("about:blank").await?;
+                let observer = Client::connect(&browser).await?;
+                let held = Arc::new(tokio::sync::Notify::new());
+                let signal = held.clone();
+                // Keep the reply outstanding before the connection records it;
+                // delaying delivery to the listener would already latch the error.
+                let (client, release) =
+                    observer
+                        .clone()
+                        .with_held_command("Fetch.continueRequest", move |method| {
+                            if method == "Fetch.continueRequest" {
+                                signal.notify_one();
+                            }
+                        });
+                let storage = Arc::new(
+                    StorageState::install_with_client(client, &page, None, &site.origin).await?,
+                );
+                let tabs = Tabs::install(
+                    &page,
+                    storage,
+                    &Default::default(),
+                    None,
+                    false,
+                    Policy::new(&[], std::slice::from_ref(&rule))?,
+                )
+                .await?;
+                page.goto(site.origin.as_str()).await?;
+                if popup {
+                    page.evaluate(
+                        "setTimeout(() => window.child = window.open('about:blank'), 0); true",
+                    )
+                    .await?;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while tabs.state.lock().await.prepared.len() < 2 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    let target = tabs
+                        .state
+                        .lock()
+                        .await
+                        .prepared
+                        .keys()
+                        .find(|id| **id != tabs.original)
+                        .unwrap()
+                        .clone();
+                    page.evaluate("window.child.location = '/held'; true")
+                        .await?;
+                    tokio::time::timeout(Duration::from_secs(10), held.notified()).await?;
+                    observer
+                        .call(None, "Target.closeTarget", json!({"targetId": target}))
+                        .await?;
+                } else {
+                    page.evaluate(format!(
+                        "document.body.innerHTML = '<iframe src=\"{child}/frame\"></iframe>'; true"
+                    ))
+                    .await?;
+                    tokio::time::timeout(Duration::from_secs(10), held.notified()).await?;
+                    page.evaluate("document.querySelector('iframe').remove(); true")
+                        .await?;
+                }
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while tabs.state.lock().await.prepared.len() != 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                let mut confirmation = std::pin::pin!(tabs.confirm_capture(None));
+                ensure!(
+                    tokio::time::timeout(Duration::from_millis(100), confirmation.as_mut())
+                        .await
+                        .is_err(),
+                    "confirmed before retired continuation settled; popup={popup}"
+                );
+                let message = if canceled {
+                    "Target closed."
+                } else {
+                    "rejected continuation"
+                };
+                release
+                    .send(Err(anyhow!("CDP command failed: {message}")))
+                    .map_err(|_| anyhow!("command not held"))?;
+                ensure!(
+                    confirmation.await.is_ok() == canceled,
+                    "wrong result for popup={popup}, canceled={canceled}"
+                );
                 page.close().await?;
             }
             Ok(())

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -49,8 +49,47 @@ struct PendingReply {
 
 struct FetchContinuation {
     failure: RequestFailure,
+    session: Arc<str>,
     message: &'static str,
     deadline: tokio::time::Instant,
+}
+
+impl FetchContinuation {
+    fn new(
+        failure: &RequestFailure,
+        session: Arc<str>,
+        message: &'static str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
+        // One serial listener owns each session. The reply, not the listener,
+        // retires this entry, even if its target disappears in the meantime.
+        anyhow::ensure!(
+            failure
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session.clone()),
+            "Concurrent Fetch continuations on one session"
+        );
+        Ok(Self {
+            failure: failure.clone(),
+            session,
+            message,
+            deadline,
+        })
+    }
+}
+
+impl Drop for FetchContinuation {
+    fn drop(&mut self) {
+        self.failure
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.session);
+    }
 }
 
 impl PendingReply {
@@ -69,11 +108,16 @@ impl PendingReply {
     fn should_retain(&self) -> bool {
         // Detached listeners no longer own a receiver. Keep observing their
         // submitted continuations only until the original command deadline.
-        !self.sender.is_closed()
-            || self
-                .continuation
-                .as_ref()
-                .is_some_and(|c| tokio::time::Instant::now() < c.deadline)
+        if !self.sender.is_closed() {
+            return true;
+        }
+        self.continuation.as_ref().is_some_and(|continuation| {
+            if tokio::time::Instant::now() < continuation.deadline {
+                return true;
+            }
+            continuation.failure.record(continuation.message);
+            false
+        })
     }
 }
 
@@ -101,18 +145,33 @@ impl Checkpoint {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct RequestFailure(Arc<OnceLock<&'static str>>);
+pub(super) struct RequestFailure(Arc<RequestHealth>);
+
+#[derive(Default)]
+struct RequestHealth {
+    error: OnceLock<&'static str>,
+    pending: Mutex<HashSet<Arc<str>>>,
+}
 
 impl RequestFailure {
     pub fn record(&self, message: &'static str) {
-        let _ = self.0.set(message);
+        let _ = self.0.error.set(message);
     }
 
     pub fn check(&self) -> Result<()> {
-        match self.0.get() {
+        match self.0.error.get() {
             Some(message) => Err(anyhow!("{message}")),
             None => Ok(()),
         }
+    }
+
+    pub fn has_retired_continuation(&self, live: impl Fn(&str) -> bool) -> bool {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| !live(id))
     }
 }
 
@@ -608,18 +667,19 @@ impl Client {
 
     pub async fn continue_fetch(
         &self,
-        session: &str,
+        session: &Arc<str>,
         method: &'static str,
         params: Value,
         failure: &RequestFailure,
         message: &'static str,
     ) -> Result<Value> {
         let timeout = Duration::from_secs(30);
-        let continuation = FetchContinuation {
-            failure: failure.clone(),
+        let continuation = FetchContinuation::new(
+            failure,
+            session.clone(),
             message,
-            deadline: tokio::time::Instant::now() + timeout,
-        };
+            tokio::time::Instant::now() + timeout,
+        )?;
         self.call_inner(Some(session), method, params, timeout, Some(continuation))
             .await
     }
@@ -677,36 +737,45 @@ mod tests {
     #[test]
     fn detached_fetch_replies_distinguish_rejection_from_cancellation() {
         let failure = RequestFailure::default();
-        let detached = |deadline| {
+        let detached = |failure: &RequestFailure, deadline| {
             let (sender, receiver) = oneshot::channel();
             drop(receiver);
             PendingReply {
                 sender,
-                continuation: Some(FetchContinuation {
-                    failure: failure.clone(),
-                    message: "Cannot continue browser request",
-                    deadline,
-                }),
+                continuation: Some(
+                    FetchContinuation::new(
+                        failure,
+                        "fixture".into(),
+                        "Cannot continue browser request",
+                        deadline,
+                    )
+                    .unwrap(),
+                ),
             }
         };
         let now = tokio::time::Instant::now();
         let deadline = now + Duration::from_secs(30);
-        assert!(!detached(now).should_retain());
         for result in [
             Ok(Value::Null),
             Err(anyhow!("CDP command failed: Invalid InterceptionId.")),
             Err(anyhow!("CDP command failed: Target closed.")),
         ] {
-            detached(deadline).send(result);
+            detached(&failure, deadline).send(result);
             failure.check().unwrap();
+            assert!(!failure.has_retired_continuation(|_| false));
         }
-        let rejected = detached(deadline);
+        let rejected = detached(&failure, deadline);
         assert!(rejected.should_retain());
+        assert!(failure.has_retired_continuation(|_| false));
         rejected.send(Err(anyhow!("CDP command failed: private-sentinel")));
         assert_eq!(
             failure.check().unwrap_err().to_string(),
             "Cannot continue browser request"
         );
+        let expired = RequestFailure::default();
+        assert!(!detached(&expired, now).should_retain());
+        assert!(expired.check().is_err());
+        assert!(!expired.has_retired_continuation(|_| false));
     }
 
     #[test]
