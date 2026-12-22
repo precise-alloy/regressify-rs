@@ -836,8 +836,9 @@ immediately after Chromium rejects the request. If a live popup loses its
 request handler, Regressify closes it and fails the capture. Losing the
 original page's interception session also fails the capture, even if Chromium
 can still render a screenshot. Normal request cancellation, popup closure
-and frame replacement are allowed. A success or cancellation that arrives
-after the Fetch command deadline does not undo the timeout.
+and frame replacement are allowed. Regressify does not send a queued command
+to resume a request or answer an authentication challenge after its Fetch
+deadline. A late success or cancellation does not undo a timeout.
 
 A capture can track up to 4,096 redirect chains at once. Chromium does not always
 provide a Network ID, so some chains cannot be retired until the capture

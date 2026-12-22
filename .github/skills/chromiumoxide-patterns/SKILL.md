@@ -37,7 +37,7 @@ description: 'Use when changing Chromium launch, CDP commands, request intercept
 1. Keep a detached override frame pending, including session loss during setup, until destruction, exact `Target.getTargetInfo` absence, or a prepared replacement. `Target.getTargets` can omit a live paused iframe. Never block the event tracker waiting for a replacement.
 1. Disable the back/forward cache only for jobs with resolved request overrides. Cached pages can retain detached iframe targets across navigations. Verify navigation away and back with `prior_document_frame_does_not_block_captures_after_navigation`.
 1. Latch non-cancellation Fetch rejections on the connection task before reply delivery, even for unmatched requests and auth challenges. Keep local validation and timeout errors sticky too. Test an independently closed child with a real rejected reply withheld from its listener.
-1. Track outstanding continuation replies through listener retirement. A target checkpoint does not prove that earlier commands on other sessions have settled. Check the original deadline on reply and pruning before removing the pending entry. Only timely cancellation is benign. Test delayed settlement separately from delayed listener delivery.
+1. Track outstanding continuation replies through listener retirement. A target checkpoint does not prove that earlier commands on other sessions have settled. Check the original deadline before CDP submission, on reply and on pruning. A queued command can outlive its caller. Only timely cancellation is benign. Test delayed settlement separately from delayed listener delivery.
 1. Before confirming a capture, checkpoint the serial target tracker and then the Fetch listeners. Recheck the tracker for replacement sessions after each drain. Drain each session once within one deadline, not until network idle.
 
 The runtime uses a vendored selector engine for CSS/text/XPath/shadow DOM and CDP contexts for cross-origin frames. Preserve that contract rather than substituting raw querySelector. All user scripts execute inside Chromium; do not launch Node or attach Playwright. Use explicit expression evaluation for classic scripts rather than implicit function-call detection.
@@ -50,6 +50,7 @@ cargo test --lib test::actionability::tests
 cargo test --lib test::runtime::tests
 cargo test --lib test::interception::tests
 cargo test --lib test::cdp::tests
+cargo test --lib expired_queued_continuations_leave_requests_paused -- --ignored
 cargo test --lib test::browser_tests::request_overrides_ -- --ignored
 cargo test --lib rejected_fetch_setup_never_releases -- --ignored
 cargo test --lib protected_popup_detach_and_overflow -- --ignored

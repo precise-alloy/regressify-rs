@@ -101,19 +101,35 @@ impl Drop for FetchContinuation {
 }
 
 impl PendingReply {
-    fn send(self, mut result: Result<Value>) {
-        // The response can beat the next pruning pass. Latch expiry or
-        // rejection before dropping the pending entry, even after detach.
-        if let Some(continuation) = self.continuation {
-            if continuation.expire_if_due() {
-                result = Err(anyhow!("Timed out waiting for CDP Fetch continuation"));
-            } else if let Err(error) = &result
-                && !super::interception::is_canceled_request_error(error)
-            {
-                continuation.failure.record(continuation.message);
-            }
+    fn before_deadline(self) -> Option<Self> {
+        if self
+            .continuation
+            .as_ref()
+            .is_some_and(FetchContinuation::expire_if_due)
+        {
+            // Expiry must be visible before retiring the pending entry and
+            // waking the listener, even if it already stopped waiting.
+            drop(self.continuation);
+            let _ = self
+                .sender
+                .send(Err(anyhow!("Timed out waiting for CDP Fetch continuation")));
+            return None;
         }
-        let _ = self.sender.send(result);
+        Some(self)
+    }
+
+    fn send(self, result: Result<Value>) {
+        // A reply may be the first event after the deadline, before pruning.
+        let Some(reply) = self.before_deadline() else {
+            return;
+        };
+        if let Some(continuation) = reply.continuation
+            && let Err(error) = &result
+            && !super::interception::is_canceled_request_error(error)
+        {
+            continuation.failure.record(continuation.message);
+        }
+        let _ = reply.sender.send(result);
     }
 
     fn should_retain(&self) -> bool {
@@ -458,9 +474,13 @@ impl Client {
                 tokio::select! {
                     request = receiver.recv() => {
                         let Some(request) = request else { break };
-                        match connection.submit_command(request.method.into(), request.session.map(SessionId::from), request.params) {
-                            Ok(id) => { pending.insert(id, request.reply); }
-                            Err(_) => request.reply.send(Err(anyhow!("Cannot serialize CDP command"))),
+                        // A timeout does not retract a queued request. Never resume
+                        // a pause or answer an auth challenge after its deadline.
+                        if let Some(reply) = request.reply.before_deadline() {
+                            match connection.submit_command(request.method.into(), request.session.map(SessionId::from), request.params) {
+                                Ok(id) => { pending.insert(id, reply); }
+                                Err(_) => reply.send(Err(anyhow!("Cannot serialize CDP command"))),
+                            }
                         }
                     }
                     message = connection.next() => {
@@ -741,6 +761,99 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback authentication challenge"]
+    async fn expired_queued_continuations_leave_requests_paused() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let mut response = Response::from_string("<link rel=icon href='data:,'><body>fixture")
+                .with_header(Header::from_bytes("Content-Type", "text/html").unwrap());
+            if request.url() == "/auth" {
+                response = response.with_status_code(401).with_header(
+                    Header::from_bytes("WWW-Authenticate", "Basic realm=\"fixture\"").unwrap(),
+                );
+            }
+            let _ = request.respond(response);
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("queued-fetch", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page(site.origin.as_str()).await?;
+            let client = Client::connect(&browser).await?;
+            let session = client.attach(page.target_id().as_ref()).await?;
+            let mut events = client.subscribe();
+            client
+                .call(
+                    Some(&session),
+                    "Fetch.enable",
+                    json!({"handleAuthRequests":true}),
+                )
+                .await?;
+            page.evaluate("fetch('/auth').catch(() => {}); true")
+                .await?;
+            for (event, method) in [
+                ("Fetch.requestPaused", "Fetch.continueRequest"),
+                ("Fetch.authRequired", "Fetch.continueWithAuth"),
+            ] {
+                let id = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let message = events.recv().await?;
+                        if message.method == event
+                            && message.session_id.as_deref() == Some(&session)
+                        {
+                            return Ok::<_, anyhow::Error>(message.params["requestId"].clone());
+                        }
+                    }
+                })
+                .await??;
+                let mut params = json!({"requestId":id});
+                if method == "Fetch.continueWithAuth" {
+                    params["authChallengeResponse"] = json!({"response":"CancelAuth"});
+                }
+                let failure = RequestFailure::default();
+                let (sender, receiver) = oneshot::channel();
+                let reply = PendingReply {
+                    sender,
+                    continuation: Some(FetchContinuation::new(
+                        &failure,
+                        session.as_str().into(),
+                        "expired continuation",
+                        tokio::time::Instant::now(),
+                    )?),
+                };
+                client
+                    .requests
+                    .send(Request {
+                        session: Some(session.clone()),
+                        method,
+                        params: params.clone(),
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| anyhow!("command queue closed"))?;
+                let error = tokio::time::timeout(Duration::from_secs(10), receiver)
+                    .await??
+                    .unwrap_err();
+                anyhow::ensure!(
+                    error.to_string().contains("Timed out") && failure.check().is_err()
+                );
+                anyhow::ensure!(!failure.has_retired_continuation(|_| false));
+                // A timeout reply alone cannot prove that the command was not sent.
+                // Chromium must still accept the same pause ID exactly once.
+                client.call(Some(&session), method, params).await?;
+            }
+            page.close().await?;
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
     #[test]
     fn detached_fetch_replies_distinguish_rejection_from_cancellation() {
         let failure = RequestFailure::default();
@@ -783,6 +896,10 @@ mod tests {
         assert!(!detached(&expired, now).should_retain());
         assert!(expired.check().is_err());
         assert!(!expired.has_retired_continuation(|_| false));
+        let queued = RequestFailure::default();
+        assert!(detached(&queued, now).before_deadline().is_none());
+        assert!(queued.check().is_err());
+        assert!(!queued.has_retired_continuation(|_| false));
 
         // A response can be the first connection event after the deadline,
         // so no pruning pass has observed expiry yet.
