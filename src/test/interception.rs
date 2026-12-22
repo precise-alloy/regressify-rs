@@ -182,24 +182,30 @@ impl Policy {
                         let pass_through = params.as_ref().is_ok_and(|params| {
                             params.get("url").is_none() && params.get("headers").is_none()
                         });
+                        let message = if pass_through {
+                            "Cannot continue browser request"
+                        } else {
+                            "Cannot apply browser request override"
+                        };
                         let result = match params {
                             Ok(params) => {
                                 client
-                                    .call(Some(&session), "Fetch.continueRequest", params)
+                                    .continue_fetch(
+                                        &session,
+                                        "Fetch.continueRequest",
+                                        params,
+                                        &failure,
+                                        message,
+                                    )
                                     .await
                             }
                             Err(error) => Err(error),
                         };
                         if let Err(error) = result {
-                            // A child may detach during redirect cleanup. Latch
-                            // the failure before yielding or losing its listener.
+                            // Compilation and timeout failures have no CDP reply.
                             let canceled = is_canceled_request_error(&error);
                             if !canceled {
-                                failure.record(if pass_through {
-                                    "Cannot continue browser request"
-                                } else {
-                                    "Cannot apply browser request override"
-                                });
+                                failure.record(message);
                             }
                             if submitted && let Some(id) = event.params["requestId"].as_str() {
                                 redirects.lock().await.take(None, Some(id));
@@ -238,16 +244,19 @@ impl Policy {
                             challenge,
                             attempted.insert(request_id.to_string()),
                         );
+                        let message = "Cannot continue browser authentication";
                         if let Err(error) = client
-                            .call(
-                                Some(&session),
+                            .continue_fetch(
+                                &session,
                                 "Fetch.continueWithAuth",
                                 json!({"requestId": request_id, "authChallengeResponse": response}),
+                                &failure,
+                                message,
                             )
                             .await
                             && !is_canceled_request_error(&error)
                         {
-                            failure.record("Cannot continue browser authentication");
+                            failure.record(message);
                             return Err(error);
                         }
                     }
@@ -302,7 +311,7 @@ pub(super) fn target_detached(error: &anyhow::Error) -> bool {
     )
 }
 
-fn is_canceled_request_error(error: &anyhow::Error) -> bool {
+pub(super) fn is_canceled_request_error(error: &anyhow::Error) -> bool {
     // A subresource request can be aborted by the page (e.g. AbortController or navigation)
     // while Fetch.requestPaused is in flight. Chromium rejects the stale requestId with a
     // protocol error, which must not stop the Fetch listener for subsequent requests.

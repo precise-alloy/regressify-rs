@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: a popup could close between Chromium rejecting a continuation
+  and the listener reading its reply. The [CDP connection](src/test/cdp.rs)
+  now records the rejection first, including for authentication challenges.
 - Resolved: [scenario setup](src/test/test_scenario.rs) now tracks script-opened
   popups for Basic Auth even without tab or touch actions. A loopback challenge
   verifies credentials reach the popup without an authenticated opener.

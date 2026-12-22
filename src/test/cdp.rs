@@ -39,7 +39,42 @@ struct Request {
     session: Option<String>,
     method: &'static str,
     params: Value,
-    reply: oneshot::Sender<Result<Value>>,
+    reply: PendingReply,
+}
+
+struct PendingReply {
+    sender: oneshot::Sender<Result<Value>>,
+    continuation: Option<FetchContinuation>,
+}
+
+struct FetchContinuation {
+    failure: RequestFailure,
+    message: &'static str,
+    deadline: tokio::time::Instant,
+}
+
+impl PendingReply {
+    fn send(self, result: Result<Value>) {
+        // The next CDP event can remove the child before its listener polls
+        // this reply. Record the rejection in connection order, not task order.
+        if let Some(continuation) = self.continuation
+            && let Err(error) = &result
+            && !super::interception::is_canceled_request_error(error)
+        {
+            continuation.failure.record(continuation.message);
+        }
+        let _ = self.sender.send(result);
+    }
+
+    fn should_retain(&self) -> bool {
+        // Detached listeners no longer own a receiver. Keep observing their
+        // submitted continuations only until the original command deadline.
+        !self.sender.is_closed()
+            || self
+                .continuation
+                .as_ref()
+                .is_some_and(|c| tokio::time::Instant::now() < c.deadline)
+    }
 }
 
 struct ConnectionTask(tokio::task::JoinHandle<()>);
@@ -300,14 +335,14 @@ impl Client {
         let events = Arc::new(EventRouter::new());
         let event_sender = events.clone();
         let task = tokio::spawn(async move {
-            let mut pending: HashMap<CallId, oneshot::Sender<Result<Value>>> = HashMap::new();
+            let mut pending: HashMap<CallId, PendingReply> = HashMap::new();
             loop {
                 tokio::select! {
                     request = receiver.recv() => {
                         let Some(request) = request else { break };
                         match connection.submit_command(request.method.into(), request.session.map(SessionId::from), request.params) {
                             Ok(id) => { pending.insert(id, request.reply); }
-                            Err(_) => { let _ = request.reply.send(Err(anyhow!("Cannot serialize CDP command"))); }
+                            Err(_) => request.reply.send(Err(anyhow!("Cannot serialize CDP command"))),
                         }
                     }
                     message = connection.next() => {
@@ -318,7 +353,7 @@ impl Client {
                                         Some(error) => Err(anyhow!("CDP command failed: {}", error.message)),
                                         None => Ok(response.result.unwrap_or(Value::Null)),
                                     };
-                                    let _ = reply.send(result);
+                                    reply.send(result);
                                 }
                             }
                             Some(Ok(Message::Event(event))) => event_sender.dispatch(event),
@@ -326,10 +361,10 @@ impl Client {
                         }
                     }
                 }
-                pending.retain(|_, reply| !reply.is_closed());
+                pending.retain(|_, reply| reply.should_retain());
             }
             for (_, reply) in pending {
-                let _ = reply.send(Err(anyhow!("CDP connection closed")));
+                reply.send(Err(anyhow!("CDP connection closed")));
             }
         });
         Ok(Self {
@@ -399,7 +434,7 @@ impl Client {
                                 let _ = downstream.send(request).await;
                             }
                             Ok(Err(error)) => {
-                                let _ = request.reply.send(Err(error));
+                                request.reply.send(Err(error));
                             }
                             Err(_) => {}
                         }
@@ -416,23 +451,25 @@ impl Client {
     pub(super) fn with_held_reply(
         mut self,
         method: &'static str,
-    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        prepare: impl FnOnce(&mut Value) + Send + 'static,
+    ) -> (Self, oneshot::Receiver<bool>, oneshot::Sender<()>) {
         // Forward the command immediately, withholding only its real response.
         let (sender, mut receiver) = mpsc::channel::<Request>(64);
         let downstream = std::mem::replace(&mut self.requests, sender);
         let (received, held) = oneshot::channel();
         let (release, wait) = oneshot::channel();
         tokio::spawn(async move {
-            let mut gate = Some((received, wait));
+            let mut gate = Some((received, wait, prepare));
             while let Some(mut request) = receiver.recv().await {
                 if request.method == method
-                    && let Some((received, wait)) = gate.take()
+                    && let Some((received, wait, prepare)) = gate.take()
                 {
+                    prepare(&mut request.params);
                     let (reply, response) = oneshot::channel();
-                    let original = std::mem::replace(&mut request.reply, reply);
+                    let original = std::mem::replace(&mut request.reply.sender, reply);
                     tokio::spawn(async move {
                         if let Ok(result) = response.await {
-                            let _ = received.send(());
+                            let _ = received.send(result.is_ok());
                             let _ = wait.await;
                             let _ = original.send(result);
                         }
@@ -480,7 +517,10 @@ impl Client {
                         session: Some(session.to_string()),
                         method,
                         params,
-                        reply,
+                        reply: PendingReply {
+                            sender: reply,
+                            continuation: None,
+                        },
                     })
                     .await
                     .map_err(|_| anyhow!("CDP connection closed during {method}"))?;
@@ -506,6 +546,36 @@ impl Client {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        self.call_inner(session, method, params, timeout, None)
+            .await
+    }
+
+    pub async fn continue_fetch(
+        &self,
+        session: &str,
+        method: &'static str,
+        params: Value,
+        failure: &RequestFailure,
+        message: &'static str,
+    ) -> Result<Value> {
+        let timeout = Duration::from_secs(30);
+        let continuation = FetchContinuation {
+            failure: failure.clone(),
+            message,
+            deadline: tokio::time::Instant::now() + timeout,
+        };
+        self.call_inner(Some(session), method, params, timeout, Some(continuation))
+            .await
+    }
+
+    async fn call_inner(
+        &self,
+        session: Option<&str>,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+        continuation: Option<FetchContinuation>,
+    ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         tokio::time::timeout(timeout, async {
             self.requests
@@ -513,7 +583,10 @@ impl Client {
                     session: session.map(str::to_string),
                     method,
                     params,
-                    reply,
+                    reply: PendingReply {
+                        sender: reply,
+                        continuation,
+                    },
                 })
                 .await
                 .map_err(|_| anyhow!("CDP connection closed during {}", method))?;
@@ -544,6 +617,41 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_fetch_replies_distinguish_rejection_from_cancellation() {
+        let failure = RequestFailure::default();
+        let detached = |deadline| {
+            let (sender, receiver) = oneshot::channel();
+            drop(receiver);
+            PendingReply {
+                sender,
+                continuation: Some(FetchContinuation {
+                    failure: failure.clone(),
+                    message: "Cannot continue browser request",
+                    deadline,
+                }),
+            }
+        };
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        assert!(!detached(now).should_retain());
+        for result in [
+            Ok(Value::Null),
+            Err(anyhow!("CDP command failed: Invalid InterceptionId.")),
+            Err(anyhow!("CDP command failed: Target closed.")),
+        ] {
+            detached(deadline).send(result);
+            failure.check().unwrap();
+        }
+        let rejected = detached(deadline);
+        assert!(rejected.should_retain());
+        rejected.send(Err(anyhow!("CDP command failed: private-sentinel")));
+        assert_eq!(
+            failure.check().unwrap_err().to_string(),
+            "Cannot continue browser request"
+        );
+    }
 
     #[test]
     fn popup_loss_notifies_the_tracker_once_on_exit_or_first_overflow() {
