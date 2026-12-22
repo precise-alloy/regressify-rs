@@ -104,8 +104,13 @@ impl Policy {
             return Ok(None);
         }
         let session = client.attach(page.target_id().as_ref()).await?;
-        self.install_session(client, &session, RequestTarget::Original)
-            .await
+        self.install_session(
+            client,
+            &session,
+            RequestTarget::Original,
+            page.target_id().as_ref(),
+        )
+        .await
     }
 
     pub(super) async fn install_session(
@@ -113,18 +118,25 @@ impl Policy {
         client: Client,
         session: &str,
         target: RequestTarget,
+        target_id: &str,
     ) -> Result<Option<Interception>> {
         let commands = self.commands(target == RequestTarget::Popup);
         if commands.is_empty() {
             return Ok(None);
         }
-        let listener = self.listen(client.clone(), session, target)?;
+        let listener = self.listen(client.clone(), session, target, target_id)?;
         client.call_all(session, commands).await?;
         listener.check()?;
         Ok(Some(listener))
     }
 
-    fn listen(&self, client: Client, session: &str, target: RequestTarget) -> Result<Interception> {
+    fn listen(
+        &self,
+        client: Client,
+        session: &str,
+        target: RequestTarget,
+        target_id: &str,
+    ) -> Result<Interception> {
         let Self {
             entries,
             rules,
@@ -142,7 +154,7 @@ impl Policy {
         let (popup_ready, mut ready) =
             if target == RequestTarget::Popup && self.overrides_requests() {
                 let (send, receive) = tokio::sync::oneshot::channel();
-                (Some(send), Some(receive))
+                (Some(send), Some((target_id.to_owned(), receive)))
             } else {
                 (None, None)
             };
@@ -154,9 +166,14 @@ impl Policy {
                     .recv()
                     .await
                     .map_err(|_| anyhow!("Fetch event stream closed"))?;
+                // Chromium uses the popup target ID for its main frame.
+                // Same-session iframes also emit Document events.
+                let popup_main_frame = ready.as_ref().is_some_and(|(main_frame, _)| {
+                    event.params["frameId"].as_str() == Some(main_frame.as_str())
+                });
                 match event.method.as_str() {
                     "Network.requestWillBeSent"
-                        if ready.is_some()
+                        if popup_main_frame
                             && document_id.is_none()
                             && event.params["type"] == "Document" =>
                     {
@@ -169,13 +186,14 @@ impl Policy {
                     }
                     "Fetch.requestPaused" => {
                         // Chromium can defer Network.enable's reply until the initial
-                        // document commits. Only that document may use its matching
-                        // Network event as proof that tracking is already active.
-                        let tracked_document = event.params["resourceType"] == "Document"
+                        // document commits. Only its matching Network event proves
+                        // that tracking is already active.
+                        let tracked_document = popup_main_frame
+                            && event.params["resourceType"] == "Document"
                             && document_id
                                 .as_deref()
                                 .is_some_and(|id| event.params["networkId"] == id);
-                        if !tracked_document && let Some(ack) = ready.take() {
+                        if !tracked_document && let Some((_, ack)) = ready.take() {
                             ack.await
                                 .map_err(|_| anyhow!("Popup setup was cancelled"))?;
                         }

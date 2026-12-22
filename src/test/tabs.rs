@@ -178,7 +178,7 @@ impl Tabs {
                                 RequestTarget::Frame
                             };
                             policy
-                                .install_session(connection.clone(), session, kind)
+                                .install_session(connection.clone(), session, kind, target)
                                 .await?
                         } else {
                             None
@@ -948,51 +948,59 @@ mod tests {
         let (mut browser, handler, directory) =
             launch_browser("popup-network", Default::default()).await?;
         let result: Result<()> = async {
-            let page = browser.new_page("about:blank").await?;
-            let (client, held, release) = Client::connect(&browser)
-                .await?
-                .with_held_reply("Network.enable", |_| {});
-            let storage = Arc::new(
-                StorageState::install_with_client(client.clone(), &page, None, &site.origin)
-                    .await?,
-            );
-            let tabs = Tabs::install(
-                &page,
-                storage,
-                &Default::default(),
-                None,
-                false,
-                Policy::new(&[], &[rule])?,
-            )
-            .await?;
-            page.goto(site.origin.as_str()).await?;
-            let mut events = client.observe_pauses();
-            page.evaluate("setTimeout(() => window.open('/child'), 0); true")
+            for blank in [false, true] {
+                let page = browser.new_page("about:blank").await?;
+                let (client, held, release) = Client::connect(&browser)
+                    .await?
+                    .with_held_reply("Network.enable", |_| {});
+                let storage = Arc::new(
+                    StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                        .await?,
+                );
+                let tabs = Tabs::install(
+                    &page,
+                    storage,
+                    &Default::default(),
+                    None,
+                    false,
+                    Policy::new(&[], std::slice::from_ref(&rule))?,
+                )
                 .await?;
-            // A paused subresource proves the initial document actually executed.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                ensure!(held.await?, "Network.enable failed");
-                loop {
-                    let event = events.recv().await?;
-                    if event.method == "Fetch.requestPaused"
-                        && event.params["request"]["url"] == format!("{}/resource", site.origin)
-                    {
-                        return Ok::<_, anyhow::Error>(());
+                page.goto(site.origin.as_str()).await?;
+                let mut events = client.observe_pauses();
+                let url = if blank { "about:blank" } else { "/child" };
+                page.evaluate(format!(
+                    "setTimeout(() => window.popup = window.open('{url}'), 0); true"
+                )).await?;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    ensure!(held.await?, "Network.enable failed");
+                    if blank {
+                        // This popup's first HTTP document belongs to a same-process child.
+                        let url = format!("{}/resource", site.origin);
+                        page.evaluate(format!(
+                            "popup.document.body.innerHTML = '<iframe src=\"{url}\"></iframe>'; true"
+                        )).await?;
                     }
-                }
-            })
-            .await??;
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(200), resource.notified())
-                    .await
-                    .is_err(),
-                "popup resource escaped before the Network reply"
-            );
-            release
-                .send(())
-                .map_err(|_| anyhow!("Network reply was not held"))?;
-            tokio::time::timeout(Duration::from_secs(30), resource.notified()).await?;
-            tabs.confirm_capture(None).await
+                    loop {
+                        let event = events.recv().await?;
+                        if event.params["request"]["url"] == format!("{}/resource", site.origin) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                })
+                .await??;
+                ensure!(
+                    tokio::time::timeout(Duration::from_millis(200), resource.notified())
+                        .await
+                        .is_err(),
+                    "popup resource escaped before the Network reply"
+                );
+                release.send(()).map_err(|_| anyhow!("Network reply was not held"))?;
+                tokio::time::timeout(Duration::from_secs(30), resource.notified()).await?;
+                tabs.confirm_capture(None).await?;
+                page.close().await?;
+            }
+            Ok(())
         }
         .await;
         browser.close().await?;
