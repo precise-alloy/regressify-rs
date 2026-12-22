@@ -346,7 +346,8 @@ async fn install_tab_tracker_for_actions<'a>(
         needs_tabs |= matches!(action, TestAction::SwitchTab(_) | TestAction::CloseTab(_));
         has_touch |= action.uses_touch();
     }
-    if needs_tabs || has_touch || policy.overrides_requests() {
+    // Page scripts can open an authenticated popup without a tab action.
+    if needs_tabs || has_touch || policy.enabled() {
         Ok(Some(
             super::tabs::Tabs::install(page, storage, resolved, viewport, has_touch, policy)
                 .await?,
@@ -1991,6 +1992,71 @@ mod tests {
         }
         assert_eq!(std::fs::read(historical)?, historical_bytes);
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback popup"]
+    async fn basic_auth_tracks_script_popups_without_tab_actions() -> Result<()> {
+        use super::super::{
+            browser_tests::{auth_site, launch_browser},
+            interception::Policy,
+            storage_state::StorageState,
+        };
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        let credentials_seen = Arc::new(AtomicBool::new(false));
+        let site = auth_site("Basic dXNlcjpwYXNz", credentials_seen.clone(), None)?;
+        let (mut browser, handler, directory) =
+            launch_browser("auth-no-actions", Default::default()).await?;
+        let result: Result<()> = async {
+            let page = browser.new_page("about:blank").await?;
+            let storage =
+                Arc::new(StorageState::install(&browser, &page, None, &site.origin).await?);
+            let policy = Policy::new(
+                &[crate::types::BasicAuth {
+                    origin: site.origin.clone(),
+                    username: "user".into(),
+                    password: "pass".into(),
+                }],
+                &[],
+            )?;
+            let original = policy.install_with_client(storage.client(), &page).await?;
+            let tabs = install_tab_tracker_for_actions(
+                &page,
+                storage,
+                &Default::default(),
+                policy,
+                None,
+                std::iter::empty(),
+            )
+            .await?
+            .ok_or_else(|| anyhow!("missing Basic Auth tab tracker"))?;
+            // A fresh origin prevents cached opener credentials from satisfying the challenge.
+            page.evaluate(format!(
+                "setTimeout(() => window.open('{}'), 0); true",
+                site.origin
+            ))
+            .await?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !credentials_seen.load(Ordering::Relaxed) {
+                    tabs.check().await?;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            tabs.confirm_capture(original.as_ref()).await?;
+            page.close().await?;
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
     }
 
     #[tokio::test]
