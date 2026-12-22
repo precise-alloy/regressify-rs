@@ -79,6 +79,14 @@ impl FetchContinuation {
             deadline,
         })
     }
+
+    fn expire_if_due(&self) -> bool {
+        if tokio::time::Instant::now() < self.deadline {
+            return false;
+        }
+        self.failure.record(self.message);
+        true
+    }
 }
 
 impl Drop for FetchContinuation {
@@ -93,14 +101,17 @@ impl Drop for FetchContinuation {
 }
 
 impl PendingReply {
-    fn send(self, result: Result<Value>) {
-        // The next CDP event can remove the child before its listener polls
-        // this reply. Record the rejection in connection order, not task order.
-        if let Some(continuation) = self.continuation
-            && let Err(error) = &result
-            && !super::interception::is_canceled_request_error(error)
-        {
-            continuation.failure.record(continuation.message);
+    fn send(self, mut result: Result<Value>) {
+        // The response can beat the next pruning pass. Latch expiry or
+        // rejection before dropping the pending entry, even after detach.
+        if let Some(continuation) = self.continuation {
+            if continuation.expire_if_due() {
+                result = Err(anyhow!("Timed out waiting for CDP Fetch continuation"));
+            } else if let Err(error) = &result
+                && !super::interception::is_canceled_request_error(error)
+            {
+                continuation.failure.record(continuation.message);
+            }
         }
         let _ = self.sender.send(result);
     }
@@ -111,13 +122,9 @@ impl PendingReply {
         if !self.sender.is_closed() {
             return true;
         }
-        self.continuation.as_ref().is_some_and(|continuation| {
-            if tokio::time::Instant::now() < continuation.deadline {
-                return true;
-            }
-            continuation.failure.record(continuation.message);
-            false
-        })
+        self.continuation
+            .as_ref()
+            .is_some_and(|continuation| !continuation.expire_if_due())
     }
 }
 
@@ -776,6 +783,44 @@ mod tests {
         assert!(!detached(&expired, now).should_retain());
         assert!(expired.check().is_err());
         assert!(!expired.has_retired_continuation(|_| false));
+
+        // A response can be the first connection event after the deadline,
+        // so no pruning pass has observed expiry yet.
+        for result in [
+            Ok(Value::Null),
+            Err(anyhow!("CDP command failed: Target closed.")),
+            Err(anyhow!("CDP command failed: Invalid InterceptionId.")),
+        ] {
+            let late = RequestFailure::default();
+            detached(&late, now).send(result);
+            assert!(
+                late.check().is_err(),
+                "late reply cleared the pending capture"
+            );
+            assert!(!late.has_retired_continuation(|_| false));
+        }
+    }
+
+    #[test]
+    fn expired_fetch_reply_notifies_a_still_listening_handler() {
+        let failure = RequestFailure::default();
+        let (sender, mut receiver) = oneshot::channel();
+        let reply = PendingReply {
+            sender,
+            continuation: Some(
+                FetchContinuation::new(
+                    &failure,
+                    "fixture".into(),
+                    "Cannot continue browser request",
+                    tokio::time::Instant::now(),
+                )
+                .unwrap(),
+            ),
+        };
+        reply.send(Ok(Value::Null));
+        assert!(receiver.try_recv().unwrap().is_err());
+        assert!(failure.check().is_err());
+        assert!(!failure.has_retired_continuation(|_| false));
     }
 
     #[test]
