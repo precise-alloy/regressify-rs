@@ -1121,6 +1121,127 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires managed Chromium and a loopback popup"]
+    async fn child_continuation_errors_survive_popup_removal() -> Result<()> {
+        use super::super::browser_tests::{Site, launch_browser};
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let mut response = Response::from_string("<link rel=icon href='data:,'><body>fixture");
+            if request.url() == "/auth" {
+                response = response.with_status_code(401).with_header(
+                    Header::from_bytes("WWW-Authenticate", "Basic realm=\"fixture\"").unwrap(),
+                );
+            }
+            let _ = request.respond(
+                response.with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+            );
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("child-continuation", Default::default()).await?;
+        let result: Result<()> = async {
+            for (method, path) in [
+                ("Fetch.continueRequest", "/unmatched"),
+                ("Fetch.continueWithAuth", "/auth"),
+            ] {
+                let page = browser.new_page("about:blank").await?;
+                let observer = Client::connect(&browser).await?;
+                let waiting = Arc::new(tokio::sync::Notify::new());
+                let signal = waiting.clone();
+                let (client, reject) = observer.clone().with_held_command(method, move |name| {
+                    if name == method {
+                        signal.notify_one();
+                    }
+                });
+                let storage = Arc::new(
+                    StorageState::install_with_client(client, &page, None, &site.origin).await?,
+                );
+                let rule = serde_json::from_value(
+                    json!({"from":format!("{}/other",site.origin),"headers":{"Referer":null}}),
+                )?;
+                let policy = Policy::new(
+                    &[crate::types::BasicAuth {
+                        origin: site.origin.clone(),
+                        username: "user".into(),
+                        password: "pass".into(),
+                    }],
+                    &[rule],
+                )?;
+                let original = policy
+                    .install_with_client(observer.clone(), &page)
+                    .await?
+                    .unwrap();
+                let tabs =
+                    Tabs::install(&page, storage, &Default::default(), None, false, policy).await?;
+                page.goto(site.origin.as_str()).await?;
+                page.evaluate(
+                    "setTimeout(() => window.child = window.open('about:blank'), 0); true",
+                )
+                .await?;
+                let target = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        if let Some(target) = tabs
+                            .state
+                            .lock()
+                            .await
+                            .prepared
+                            .keys()
+                            .find(|id| **id != tabs.original)
+                            .cloned()
+                        {
+                            break target;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                page.evaluate(format!("window.child.location = '{path}'; true"))
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(30), waiting.notified()).await?;
+                reject
+                    .send(Err(anyhow!("CDP command failed: private-sentinel")))
+                    .map_err(|_| anyhow!("command not held"))?;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while tabs
+                        .state
+                        .lock()
+                        .await
+                        .prepared
+                        .get(&target)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|listener| listener.check().is_ok())
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                if !popup_is_gone(&observer, &target).await? {
+                    close_failed_popup(&observer, &target).await?;
+                }
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while tabs.state.lock().await.prepared.contains_key(&target) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                let error = original
+                    .check()
+                    .err()
+                    .ok_or_else(|| anyhow!("lost {method} failure after popup removal"))?;
+                ensure!(!error.to_string().contains("private-sentinel"));
+                ensure!(tabs.confirm_capture(Some(&original)).await.is_err());
+                page.close().await?;
+            }
+            Ok(())
+        }
+        .await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback popup"]
     async fn basic_auth_popup_failures_are_contained_to_the_affected_tab() -> Result<()> {
         use super::super::browser_tests::{Site, launch_browser};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

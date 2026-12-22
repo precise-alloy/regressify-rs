@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [Fetch](src/test/interception.rs) now retains failures to continue
+  unmatched requests and auth challenges across child removal when overrides
+  are enabled. `child_continuation_errors_survive_popup_removal` covers both.
 - Resolved: [child request queues](src/test/cdp.rs) now record overflow before
   a closing target can discard the failure. [Popup tracking](src/test/tabs.rs)
   verifies closure if the installed interception session detaches. The

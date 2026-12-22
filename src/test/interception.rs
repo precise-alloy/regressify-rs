@@ -191,17 +191,26 @@ impl Policy {
                             Err(error) => Err(error),
                         };
                         if let Err(error) = result {
+                            // A child may detach during redirect cleanup. Latch
+                            // the failure before yielding or losing its listener.
+                            let canceled = is_canceled_request_error(&error);
+                            if !canceled {
+                                failure.record(if pass_through {
+                                    "Cannot continue browser request"
+                                } else {
+                                    "Cannot apply browser request override"
+                                });
+                            }
                             if submitted && let Some(id) = event.params["requestId"].as_str() {
                                 redirects.lock().await.take(None, Some(id));
                             }
-                            if is_canceled_request_error(&error) {
+                            if canceled {
                                 continue;
                             }
                             if pass_through {
                                 return Err(error);
                             }
                             // Do not send the original request on failure or leave navigation paused.
-                            failure.record("Cannot apply browser request override");
                             let failed = json!({"requestId":event.params["requestId"],"errorReason":"Failed"});
                             if let Err(error) = client
                                 .call(Some(&session), "Fetch.failRequest", failed)
@@ -238,6 +247,7 @@ impl Policy {
                             .await
                             && !is_canceled_request_error(&error)
                         {
+                            failure.record("Cannot continue browser authentication");
                             return Err(error);
                         }
                     }
