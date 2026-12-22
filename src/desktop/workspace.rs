@@ -1928,6 +1928,50 @@ mod tests {
     }
 
     #[test]
+    fn yaml_data_non_finite_values_survive_unrelated_saves_without_relaxing_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(directory.path()).unwrap();
+        let path = Path::new("common").join("limits.yaml");
+        let source = "upperBound: .inf # unlimited\nlimits: [-.inf, .nan, 3.5]\nname: original\n";
+        fs::create_dir_all(directory.path().join("common")).unwrap();
+        fs::write(directory.path().join(&path), source).unwrap();
+        let entry = workspace
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == path)
+            .unwrap();
+        let mut open = workspace.open_document(entry).unwrap();
+        assert_eq!(open.document.kind, DocumentKind::Data);
+        let draft = source.replace("original", "updated");
+        open.document.set_source(draft.clone()).unwrap();
+        workspace.save(&mut open).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.path().join(&path)).unwrap(),
+            draft
+        );
+        assert_eq!(
+            open.document.value().unwrap(),
+            json!({"upperBound":null,"limits":[null,null,3.5],"name":"updated"})
+        );
+        for invalid in [
+            "upperBound: .inf\nupperBound: 5\n",
+            "requestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Test: .inf\n",
+        ] {
+            open.document.set_source(invalid.into()).unwrap();
+            assert!(workspace.save(&mut open).is_err());
+            assert_eq!(
+                fs::read_to_string(directory.path().join(&path)).unwrap(),
+                draft
+            );
+        }
+        let mut suite = workspace.create_suite("invalid-number").unwrap();
+        suite.document.set_source("scenarios: []\nrequestOverrides:\n  - from: https://example.test/\n    headers:\n      X-Test: .inf\n".into()).unwrap();
+        assert!(suite.document.value().is_err());
+        assert!(workspace.save(&mut suite).is_err());
+    }
+
+    #[test]
     fn invalid_and_duplicate_fields_cannot_be_saved() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(directory.path()).unwrap();

@@ -61,6 +61,10 @@ impl Format {
     }
 
     pub fn parse(self, source: &str) -> Result<Value> {
+        self.parse_for(source, None)
+    }
+
+    fn parse_for(self, source: &str, kind: Option<DocumentKind>) -> Result<Value> {
         ensure!(
             source.len() <= MAX_DOCUMENT_BYTES,
             "Document exceeds the 4 MiB editing limit"
@@ -76,14 +80,18 @@ impl Format {
                         .unwrap_or(error)
                 })
                 .context("Invalid JSON"),
-            Self::Yaml => serde_yaml::from_str::<UniqueJsonValue>(source)
-                .map(|value| value.0)
-                .map_err(|error| {
-                    serde_yaml::from_str::<serde::de::IgnoredAny>(source)
-                        .err()
-                        .unwrap_or(error)
-                })
-                .context("Invalid YAML"),
+            Self::Yaml => if kind == Some(DocumentKind::Data) {
+                UniqueJsonValue::from_yaml_data(source)
+            } else {
+                serde_yaml::from_str::<UniqueJsonValue>(source)
+            }
+            .map(|value| value.0)
+            .map_err(|error| {
+                serde_yaml::from_str::<serde::de::IgnoredAny>(source)
+                    .err()
+                    .unwrap_or(error)
+            })
+            .context("Invalid YAML"),
             Self::Text => {
                 ensure!(is_text(source), "Binary content cannot be edited as text");
                 Ok(Value::String(source.to_string()))
@@ -217,7 +225,7 @@ impl Document {
     }
 
     fn parse_value(&self, source: &str) -> Result<Value> {
-        let value = self.format.parse(source)?;
+        let value = self.format.parse_for(source, Some(self.kind))?;
         // The CLI parser distinguishes omitted YAML content from an explicit null.
         if self.kind == DocumentKind::Workspace
             && self.format == Format::Yaml
