@@ -24,9 +24,11 @@ and [desktop workspace paths](../../../src/desktop/workspace.rs).
    before treating a differing spelling as a case-only rename.
 1. Handle missing optional files separately from I/O errors. Revalidate at write,
    copy, delete, package, and open boundaries rather than trusting earlier UI input.
-1. Use same-directory temporary writes/copies. Preserve a valid destination on
-   failure and clean temporary artifacts; atomic replacement is not a transaction
-   or conflict detector for multiple concurrent writers.
+1. Use short, destination-independent temporary names in the same directory.
+   Create exclusively and clean only files this write created. Keep the
+   [staging sweep](../../../src/run_history/staging.rs) compatible with interrupted
+   owner writes. Preserve a valid destination on failure; atomic replacement is
+   not a transaction or conflict detector for multiple concurrent writers.
 
 ## Checks
 

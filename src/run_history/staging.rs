@@ -151,6 +151,8 @@ fn cleanup_container(container: &Path) -> Result<bool> {
         let name = name.to_str().context("Invalid staging file name")?;
         ensure!(
             matches!(name, ".lock" | OWNER_FILE | "files")
+                // An interrupted first owner write has no owner.json or payload yet.
+                || (owner.is_none() && crate::helpers::is_atomic_temporary_name(name))
                 || (name.starts_with(".owner.json.") && name.ends_with(".tmp")),
             "Unrecognized staging content retained at '{}'",
             container.display()
@@ -324,6 +326,28 @@ mod tests {
         drop(locked);
         assert!(cleanup_abandoned(temp.path()).is_empty());
         assert!(!container.exists());
+    }
+
+    #[test]
+    fn staging_cleanup_recognizes_interrupted_owner_writes_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(STAGING_ROOT);
+        for name in [
+            format!(".regressify-{}.tmp", uuid::Uuid::new_v4().simple()),
+            format!(".owner.json.{}.tmp", uuid::Uuid::new_v4()),
+        ] {
+            let container = root.join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir_all(&container).unwrap();
+            fs::write(container.join(name), b"partial").unwrap();
+            assert!(cleanup_abandoned(temp.path()).is_empty());
+            assert!(!container.exists());
+        }
+        let unknown = root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&unknown).unwrap();
+        let keep = unknown.join(".regressify-not-an-owner.tmp");
+        fs::write(&keep, b"other").unwrap();
+        assert!(!cleanup_abandoned(temp.path()).is_empty());
+        assert_eq!(fs::read(keep).unwrap(), b"other");
     }
 
     #[test]

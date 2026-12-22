@@ -450,7 +450,9 @@ Names must be non-empty portable filename components no longer than
 100 bytes; path separators, `__`, reserved Windows filename characters, and the
 `_diff` suffix are rejected. Reports list saved screenshots in action order
 before any final capture targets. Adding a selector does not change the
-`$<save-name>` filename suffix.
+`$<save-name>` filename suffix. The combined scenario ID, viewport label,
+save name, and file extensions must still fit the filesystem's filename
+limit. Temporary writes do not add a suffix to that combined name.
 
 If the last applicable action in the scenario is `save`, Regressify skips its
 automatic `FINAL` screenshot, including a singular scenario `selector` capture.

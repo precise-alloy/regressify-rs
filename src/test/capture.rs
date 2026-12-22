@@ -2119,6 +2119,29 @@ mod tests {
     }
 
     #[test]
+    fn long_save_names_support_pending_markers_and_promotion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut scenario = test_scenario();
+        scenario.id = Some("s".repeat(80));
+        let path = screenshot_path_in(
+            temp.path(),
+            &test_suite(),
+            &scenario,
+            &ScreenshotType::Step("a".repeat(100)),
+            Some(&"v".repeat(20)),
+        )?;
+        write_pending_screenshot(&path, error_icon_png())?;
+        assert!(read_error_marker(&path).is_some());
+        confirm_screenshot(&path)?;
+        assert!(read_error_marker(&path).is_none());
+        let reference = temp.path().join(path.file_name().unwrap());
+        crate::helpers::copy_file_atomically(&path, &reference)?;
+        assert_eq!(fs::read(reference)?, error_icon_png());
+        assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn pending_screenshots_require_a_writable_marker_before_publication() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("page__FINAL.png");

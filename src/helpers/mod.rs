@@ -21,6 +21,7 @@ pub use command::CommandExtensions;
 pub(crate) use command::spawn_background_group;
 pub use date_time::{NaiveTimeExtensions, elapsed_time, sleep_remaining_time};
 pub use http::HttpExtensions;
+pub(crate) use io::is_atomic_temporary_name;
 pub use io::{
     IOExtensions, copy_file_atomically, format_size, is_windows_reserved_path_component,
     write_file_atomically,
