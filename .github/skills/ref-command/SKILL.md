@@ -17,6 +17,8 @@ description: 'Use when changing or reviewing regressify ref, baseline capture, r
 1. Reference mode applies the active replacement profile in order (`--replacement-profile` -> `REPLACEMENT_PROFILE` -> suite `replacementProfile` -> `default`), running `script` items (`REGRESSIFY_MODE=ref`) and URL rules that specify `find` (`find -> ref`), while leaving rules without `find` untouched so `ref -> test` substitutions never leak into reference mode.
 1. Capture before promotion. Only successful screenshots may replace references;
    never delete good baselines first or promote error placeholders/sidecars.
+   A written PNG stays pending through its post-capture check. On error, mark
+   the pending target even if it exists, preserving confirmed saves and selectors.
 1. `promote_reference_captures` copies each PNG atomically, then rewrites its
    `.log.json` through `promote_capture_log`, carrying the capture's archive
    reference and recorded image simplification setting. The link binds to the
@@ -30,6 +32,7 @@ description: 'Use when changing or reviewing regressify ref, baseline capture, r
 
 ```sh
 cargo test --lib test::test_suites::tests
+cargo test --lib request_overrides_late_errors -- --ignored
 cargo test --lib compare::report_gen::tests
 cargo test --features desktop --lib desktop::worker::tests
 ```

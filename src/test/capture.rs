@@ -1589,6 +1589,24 @@ pub fn write_error_screenshots(
     viewport_label: Option<&str>,
     message: &str,
 ) -> Result<()> {
+    write_error_screenshots_with_pending(
+        test_suite,
+        scenario,
+        screenshot_types,
+        viewport_label,
+        message,
+        None,
+    )
+}
+
+pub(crate) fn write_error_screenshots_with_pending(
+    test_suite: &TestSuite,
+    scenario: &TestScenario,
+    screenshot_types: &[ScreenshotType],
+    viewport_label: Option<&str>,
+    message: &str,
+    pending: Option<&ScreenshotType>,
+) -> Result<()> {
     if screenshot_types.is_empty() {
         anyhow::bail!("Cannot write an error screenshot without capture targets");
     }
@@ -1604,15 +1622,15 @@ pub fn write_error_screenshots(
         let path = screenshot_path(test_suite, scenario, screenshot_type, viewport_label).map_err(
             |error| artifact_write_error("Failed to create error screenshot output path", error),
         )?;
-        write_error_screenshot_if_missing(&path, &marker_json)?;
+        write_error_screenshot(&path, &marker_json, pending == Some(screenshot_type))?;
     }
     Ok(())
 }
 
-/// Preserve a completed capture when a later action fails; otherwise create a
-/// marker-backed placeholder for the still-missing target.
-fn write_error_screenshot_if_missing(path: &Path, marker_json: &[u8]) -> Result<bool> {
-    if path.exists() {
+/// A PNG can exist before the post-capture check succeeds. Fail that target,
+/// but never invalidate a completed checkpoint because a later action failed.
+fn write_error_screenshot(path: &Path, marker_json: &[u8], pending: bool) -> Result<bool> {
+    if !pending && path.exists() {
         return Ok(false);
     }
     write_file_atomically(&error_marker_path(path), marker_json)
@@ -2105,9 +2123,16 @@ mod tests {
         .unwrap();
         fs::write(&screenshot, b"completed screenshot").unwrap();
 
-        assert!(!write_error_screenshot_if_missing(&screenshot, &marker_json).unwrap());
+        assert!(!write_error_screenshot(&screenshot, &marker_json, false).unwrap());
         assert_eq!(fs::read(&screenshot).unwrap(), b"completed screenshot");
         assert!(!error_marker_path(&screenshot).exists());
+
+        assert!(write_error_screenshot(&screenshot, &marker_json, true).unwrap());
+        assert_eq!(
+            read_error_marker(&screenshot).as_deref(),
+            Some("later action failed")
+        );
+        assert_eq!(fs::read(&screenshot).unwrap(), error_icon_png());
     }
 
     #[test]
@@ -2120,7 +2145,7 @@ mod tests {
         })
         .unwrap();
 
-        assert!(write_error_screenshot_if_missing(&screenshot, &marker_json).unwrap());
+        assert!(write_error_screenshot(&screenshot, &marker_json, false).unwrap());
         assert_eq!(fs::read(&screenshot).unwrap(), error_icon_png());
         assert_eq!(
             read_error_marker(&screenshot).as_deref(),
