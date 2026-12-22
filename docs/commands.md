@@ -814,11 +814,12 @@ interception on an owned popup or frame, the scenario fails even if you
 never switch to it. Only a popup's main document may start while Chromium
 acknowledges network tracking. An iframe in a blank popup must wait for
 setup like other resources. Before accepting a screenshot, Regressify waits for
-pending override setup and request handling, including replacement frame
+override setup and Chromium's replies to queued Fetch commands, including replacement frame
 sessions, within `elementTimeout` and the overall scenario deadline. If a
 frame loses interception, Chromium must confirm the frame is gone or a
 replacement listener must be ready within that same deadline. Regressify
-does not wait for the site to become idle.
+does not wait for HTTP responses or for the site to become idle. Use an
+explicit `wait` for visible content that depends on a response.
 A failed or timed-out check marks that capture failed and leaves its reference
 untouched. Earlier successful checkpoints remain valid. Rules do not edit responses,
 rewrite CSS contents, or bypass browser policies such as integrity checks.

@@ -5,6 +5,9 @@ are historical evidence, not open implementation tasks.
 
 ## Browser request overrides (2026-12-22)
 
+- Resolved: [scenario health checks](src/test/test_scenario.rs) no longer
+  reject a healthy selected popup for a Basic Auth request error on its
+  opener. The original Fetch session remains monitored after listener exit.
 - Resolved: [atomic writes](src/helpers/io.rs) could exceed the filename
   limit when adding a temporary suffix to a valid screenshot marker. Short
   temporary names now support long saves without changing published filenames.

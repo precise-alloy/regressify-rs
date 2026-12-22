@@ -17,12 +17,13 @@ use crate::{
     types::{BasicAuth, RequestOverride},
 };
 
-use super::cdp::{Checkpoint, Client, RequestFailure, RequestTarget};
+use super::cdp::{Checkpoint, Client, RequestFailure, RequestRegistration, RequestTarget};
 
 pub(super) struct Interception {
     pub session: Arc<str>,
     pub checkpoint: Checkpoint,
     pub failure: RequestFailure,
+    original_session: Option<RequestRegistration>,
     task: tokio::task::JoinHandle<Result<()>>,
     popup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -151,6 +152,13 @@ impl Policy {
         let failure = listener_failure.clone();
         let (mut events, checkpoint) =
             client.request_events(id.clone(), failure.clone(), target)?;
+        // A stopped Basic Auth listener is a tab-local failure, but the original
+        // session can still detach later. Observe it until scenario teardown.
+        let original_session = if target == RequestTarget::Original {
+            events.take_registration()
+        } else {
+            None
+        };
         let (popup_ready, mut ready) =
             if target == RequestTarget::Popup && self.overrides_requests() {
                 let (send, receive) = tokio::sync::oneshot::channel();
@@ -289,6 +297,7 @@ impl Policy {
             session: id,
             checkpoint,
             task,
+            original_session,
             failure: listener_failure,
             popup_ready,
         })
@@ -296,6 +305,16 @@ impl Policy {
 }
 
 impl Interception {
+    pub fn check_original_session(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.original_session
+                .as_ref()
+                .is_some_and(RequestRegistration::attached),
+            "Original page lost its Fetch session"
+        );
+        Ok(())
+    }
+
     pub fn confirm_popup_setup(&mut self) -> Result<()> {
         if let Some(ready) = self.popup_ready.take() {
             ready

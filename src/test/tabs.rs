@@ -419,6 +419,10 @@ impl Tabs {
         Ok(())
     }
 
+    pub fn includes_original_requests(&self) -> bool {
+        self.override_failure.is_some() || self.active == self.original
+    }
+
     pub async fn confirm_capture(&self, mut original: Option<&Interception>) -> Result<()> {
         let Some(setups) = &self.protected_setups else {
             return self.check().await;
@@ -426,7 +430,7 @@ impl Tabs {
         // Basic Auth is tab-local. Checkpoint the selected session, not healthy
         // background requests. Overrides still cover every session.
         let all_sessions = self.override_failure.is_some();
-        if !all_sessions && self.active != self.original {
+        if !self.includes_original_requests() {
             original = None;
         }
         tokio::time::timeout(self.timeout, async {

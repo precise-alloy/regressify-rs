@@ -378,23 +378,32 @@ async fn install_tab_tracker_for_actions<'a>(
 }
 
 impl ScenarioPage<'_> {
+    fn check_original(&self) -> Result<()> {
+        let Some(listener) = &self.interception else {
+            return Ok(());
+        };
+        if self
+            .tabs
+            .as_ref()
+            .is_some_and(|tabs| !tabs.includes_original_requests())
+        {
+            return listener.check_original_session();
+        }
+        listener.check()
+    }
+
     async fn check_interception(&self) -> Result<()> {
         if let Some(tabs) = &self.tabs {
             tabs.check().await?;
         }
-        if let Some(interception) = &self.interception {
-            interception.check()?;
-        }
-        Ok(())
+        self.check_original()
     }
 
     async fn confirm_capture(&mut self) -> Result<()> {
         if let Some(tabs) = &self.tabs {
             tabs.confirm_capture(self.interception.as_ref()).await?;
         }
-        if let Some(listener) = &self.interception {
-            listener.check()?;
-        }
+        self.check_original()?;
         let pending = self.pending.as_ref().ok_or_else(|| {
             super::capture::artifact_write_error(
                 "Failed to confirm screenshot",
@@ -1613,6 +1622,155 @@ mod tests {
             }
             Ok(())
         }.await;
+        browser.close().await?;
+        handler.await?;
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires managed Chromium and a loopback popup"]
+    async fn original_auth_rejection_is_local_but_session_loss_is_capture_wide() -> Result<()> {
+        use super::super::{
+            browser_tests::{Site, launch_browser},
+            interception::Policy,
+            runtime::Runtime,
+            storage_state::StorageState,
+        };
+        use crate::types::{SwitchTabAction, TabTarget};
+        use serde_json::json;
+        use std::time::Duration;
+        use tiny_http::{Header, Response};
+
+        let site = Site::new(|request| {
+            let mut response = Response::from_string("<link rel=icon href='data:,'><body>ready")
+                .with_header(Header::from_bytes("Content-Type", "text/html").unwrap());
+            if request.url() == "/auth" {
+                response = response.with_status_code(401).with_header(
+                    Header::from_bytes("WWW-Authenticate", "Basic realm=\"fixture\"").unwrap(),
+                );
+            }
+            let _ = request.respond(response);
+        })?;
+        let (mut browser, handler, directory) =
+            launch_browser("auth-opener", Default::default()).await?;
+        let result: Result<()> = async {
+            for (method, path, overrides, detach) in [
+                ("Fetch.continueRequest", "/held", false, false),
+                ("Fetch.continueWithAuth", "/auth", false, true),
+                ("Fetch.continueRequest", "/held", true, false),
+            ] {
+                let page = browser.new_page(site.origin.as_str()).await?;
+                let runtime = Runtime::new(&browser, &page).await?;
+                let client = runtime.client();
+                let storage = Arc::new(
+                    StorageState::install_with_client(client.clone(), &page, None, &site.origin)
+                        .await?,
+                );
+                let rules = [serde_json::from_value(
+                    json!({"from":format!("{}/other",site.origin),"headers":{"Referer":null}}),
+                )?];
+                let policy = Policy::new(
+                    &[crate::types::BasicAuth {
+                        origin: site.origin.clone(),
+                        username: "user".into(),
+                        password: "pass".into(),
+                    }],
+                    if overrides { &rules } else { &[] },
+                )?;
+                let held = Arc::new(tokio::sync::Notify::new());
+                let signal = held.clone();
+                let (opener, reject) = client.clone().with_held_command(method, move |name| {
+                    if name == method {
+                        signal.notify_one();
+                    }
+                });
+                let original = policy.install_with_client(opener, &page).await?.unwrap();
+                let mut tabs = super::super::tabs::Tabs::install(
+                    &page,
+                    storage.clone(),
+                    &Default::default(),
+                    None,
+                    false,
+                    policy,
+                )
+                .await?;
+                page.evaluate("setTimeout(() => window.open('/popup'), 0); true")
+                    .await?;
+                let action = |switch_tab| SwitchTabAction {
+                    switch_tab,
+                    url: None,
+                    viewport_names: None,
+                };
+                let (popup, popup_runtime, _) =
+                    tabs.switch(&browser, &action(TabTarget::New), &[]).await?;
+                let temp = tempfile::tempdir()?;
+                let mut pending = Some(pending_fixture(temp.path(), ScreenshotType::Final)?);
+                let mut active = ScenarioPage {
+                    page: popup,
+                    runtime: popup_runtime,
+                    storage,
+                    interception: Some(original),
+                    tabs: Some(tabs),
+                    pending: &mut pending,
+                };
+                page.evaluate(format!("fetch('{path}').catch(() => {{}}); true"))
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(10), held.notified()).await?;
+                reject
+                    .send(Err(anyhow!("CDP command failed: rejected continuation")))
+                    .unwrap();
+                let original = active.interception.as_ref().unwrap();
+                // The opener handler has exited, but its session can still detach later.
+                anyhow::ensure!(
+                    tokio::time::timeout(Duration::from_secs(10), original.checkpoint.wait())
+                        .await?
+                        .is_err()
+                );
+                anyhow::ensure!(original.check().is_err());
+                anyhow::ensure!(
+                    active.check_interception().await.is_err() == overrides,
+                    "wrong popup action health"
+                );
+                anyhow::ensure!(
+                    active.confirm_capture().await.is_err() == overrides,
+                    "wrong popup capture health"
+                );
+                anyhow::ensure!(active.pending.is_some() == overrides);
+                if !overrides {
+                    *active.pending = Some(pending_fixture(temp.path(), ScreenshotType::Final)?);
+                    if detach {
+                        let session = &active.interception.as_ref().unwrap().session;
+                        client
+                            .call(
+                                None,
+                                "Target.detachFromTarget",
+                                json!({"sessionId":session.as_ref()}),
+                            )
+                            .await?;
+                    } else {
+                        let (opener, runtime, _) = active
+                            .tabs
+                            .as_mut()
+                            .unwrap()
+                            .switch(&browser, &action(TabTarget::Original), &[])
+                            .await?;
+                        active.page = opener;
+                        active.runtime = runtime;
+                    }
+                    anyhow::ensure!(
+                        active.confirm_capture().await.is_err(),
+                        "lost opener failure; detached={detach}"
+                    );
+                    anyhow::ensure!(
+                        active.check_interception().await.is_err() && active.pending.is_some()
+                    );
+                }
+                page.close().await?;
+            }
+            Ok(())
+        }
+        .await;
         browser.close().await?;
         handler.await?;
         let _ = std::fs::remove_dir_all(directory);
