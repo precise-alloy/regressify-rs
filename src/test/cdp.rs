@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Result, anyhow};
 use chromiumoxide::{
@@ -65,6 +69,7 @@ pub(super) struct TrackedEvents {
     events: broadcast::Receiver<Event>,
     checks: mpsc::Receiver<oneshot::Sender<()>>,
     pending: Option<(usize, oneshot::Sender<()>)>,
+    route: Option<(Arc<EventRouter>, Arc<str>)>,
 }
 
 impl TrackedEvents {
@@ -75,6 +80,7 @@ impl TrackedEvents {
                 events,
                 checks,
                 pending: None,
+                route: None,
             },
             Checkpoint(sender),
         )
@@ -100,11 +106,99 @@ impl TrackedEvents {
     }
 }
 
+impl Drop for TrackedEvents {
+    fn drop(&mut self) {
+        if let Some((router, session)) = &self.route {
+            router
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session);
+        }
+    }
+}
+
+const EVENT_CAPACITY: usize = 1024;
+
+struct EventRouter {
+    general: broadcast::Sender<Event>,
+    targets: broadcast::Sender<Event>,
+    sessions: Mutex<HashMap<Arc<str>, broadcast::Sender<Event>>>,
+    #[cfg(test)]
+    pauses: broadcast::Sender<Event>,
+}
+
+impl EventRouter {
+    fn new() -> Self {
+        Self {
+            general: broadcast::channel(EVENT_CAPACITY).0,
+            targets: broadcast::channel(EVENT_CAPACITY).0,
+            sessions: Mutex::default(),
+            #[cfg(test)]
+            pauses: broadcast::channel(EVENT_CAPACITY).0,
+        }
+    }
+
+    fn request_events(self: &Arc<Self>, session: Arc<str>) -> Result<(TrackedEvents, Checkpoint)> {
+        let (sender, receiver) = broadcast::channel(EVENT_CAPACITY);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow!("CDP request router unavailable"))?;
+        anyhow::ensure!(
+            !sessions.contains_key(&session),
+            "Duplicate CDP request listener"
+        );
+        sessions.insert(session.clone(), sender);
+        let (mut events, checkpoint) = TrackedEvents::new(receiver);
+        events.route = Some((self.clone(), session));
+        Ok((events, checkpoint))
+    }
+
+    fn dispatch(&self, event: Event) {
+        // Route inline on the connection task: a forwarding task could lag
+        // behind a later command reply and let a checkpoint miss a pause.
+        if self.targets.receiver_count() > 0
+            && matches!(
+                event.method.as_str(),
+                "Target.attachedToTarget" | "Target.detachedFromTarget" | "Target.targetDestroyed"
+            )
+        {
+            let _ = self.targets.send(event.clone());
+        }
+        if let Some(id) = event.session_id.as_deref()
+            && (event.method.starts_with("Fetch.") || event.method.starts_with("Network."))
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = sessions.get(id) {
+                #[cfg(test)]
+                if event.method == "Fetch.requestPaused" && self.pauses.receiver_count() > 0 {
+                    let _ = self.pauses.send(event.clone());
+                }
+                if matches!(
+                    event.method.as_str(),
+                    "Fetch.requestPaused"
+                        | "Fetch.authRequired"
+                        | "Network.loadingFinished"
+                        | "Network.loadingFailed"
+                ) || (event.method == "Network.requestWillBeSent"
+                    && event.params["type"] == "Document")
+                {
+                    let _ = sender.send(event);
+                }
+                return;
+            }
+        }
+        // Navigation and other consumers attach their own non-Fetch sessions.
+        let _ = self.general.send(event);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Client {
     browser_ws: Arc<str>,
     requests: mpsc::Sender<Request>,
-    events: broadcast::Sender<Event>,
+    events: Arc<EventRouter>,
     _task: Arc<ConnectionTask>,
 }
 
@@ -124,7 +218,7 @@ impl Client {
         )
         .await??;
         let (requests, mut receiver) = mpsc::channel::<Request>(64);
-        let (events, _) = broadcast::channel(1024);
+        let events = Arc::new(EventRouter::new());
         let event_sender = events.clone();
         let task = tokio::spawn(async move {
             let mut pending: HashMap<CallId, oneshot::Sender<Result<Value>>> = HashMap::new();
@@ -148,7 +242,7 @@ impl Client {
                                     let _ = reply.send(result);
                                 }
                             }
-                            Some(Ok(Message::Event(event))) => { let _ = event_sender.send(event); }
+                            Some(Ok(Message::Event(event))) => event_sender.dispatch(event),
                             _ => break,
                         }
                     }
@@ -168,11 +262,20 @@ impl Client {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+        self.events.general.subscribe()
     }
 
-    pub fn tracked_events(&self) -> (TrackedEvents, Checkpoint) {
-        TrackedEvents::new(self.subscribe())
+    pub fn target_events(&self) -> (TrackedEvents, Checkpoint) {
+        TrackedEvents::new(self.events.targets.subscribe())
+    }
+
+    pub fn request_events(&self, session: Arc<str>) -> Result<(TrackedEvents, Checkpoint)> {
+        self.events.request_events(session)
+    }
+
+    #[cfg(test)]
+    pub fn observe_pauses(&self) -> broadcast::Receiver<Event> {
+        self.events.pauses.subscribe()
     }
 
     #[cfg(test)]
@@ -344,6 +447,55 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn request_queue_ignores_busy_peers_and_preserves_checkpoint_order() {
+        let router = Arc::new(EventRouter::new());
+        let (mut requests, checkpoint) = router.request_events("child".into()).unwrap();
+        let (mut peer, _) = router.request_events("peer".into()).unwrap();
+        let mut general = router.general.subscribe();
+        let mut targets = router.targets.subscribe();
+        let send = |session: &str, method: &str, id: u32| {
+            router.dispatch(Event {
+                method: method.into(),
+                session_id: Some(session.into()),
+                params: json!({"id":id}),
+            });
+        };
+        send("child", "Fetch.requestPaused", 1);
+        assert_eq!(requests.recv().await.unwrap().params["id"], 1);
+        // While the first continuation is outstanding, unrelated traffic must
+        // not displace the next pause or its terminal event.
+        send("child", "Fetch.requestPaused", 2);
+        for id in 0..1200 {
+            send("peer", "Fetch.requestPaused", id);
+            send("child", "Network.dataReceived", id);
+            send("peer", "Network.loadingFinished", id);
+        }
+        send("child", "Network.loadingFinished", 3);
+        assert!(matches!(
+            peer.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let mut done = std::pin::pin!(checkpoint.wait());
+        assert!(futures::poll!(&mut done).is_pending());
+        assert_eq!(requests.recv().await.unwrap().params["id"], 2);
+        send("child", "Fetch.authRequired", 4);
+        assert_eq!(requests.recv().await.unwrap().params["id"], 3);
+        assert!(futures::poll!(&mut done).is_pending());
+        assert_eq!(requests.recv().await.unwrap().params["id"], 4);
+        assert!(matches!(
+            futures::poll!(&mut done),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        send("runtime", "Network.loadingFinished", 5);
+        send("child", "Target.detachedFromTarget", 6);
+        assert_eq!(general.try_recv().unwrap().params["id"], 5);
+        assert_eq!(targets.try_recv().unwrap().params["id"], 6);
+        assert!(router.request_events("child".into()).is_err());
+        drop(requests);
+        assert!(router.request_events("child".into()).is_ok());
+    }
 
     #[tokio::test]
     async fn capture_checkpoint_drains_the_backlog_without_waiting_for_idle() {

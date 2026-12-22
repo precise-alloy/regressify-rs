@@ -32,6 +32,7 @@ description: 'Use when changing Chromium launch, CDP commands, request intercept
 1. Touch capability does not propagate to OOPIF targets. Touch jobs install the tab tracker even without switchTab; recursively pause/configure iframe targets before scripts, including popup children. Keep failed setup visible through tracker health rather than enabling touch only when an action starts.
 1. [Interception](../../../src/test/interception.rs) shares one Fetch listener per session for Basic Auth and request overrides. Enable Network on every covered target for CORS redirect IDs. Carry filtering across sessions and preserve preflight fields. Clearing `Referer` requires an explicit empty value and reasserting the URL on same-job redirects. Test what the server receives, not just the CDP payload.
 1. Gate popup requests until setup succeeds. The initial document can block the Network reply; only let it through early with a matching `Network.requestWillBeSent` ID. Test a held reply separately from a withheld command. Track redirects under both Network and Fetch IDs; retire both aliases together.
+1. Route interception events on the [connection task](../../../src/test/cdp.rs) before buffering in bounded session queues. Keep target setup separate and preserve general navigation events. Never evict a live redirect policy: Fetch-only chains may lack a terminal event, so fail at the shared capture limit.
 1. Before confirming a capture, checkpoint the serial target tracker and then the Fetch listeners. Recheck the tracker for replacement sessions after each drain. Drain each session once within one deadline, not until network idle.
 
 The runtime uses a vendored selector engine for CSS/text/XPath/shadow DOM and CDP contexts for cross-origin frames. Preserve that contract rather than substituting raw querySelector. All user scripts execute inside Chromium; do not launch Node or attach Playwright. Use explicit expression evaluation for classic scripts rather than implicit function-call detection.
@@ -43,6 +44,7 @@ cargo test --lib test::browsers::tests
 cargo test --lib test::actionability::tests
 cargo test --lib test::runtime::tests
 cargo test --lib test::interception::tests
+cargo test --lib test::cdp::tests
 cargo test --lib test::browser_tests::request_overrides_ -- --ignored
 cargo test --lib rejected_fetch_setup_never_releases -- --ignored
 cargo test --lib capture_waits_for_in_flight_and_queued -- --ignored
