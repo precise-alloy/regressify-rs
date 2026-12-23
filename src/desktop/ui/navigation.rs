@@ -743,7 +743,13 @@ impl Workbench {
             let entry = entry.clone();
             let menu_entry = entry.clone();
             let rename_entry = entry.clone();
-            let delete_entries = if selected && selected_entries.len() > 1 {
+            // Selection is keyed by suite name, so a shadowed file can look selected; bulk
+            // delete requires the clicked path itself to be one of the selected catalog entries.
+            let delete_entries = if selected_entries.len() > 1
+                && selected_entries
+                    .iter()
+                    .any(|selected| selected.path == entry.path)
+            {
                 selected_entries.clone()
             } else {
                 std::sync::Arc::new(vec![entry.clone()])

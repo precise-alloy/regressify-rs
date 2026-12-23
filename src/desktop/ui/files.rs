@@ -747,27 +747,42 @@ impl Workbench {
         let Some(workspace) = self.session.workspace.clone() else {
             return;
         };
-        let open_path = self
+        // Capture the open suite now: the file watcher may reload a clean editor while the
+        // dialog is shown, and that reload must not become the version deletion accepts.
+        let mut open_snapshot = match self
             .session
             .open
             .as_ref()
-            .map(|open| open.entry.path.clone());
-        let targets = entries.clone();
+            .filter(|open| entries.iter().any(|entry| entry.path == open.entry.path))
+        {
+            Some(_) => match self.snapshot() {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    self.status = format!("{error:#}");
+                    cx.notify();
+                    return;
+                }
+            },
+            None => None,
+        };
         self.task(
             "Checking suites...",
             move || {
-                // The open suite is captured from the editor when deletion is confirmed.
-                targets
+                // A target that cannot be read stays in the batch and is reported with the result.
+                Ok(entries
                     .into_iter()
                     .map(|entry| {
-                        (open_path.as_ref() != Some(&entry.path))
-                            .then(|| workspace.open_document(entry))
-                            .transpose()
+                        let snapshot =
+                            match open_snapshot.take_if(|open| open.entry.path == entry.path) {
+                                Some(snapshot) => Ok(snapshot),
+                                None => workspace.open_document(entry.clone()),
+                            };
+                        (entry, snapshot)
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Vec<_>>())
             },
-            move |this, snapshots, window, cx| {
-                this.open_suite_deletion_dialog(entries, snapshots, window, cx);
+            move |this, targets, window, cx| {
+                this.open_suite_deletion_dialog(targets, window, cx);
             },
             window,
             cx,
@@ -776,23 +791,24 @@ impl Workbench {
 
     fn open_suite_deletion_dialog(
         &mut self,
-        entries: Vec<Entry>,
-        snapshots: Vec<Option<OpenDocument>>,
+        targets: Vec<(Entry, Result<OpenDocument>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.runs.read(cx).running() {
+            self.status = "Finish the active operation before deleting suites".into();
+            cx.notify();
             return;
         }
-        let title = format!("Delete {} suites and their data?", entries.len());
-        let targets = entries
+        let title = format!("Delete {} suites and their data?", targets.len());
+        let labels = targets
             .iter()
-            .map(Entry::label)
+            .map(|(entry, _)| entry.label())
             .collect::<Vec<_>>()
             .join("\n");
         // Snapshots are not cloneable and the builder reruns each frame; the first confirm
         // takes them, so a repeated click cannot start a second deletion.
-        let pending = std::rc::Rc::new(std::cell::Cell::new(Some((entries, snapshots))));
+        let pending = std::rc::Rc::new(std::cell::Cell::new(Some(targets)));
         let view = cx.entity();
         self.sync_modal(cx);
         let modal = self.modal.clone();
@@ -812,7 +828,7 @@ impl Workbench {
                         .max_h(px(240.))
                         .overflow_y_scroll()
                         .whitespace_normal()
-                        .child(targets.clone()),
+                        .child(labels.clone()),
                 )
                 .child("Reference images, test runs, and local reports for these suites will also be deleted.")
                 .footer(
@@ -829,8 +845,8 @@ impl Workbench {
                                 .label("Delete")
                                 .disabled(busy)
                                 .on_click(window.listener_for(&view, move |this, _, window, cx| {
-                                    if let Some((entries, snapshots)) = pending.take() {
-                                        this.delete_suites(entries, snapshots, window, cx);
+                                    if let Some(targets) = pending.take() {
+                                        this.delete_suites(targets, window, cx);
                                     }
                                 })),
                         ),
@@ -840,83 +856,96 @@ impl Workbench {
 
     fn delete_suites(
         &mut self,
-        entries: Vec<Entry>,
-        snapshots: Vec<Option<OpenDocument>>,
+        targets: Vec<(Entry, Result<OpenDocument>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.workspace.clone() else {
+        // Confirm has already taken the snapshots, so an early exit closes the dialog with a
+        // reason instead of leaving a Delete button that can no longer act.
+        let Some(workspace) = self
+            .session
+            .workspace
+            .clone()
+            .filter(|_| !self.runs.read(cx).running())
+        else {
+            self.status = "Finish the active operation before deleting suites".into();
+            window.close_dialog(cx);
+            cx.notify();
             return;
         };
-        if self.runs.read(cx).running() {
-            return;
-        }
         let outputs = self.runs.read(cx).suite_output_roots();
         let open_path = self
             .session
             .open
             .as_ref()
             .map(|open| open.entry.path.clone());
-        let mut suites = Vec::with_capacity(entries.len());
-        for (entry, snapshot) in entries.iter().zip(snapshots) {
-            let snapshot = match snapshot {
-                Some(snapshot) => Ok(snapshot),
-                None if open_path.as_ref() == Some(&entry.path) => self.snapshot(),
-                None => Err(anyhow!("Suite is no longer open; try again")),
-            };
-            match snapshot {
-                Ok(snapshot) => suites.push(snapshot),
-                Err(error) => {
-                    self.status = format!("{}: {error:#}", entry.label());
-                    window.close_dialog(cx);
-                    cx.notify();
-                    return;
-                }
-            }
-        }
         let prior_suites = self
             .session
             .suites
             .iter()
-            .filter(|suite| entries.iter().any(|entry| entry.path == suite.entry.path))
+            .filter(|suite| {
+                targets
+                    .iter()
+                    .any(|(entry, _)| entry.path == suite.entry.path)
+            })
             .cloned()
             .collect::<Vec<_>>();
         self.task(
             "Deleting suites...",
             move || {
-                let results = workspace.delete_suites_in_outputs(&suites, &outputs);
-                Ok((results, workspace.entries()?, workspace.suite_catalog()))
+                let results = workspace.delete_suites_in_outputs(targets, &outputs);
+                // Deletions are committed by now; a failed rescan must not discard their outcomes.
+                Ok((results, workspace.entries(), workspace.suite_catalog()))
             },
             move |this, (results, refreshed_entries, catalog), window, cx| {
                 let total = results.len();
                 let mut failures = Vec::new();
                 let mut deleted_open = false;
+                let mut removed_suites = Vec::new();
+                let mut removed_paths = Vec::new();
                 for (entry, result) in results {
                     match result {
                         Ok(()) => {
                             deleted_open |= open_path.as_ref() == Some(&entry.path);
-                            if let Some(prior) = prior_suites
-                                .iter()
-                                .find(|suite| suite.entry.path == entry.path)
-                            {
-                                this.runs
-                                    .update(cx, |panel, cx| panel.suite_changed(prior, None, cx));
-                            }
+                            removed_paths.push(entry.path.clone());
+                            removed_suites.extend(
+                                prior_suites
+                                    .iter()
+                                    .find(|suite| suite.entry.path == entry.path)
+                                    .map(|old| runs::SuiteChange { old, new: None }),
+                            );
                         }
                         Err(error) => failures.push(format!("{}: {error:#}", entry.label())),
                     }
                 }
+                let mut refresh_errors = Vec::new();
                 match catalog {
                     Ok(suites) => {
                         this.session.suites = suites;
                         this.session.suite_error = None;
                     }
                     Err(error) => {
+                        refresh_errors.push(format!("Cannot refresh suites: {error:#}"));
                         this.session.suites.clear();
                         this.session.suite_error = Some(format!("{error:#}"));
                     }
                 }
-                this.session.entries = refreshed_entries;
+                // Reconcile Runs with the refreshed catalog before remapping activity: the
+                // remap starts an activity save, and catalog updates are skipped while it runs.
+                this.sync_suites(cx);
+                if !removed_suites.is_empty() {
+                    this.runs
+                        .update(cx, |panel, cx| panel.suites_changed(&removed_suites, cx));
+                }
+                match refreshed_entries {
+                    Ok(entries) => this.session.entries = entries,
+                    Err(error) => {
+                        this.session
+                            .entries
+                            .retain(|entry| !removed_paths.contains(&entry.path));
+                        refresh_errors.push(format!("Cannot refresh workspace files: {error:#}"));
+                    }
+                }
                 if deleted_open {
                     this.session.open = None;
                     this.session.selection = Selection::Root;
@@ -933,6 +962,9 @@ impl Workbench {
                         failures.join("; ")
                     )
                 };
+                for error in refresh_errors {
+                    this.status = format!("{}. {error}", this.status);
+                }
                 window.close_dialog(cx);
             },
             window,

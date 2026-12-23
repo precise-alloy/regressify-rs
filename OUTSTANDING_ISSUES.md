@@ -3,6 +3,18 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Desktop suite deletion and scenario selection (2026-12-23)
+
+- Resolved: [Scenarios](src/desktop/ui/navigation.rs) keyed selection, log, and
+  reference lookups by `displayName`, so suites with one never highlighted
+  multi-selected rows and kept per-scenario Run Test disabled. Lookups now use
+  the suite file name; the [GUI regression](src/desktop/ui/tests.rs) covers it.
+- Resolved: Test suites context Delete could not remove several checked suites.
+  [Bulk deletion](src/desktop/ui/files.rs) snapshots every target before
+  confirming, refuses suites changed or reloaded meanwhile, reports unreadable
+  targets per suite, and saves activity once. Known limit: any unparseable
+  suite still blocks deletion because artifact ownership cannot be verified.
+
 ## Cloudflare Worker-scoped deployments (2026-12-23)
 
 - Resolved: a public Worker with preserved routing still required

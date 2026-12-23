@@ -34,7 +34,8 @@ Right-click a suite and choose **Rename suite** or **Delete suite** (`F2` or `De
 - Changing the filename of a suite without an explicit `id` also moves its references, saved runs, and reports.
 - To delete several suites at once, select them (`Ctrl`+click, `Cmd`+click on macOS, or `Shift`+click), right-click
   one of them, and choose **Delete N selected suites**. If one can't be deleted, the others still are and the status
-  names the failure.
+  names the failure. The exception is a suite file that can't be parsed: until you fix it, no suite can be deleted,
+  because Regressify can't tell which suite owns which images and reports.
 - Deleting removes its references, test history, and local report entries. You confirm first, and **Undo** can't
   restore it. Deployed sites change only when you redeploy.
 - Don't run CLI commands while a rename or delete is in progress.
