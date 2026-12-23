@@ -8,6 +8,7 @@ use anyhow::{Result, anyhow};
 use chromiumoxide::{
     Browser, Command, Connection,
     cdp::browser_protocol::target::SessionId,
+    error::CdpError,
     types::{CallId, EventMessage, Message, Method, MethodId},
 };
 use futures::StreamExt;
@@ -33,6 +34,60 @@ impl EventMessage for Event {
     fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
+}
+
+// Chromium can expose binary uploads as unpaired UTF-16 escapes in the
+// deprecated request.postData text preview. Chromium owns the actual bytes:
+// recover only these events and never supply a replacement body to Fetch.
+fn recover_upload_event(text: &str) -> Option<Event> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Upload<'a> {
+        method: String,
+        session_id: String,
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        request: UploadRequest<'a>,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct UploadRequest<'a> {
+        // RawValue validates JSON escapes without converting them to Rust text.
+        #[serde(borrow, rename = "postData")]
+        preview: &'a serde_json::value::RawValue,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+
+    let Upload {
+        method,
+        session_id,
+        params,
+    } = serde_json::from_str(text).ok()?;
+    if !matches!(
+        method.as_str(),
+        "Fetch.requestPaused" | "Fetch.authRequired" | "Network.requestWillBeSent"
+    ) || !params.request.preview.get().starts_with('"')
+        || !params.fields.get("requestId")?.is_string()
+        || !params.request.fields.get("url")?.is_string()
+        || !params.request.fields.get("headers")?.is_object()
+    {
+        return None;
+    }
+    let mut fields = params.fields;
+    fields.insert("request".into(), Value::Object(params.request.fields));
+    Some(Event {
+        method,
+        session_id: Some(session_id),
+        params: Value::Object(fields),
+    })
 }
 
 struct Request {
@@ -495,6 +550,10 @@ impl Client {
                                 }
                             }
                             Some(Ok(Message::Event(event))) => event_sender.dispatch(event),
+                            Some(Err(CdpError::InvalidMessage(text, error))) if error.is_syntax() => {
+                                let Some(event) = recover_upload_event(&text) else { break };
+                                event_sender.dispatch(event);
+                            }
                             _ => break,
                         }
                     }
@@ -760,6 +819,64 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_recovery_preserves_routing_and_ignores_only_the_text_preview() {
+        for method in [
+            "Fetch.requestPaused",
+            "Fetch.authRequired",
+            "Network.requestWillBeSent",
+        ] {
+            let mut envelope = json!({
+                "method":method, "sessionId":"popup",
+                "params":{
+                    "requestId":"request", "networkId":"network", "redirectedRequestId":"prior",
+                    "frameId":"frame", "resourceType":"Fetch", "type":"Fetch",
+                    "authChallenge":{"source":"Server","scheme":"basic","origin":"https://example.test"},
+                    "request":{
+                        "url":"https://example.test/upload","method":"POST","headers":{"X-Test":"one"},
+                        "hasPostData":true,"postDataEntries":[{"bytes":"7aCA"}],"postData":"BODY"
+                    }
+                }
+            });
+            let text = envelope.to_string();
+            envelope["params"]["request"]
+                .as_object_mut()
+                .unwrap()
+                .remove("postData");
+            for preview in [r"\ud800", r"prefix\udc00suffix", r"\uD83D\uDE80\uDFFF"] {
+                let raw = text.replace("BODY", preview);
+                assert!(
+                    serde_json::from_str::<Message<Event>>(&raw)
+                        .unwrap_err()
+                        .is_syntax()
+                );
+                let event = recover_upload_event(&raw).unwrap();
+                assert_eq!(event.method, method);
+                assert_eq!(event.session_id.as_deref(), Some("popup"));
+                assert_eq!(event.params, envelope["params"]);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_recovery_rejects_unrelated_or_malformed_messages() {
+        let raw = r#"{"sessionId":"session","method":"Fetch.requestPaused","params":{"requestId":"id","request":{"url":"https://example.test/","headers":{"X-Test":"ok"},"postData":"\ud800"}}}"#;
+        for invalid in [
+            raw.replace("Fetch.requestPaused", "Runtime.consoleAPICalled"),
+            raw.replace("\"sessionId\":\"session\"", "\"id\":1"),
+            raw.replace("requestId", "other"),
+            raw.replace("postData", "unrelated"),
+            raw.replace("example.test", r"bad\udc00"),
+            raw.replace("\"ok\"", r#""\ud800""#),
+            raw.replace(r"\ud800", r"\uZZZZ"),
+            raw.replace(r"\ud800", r"\x00"),
+            raw.replace(r#""\ud800""#, r#"["\ud800"]"#),
+            raw.trim_end_matches('}').to_owned(),
+        ] {
+            assert!(recover_upload_event(&invalid).is_none());
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires managed Chromium and a loopback authentication challenge"]

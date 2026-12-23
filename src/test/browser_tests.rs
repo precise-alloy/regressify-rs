@@ -2039,6 +2039,115 @@ target.onclick = async () => {
 }
 
 #[tokio::test]
+#[ignore = "requires managed Chromium and loopback binary uploads"]
+async fn request_overrides_preserve_binary_uploads_and_subsequent_requests() -> Result<()> {
+    use super::{runtime::Runtime, storage_state::StorageState, tabs::Tabs};
+    use crate::types::{GotoParameters, NavigationWait};
+    use serde_json::json;
+
+    // ED A0 80 encodes a lone surrogate in Chromium's POST text preview.
+    let bytes = [
+        0x00u8, 0xd8, 0x00, 0xdc, 0xff, 0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80, 0x00, 0xed, 0xa0, 0x80,
+        0x2a,
+    ];
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let requests = received.clone();
+    let site = Site::new(move |mut request| {
+        if request.method() == &Method::Post {
+            let mut bytes = Vec::new();
+            request.as_reader().read_to_end(&mut bytes).unwrap();
+            let marked = request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("X-Fixture") && h.value.as_str() == "rewritten");
+            requests
+                .lock()
+                .unwrap()
+                .push((request.url().to_owned(), bytes, marked));
+        }
+        let body = if request.url() == "/" {
+            format!(
+                r#"<link rel=icon href="data:,"><body>ready<script>
+                window.upload = fetch('/untouched', {{method:'POST', body:new Uint8Array({bytes:?})}});
+            </script>"#
+            )
+        } else {
+            "ok".into()
+        };
+        let _ = request.respond(
+            Response::from_string(body)
+                .with_header(Header::from_bytes("Content-Type", "text/html").unwrap()),
+        );
+    })?;
+    let (mut browser, handler, directory) = launch_browser(
+        "binary-post",
+        LaunchOptions {
+            request_overrides: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let result: Result<()> = async {
+        let page = browser.new_page("about:blank").await?;
+        let runtime = Runtime::new(&browser, &page).await?;
+        let policy = Policy::new(
+            &[],
+            &[serde_json::from_value(json!({
+                "from":format!("{}/before", site.origin),
+                "to":format!("{}/after", site.origin),
+                "headers":{"X-Fixture":"rewritten"}
+            }))?],
+        )?;
+        let listener = policy.install_with_client(runtime.client(), &page).await?;
+        let storage = Arc::new(
+            StorageState::install_with_client(runtime.client(), &page, None, &site.origin).await?,
+        );
+        let tabs = Tabs::install(&page, storage, &Default::default(), None, false, policy).await?;
+        let target = runtime.target(&None, Duration::from_secs(10)).await?;
+        target
+            .navigate(
+                &site.origin,
+                &GotoParameters {
+                    timeout: Some(10_000),
+                    wait_until: Some(NavigationWait::NetworkIdle),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let upload = format!(
+            r#"(async () => {{
+                if (!(await window.upload).ok) return false;
+                const body = new Uint8Array({bytes:?});
+                if (!(await fetch('/before', {{method:'POST', body}})).ok) return false;
+                return (await fetch('/next')).ok;
+            }})()"#
+        );
+        let ok: bool = runtime
+            .evaluate_main_document_with_timeout(upload, Duration::from_secs(10))
+            .await?
+            .into_value()?;
+        ensure!(ok);
+        page.screenshot(chromiumoxide::page::ScreenshotParams::builder().build())
+            .await?;
+        tabs.confirm_capture(listener.as_ref()).await?;
+        ensure!(
+            received.lock().unwrap().as_slice()
+                == [
+                    ("/untouched".to_owned(), bytes.to_vec(), false),
+                    ("/after".to_owned(), bytes.to_vec(), true),
+                ],
+            "binary upload bytes, destination or override header differed"
+        );
+        Ok(())
+    }
+    .await;
+    browser.close().await?;
+    handler.await?;
+    let _ = std::fs::remove_dir_all(directory);
+    result
+}
+
+#[tokio::test]
 #[ignore = "requires managed Chromium; isolated child owns CLI workspace"]
 async fn request_overrides_reach_the_wire_in_ref_and_test() -> Result<()> {
     use clap::Parser;
