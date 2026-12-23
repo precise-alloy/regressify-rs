@@ -34,6 +34,7 @@ pub(super) enum Pending {
     Location(Entry, Selection),
     Name(Operation),
     SuiteOperation(Entry, Operation),
+    SuiteDeletion(Vec<Entry>),
     Reload,
     Close,
     Update,
@@ -659,6 +660,7 @@ impl Workbench {
                     );
                 }
             }
+            Pending::SuiteDeletion(entries) => self.confirm_suite_deletion(entries, window, cx),
             Pending::Reload => {
                 if let Some(entry) = self.session.open.as_ref().map(|open| open.entry.clone()) {
                     self.load_document(entry, window, cx);
@@ -695,6 +697,247 @@ impl Workbench {
             return;
         }
         self.guard(Pending::SuiteOperation(entry, operation), window, cx);
+    }
+
+    /// Deletes the suites a context menu targets: a single target keeps the open-then-confirm
+    /// flow of `begin_suite_operation`, several targets share one confirmation.
+    pub(super) fn begin_suite_deletion(
+        &mut self,
+        mut entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        entries.retain(|entry| entry.kind == DocumentKind::Suite);
+        if entries.len() <= 1 {
+            if let Some(entry) = entries.pop() {
+                self.begin_suite_operation(entry, Operation::Delete, window, cx);
+            }
+            return;
+        }
+        if self.busy || self.runs.read(cx).running() {
+            return;
+        }
+        self.suite_menu_epoch = self.suite_menu_epoch.wrapping_add(1);
+        if self.session.open.is_some()
+            && let Err(error) = self.flush_drafts(window, cx)
+        {
+            self.status = format!("{error:#}");
+            cx.notify();
+            return;
+        }
+        self.guard(Pending::SuiteDeletion(entries), window, cx);
+    }
+
+    /// Reads every unopened target before confirming, like single delete opens its suite first,
+    /// so files changed on disk while the dialog is shown are refused instead of deleted.
+    fn confirm_suite_deletion(
+        &mut self,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.runs.read(cx).running() || entries.is_empty() {
+            return;
+        }
+        if self.unsaved(cx) {
+            self.status = "Save or reload changes before deleting a suite".into();
+            cx.notify();
+            return;
+        }
+        let Some(workspace) = self.session.workspace.clone() else {
+            return;
+        };
+        let open_path = self
+            .session
+            .open
+            .as_ref()
+            .map(|open| open.entry.path.clone());
+        let targets = entries.clone();
+        self.task(
+            "Checking suites...",
+            move || {
+                // The open suite is captured from the editor when deletion is confirmed.
+                targets
+                    .into_iter()
+                    .map(|entry| {
+                        (open_path.as_ref() != Some(&entry.path))
+                            .then(|| workspace.open_document(entry))
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+            move |this, snapshots, window, cx| {
+                this.open_suite_deletion_dialog(entries, snapshots, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_suite_deletion_dialog(
+        &mut self,
+        entries: Vec<Entry>,
+        snapshots: Vec<Option<OpenDocument>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runs.read(cx).running() {
+            return;
+        }
+        let title = format!("Delete {} suites and their data?", entries.len());
+        let targets = entries
+            .iter()
+            .map(Entry::label)
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Snapshots are not cloneable and the builder reruns each frame; the first confirm
+        // takes them, so a repeated click cannot start a second deletion.
+        let pending = std::rc::Rc::new(std::cell::Cell::new(Some((entries, snapshots))));
+        let view = cx.entity();
+        self.sync_modal(cx);
+        let modal = self.modal.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let busy = modal.read(cx).busy;
+            let pending = pending.clone();
+            dialog
+                .title(title.clone())
+                .close_button(false)
+                .keyboard(!busy)
+                .child(
+                    div()
+                        .id("remove-target")
+                        .role(Role::Status)
+                        .aria_label(title.clone())
+                        .test_support()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .whitespace_normal()
+                        .child(targets.clone()),
+                )
+                .child("Reference images, test runs, and local reports for these suites will also be deleted.")
+                .footer(
+                    gpui_kit::component::dialog::DialogFooter::new()
+                        .child(
+                            Button::new("remove-cancel")
+                                .label("Cancel")
+                                .disabled(busy)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("remove-confirm")
+                                .danger()
+                                .label("Delete")
+                                .disabled(busy)
+                                .on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                    if let Some((entries, snapshots)) = pending.take() {
+                                        this.delete_suites(entries, snapshots, window, cx);
+                                    }
+                                })),
+                        ),
+                )
+        });
+    }
+
+    fn delete_suites(
+        &mut self,
+        entries: Vec<Entry>,
+        snapshots: Vec<Option<OpenDocument>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.session.workspace.clone() else {
+            return;
+        };
+        if self.runs.read(cx).running() {
+            return;
+        }
+        let outputs = self.runs.read(cx).suite_output_roots();
+        let open_path = self
+            .session
+            .open
+            .as_ref()
+            .map(|open| open.entry.path.clone());
+        let mut suites = Vec::with_capacity(entries.len());
+        for (entry, snapshot) in entries.iter().zip(snapshots) {
+            let snapshot = match snapshot {
+                Some(snapshot) => Ok(snapshot),
+                None if open_path.as_ref() == Some(&entry.path) => self.snapshot(),
+                None => Err(anyhow!("Suite is no longer open; try again")),
+            };
+            match snapshot {
+                Ok(snapshot) => suites.push(snapshot),
+                Err(error) => {
+                    self.status = format!("{}: {error:#}", entry.label());
+                    window.close_dialog(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let prior_suites = self
+            .session
+            .suites
+            .iter()
+            .filter(|suite| entries.iter().any(|entry| entry.path == suite.entry.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.task(
+            "Deleting suites...",
+            move || {
+                let results = workspace.delete_suites_in_outputs(&suites, &outputs);
+                Ok((results, workspace.entries()?, workspace.suite_catalog()))
+            },
+            move |this, (results, refreshed_entries, catalog), window, cx| {
+                let total = results.len();
+                let mut failures = Vec::new();
+                let mut deleted_open = false;
+                for (entry, result) in results {
+                    match result {
+                        Ok(()) => {
+                            deleted_open |= open_path.as_ref() == Some(&entry.path);
+                            if let Some(prior) = prior_suites
+                                .iter()
+                                .find(|suite| suite.entry.path == entry.path)
+                            {
+                                this.runs
+                                    .update(cx, |panel, cx| panel.suite_changed(prior, None, cx));
+                            }
+                        }
+                        Err(error) => failures.push(format!("{}: {error:#}", entry.label())),
+                    }
+                }
+                match catalog {
+                    Ok(suites) => {
+                        this.session.suites = suites;
+                        this.session.suite_error = None;
+                    }
+                    Err(error) => {
+                        this.session.suites.clear();
+                        this.session.suite_error = Some(format!("{error:#}"));
+                    }
+                }
+                this.session.entries = refreshed_entries;
+                if deleted_open {
+                    this.session.open = None;
+                    this.session.selection = Selection::Root;
+                    this.suite_list.current = None;
+                    this.sync_editor_content(window, cx);
+                }
+                this.refresh_results(window, cx);
+                this.status = if failures.is_empty() {
+                    format!("{total} suites deleted")
+                } else {
+                    format!(
+                        "Deleted {} of {total} suites. {}",
+                        total - failures.len(),
+                        failures.join("; ")
+                    )
+                };
+                window.close_dialog(cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn finish_suite_operation(

@@ -1356,10 +1356,16 @@ includes filtered-out rows. Shortcuts in search boxes, document fields, and
 source/log editors continue to operate on their text, not the surrounding lists.
 Selection shortcuts respect active-operation locks.
 
-Right-click a Test suites row for Rename suite or Delete suite. With that panel
+Right-click a Test suites row for Rename suite or Delete suite. Right-clicking a
+row that is one of several selected suites shows Delete N selected suites
+instead: one confirmation lists every selected suite, including rows hidden by
+search, and each is deleted independently, so a conflict or invalid suite is
+reported in the status while the others are still deleted. Suites are read
+before the confirmation opens; one changed or removed on disk while it is shown
+is kept and reported instead of deleted. With that panel
 focused, F2 renames the focused suite and Delete opens its deletion confirmation.
-These commands target one row, including in Results; they do not apply to every
-checked suite or intercept keys in text inputs. Active runs block both operations.
+These keyboard commands and Rename target one row, including in Results; they do
+not intercept keys in text inputs. Active runs block every operation.
 Right-click changes the focused row without opening or checking it. Escape closes
 the menu and returns keyboard control to the suite list; catalog refresh closes
 an open menu so its actions cannot target a changed list.

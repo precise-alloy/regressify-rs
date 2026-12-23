@@ -933,6 +933,26 @@ impl Workspace {
             .commit(|| fs::remove_file(self.check_unchanged(open)?).context("Cannot delete suite"))
     }
 
+    /// Deletes each suite independently: a conflict or invalid suite fails only its own
+    /// entry, and peers deleted before it stay deleted because each deletion commits its
+    /// artifacts atomically. Callers pass snapshots taken before the user confirmed, so files
+    /// changed on disk since then are refused rather than deleted.
+    pub fn delete_suites_in_outputs(
+        &self,
+        suites: &[OpenDocument],
+        outputs: &[PathBuf],
+    ) -> Vec<(Entry, Result<()>)> {
+        suites
+            .iter()
+            .map(|open| {
+                (
+                    open.entry.clone(),
+                    self.delete_suite_in_outputs(open, outputs),
+                )
+            })
+            .collect()
+    }
+
     fn suite_mutation_ids(
         &self,
         open: &OpenDocument,
@@ -2166,6 +2186,74 @@ mod tests {
         assert!(workspace.rename_suite(&mut copy, "original").is_err());
         workspace.delete_suite(&copy).unwrap();
         assert_eq!(workspace.entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bulk_suite_deletion_isolates_failures_and_refuses_changed_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(directory.path()).unwrap();
+        let first = workspace.create_suite("first").unwrap();
+        let second = workspace.create_suite("second").unwrap();
+        let stale = workspace.create_suite("stale").unwrap();
+        let missing = workspace.create_suite("missing").unwrap();
+        workspace.create_suite("kept").unwrap();
+        for name in ["first", "second", "stale", "missing", "kept"] {
+            let reference = directory
+                .path()
+                .join(format!(".regressify/{name}/bitmaps_reference/home.png"));
+            fs::create_dir_all(reference.parent().unwrap()).unwrap();
+            fs::write(reference, b"png").unwrap();
+        }
+        // Both snapshots predate an external edit or removal, so their deletions are refused.
+        let stale_path = workspace.resolve(&stale.entry.path).unwrap();
+        fs::write(&stale_path, "scenarios: []\n# edited elsewhere\n").unwrap();
+        fs::remove_file(workspace.resolve(&missing.entry.path).unwrap()).unwrap();
+        let targets = [first, stale, missing, second];
+
+        let results = workspace.delete_suites_in_outputs(&targets, &[]);
+
+        let outcomes = results
+            .iter()
+            .map(|(entry, result)| (entry.suite_name().unwrap(), result.is_ok()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                ("first".to_owned(), true),
+                ("stale".to_owned(), false),
+                ("missing".to_owned(), false),
+                ("second".to_owned(), true),
+            ]
+        );
+        for (name, file, artifacts) in [
+            ("first", false, false),
+            ("second", false, false),
+            ("stale", true, true),
+            ("missing", false, true),
+            ("kept", true, true),
+        ] {
+            assert_eq!(
+                directory
+                    .path()
+                    .join(format!("visual_tests/{name}.tests.yaml"))
+                    .exists(),
+                file,
+                "{name} suite file"
+            );
+            assert_eq!(
+                directory
+                    .path()
+                    .join(format!(".regressify/{name}"))
+                    .exists(),
+                artifacts,
+                "{name} artifacts"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(stale_path).unwrap(),
+            "scenarios: []\n# edited elsewhere\n"
+        );
+        assert!(workspace.delete_suites_in_outputs(&[], &[]).is_empty());
     }
 
     #[test]

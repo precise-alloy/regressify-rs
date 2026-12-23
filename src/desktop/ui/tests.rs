@@ -7063,6 +7063,67 @@ fn navigator_suite_selection_supports_modifiers_filters_and_empty_space(cx: &mut
 }
 
 #[gpui_kit::test]
+async fn navigator_scenario_selection_uses_suite_identity_not_display_name(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor_with_reference(cx, directory.path()).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            let mut value = this.session.value().unwrap();
+            value["displayName"] = serde_json::json!("Customer checkout");
+            let scenario = value["scenarios"][0].clone();
+            value["scenarios"] = (0..3)
+                .map(|index| {
+                    let mut scenario = scenario.clone();
+                    scenario["id"] = serde_json::json!(format!("scenario-{index}"));
+                    scenario["label"] = serde_json::json!(format!("Scenario {index}"));
+                    scenario
+                })
+                .collect();
+            let open = this.session.open.as_mut().unwrap();
+            open.document
+                .set_source(serde_yaml::to_string(&value).unwrap())
+                .unwrap();
+            this.session.save().unwrap();
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            this.sync_editor(window, cx);
+        });
+        let control = gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("scenario-suite").label(),
+            Some("Customer checkout")
+        );
+        window.click(("scenario", 0_usize), cx);
+        window.click_with_modifiers(("scenario", 2_usize), control, cx);
+        window.render_frame(cx);
+        let runs = view.read(cx).runs.read(cx);
+        for (index, expected) in [(0_usize, true), (1, false), (2, true)] {
+            assert_eq!(
+                runs.scenario_selected("ui-test", &format!("scenario-{index}")),
+                expected,
+                "model selection {index}"
+            );
+            // Row highlight is not exposed to accessibility; the per-scenario Run Test
+            // button shares the same suite-identity lookup and is observable. Snapshots
+            // report `Some(true)` only for disabled controls.
+            assert_eq!(
+                window.find(("sidebar-scenario-test", index)).disabled(),
+                None,
+                "Run Test {index}"
+            );
+        }
+        assert_eq!(runs.selected_scenario_count(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn navigator_scenario_selection_supports_modifiers_filters_and_empty_space(
     cx: &mut TestAppContext,
 ) {
@@ -13385,6 +13446,252 @@ async fn suite_panel_context_rename_fields_and_delete_keep_artifacts_aligned(
     assert!(!path.exists());
     assert!(!directory.path().join(".regressify/checkout").exists());
     cx.update(|cx| assert!(view.read(cx).session.suites.is_empty()));
+}
+
+#[gpui_kit::test]
+async fn suite_panel_context_delete_targets_selected_suites_in_bulk(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor_with_reference(cx, directory.path()).await;
+    let index_of = |cx: &gpui_kit::App, name: &str| {
+        view.read(cx)
+            .session
+            .entries
+            .iter()
+            .position(|entry| entry.suite_name().as_deref() == Some(name))
+            .unwrap()
+    };
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            let workspace = this.session.workspace.as_ref().unwrap();
+            workspace.create_suite("second").unwrap();
+            workspace.create_suite("third").unwrap();
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            this.main_tab = 2;
+        });
+        window.render_frame(cx);
+        window.click(("file", index_of(cx, "ui-test")), cx);
+        window.click_with_modifiers(("file", index_of(cx, "second")), control, cx);
+        assert_eq!(
+            view.read(cx).runs.read(cx).selected_names(),
+            ["second", "ui-test"]
+        );
+        // An unselected row keeps the single-suite command.
+        window.right_click(("suite-row", index_of(cx, "third")), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            window.within("popup-menu").find(1_usize).label(),
+            Some("Delete suite")
+        );
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("popup-menu").is_none()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(("suite-row", index_of(cx, "second")), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            window.within("popup-menu").find(1_usize).label(),
+            Some("Delete 2 selected suites")
+        );
+        window.within("popup-menu").click(1_usize, cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+        window.try_find("remove-confirm").is_some()
+    })
+    .await;
+    settle_dialog(cx, handle).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            window.find("remove-target").label(),
+            Some("Delete 2 suites and their data?")
+        );
+        window.click("remove-confirm", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy && view.read(cx).status == "2 suites deleted"
+    })
+    .await;
+    for (name, exists) in [("ui-test", false), ("second", false), ("third", true)] {
+        assert_eq!(
+            directory
+                .path()
+                .join(format!("visual_tests/{name}.tests.yaml"))
+                .exists(),
+            exists,
+            "{name}"
+        );
+    }
+    assert!(!directory.path().join(".regressify/ui-test").exists());
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(this.session.open.is_none());
+        assert_eq!(
+            this.session
+                .suites
+                .iter()
+                .map(|suite| suite.name.as_str())
+                .collect::<Vec<_>>(),
+            ["third"]
+        );
+        assert!(this.runs.read(cx).selected_names().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+async fn suite_panel_context_bulk_delete_cancels_refuses_conflicts_and_reports_partial_failures(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor_with_reference(cx, directory.path()).await;
+    let index_of = |cx: &gpui_kit::App, name: &str| {
+        view.read(cx)
+            .session
+            .entries
+            .iter()
+            .position(|entry| entry.suite_name().as_deref() == Some(name))
+            .unwrap()
+    };
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            let workspace = this.session.workspace.as_ref().unwrap();
+            workspace.create_suite("second").unwrap();
+            workspace.create_suite("third").unwrap();
+            workspace.create_suite("fourth").unwrap();
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            this.main_tab = 2;
+        });
+        window.render_frame(cx);
+        window.click(("file", index_of(cx, "second")), cx);
+        window.click_with_modifiers(("file", index_of(cx, "third")), control, cx);
+        window.click_with_modifiers(("file", index_of(cx, "fourth")), control, cx);
+    })
+    .unwrap();
+    let suite_file = |name: &str| {
+        directory
+            .path()
+            .join(format!("visual_tests/{name}.tests.yaml"))
+    };
+    for attempt in ["cancel", "confirm"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("suite-row", index_of(cx, "third")), cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+            window.try_find("popup-menu").is_some()
+        })
+        .await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(
+                window.within("popup-menu").find(1_usize).label(),
+                Some("Delete 3 selected suites")
+            );
+            window.within("popup-menu").click(1_usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.try_find("remove-confirm").is_some()
+        })
+        .await;
+        settle_dialog(cx, handle).await;
+        if attempt == "cancel" {
+            let status = cx.update(|cx| view.read(cx).status.clone());
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.click("remove-cancel", cx)
+            })
+            .unwrap();
+            settle_dialog(cx, handle).await;
+            cx.update_window(handle.into(), |_, window, cx| {
+                assert!(window.try_find("remove-confirm").is_none());
+                assert_eq!(view.read(cx).status, status);
+            })
+            .unwrap();
+            assert!(
+                ["second", "third", "fourth"]
+                    .iter()
+                    .all(|name| suite_file(name).exists())
+            );
+            continue;
+        }
+        // Targets were read before the dialog opened, so a removal or an external edit made
+        // while it is shown fails only that suite instead of deleting the newer file.
+        std::fs::remove_file(suite_file("second")).unwrap();
+        std::fs::write(suite_file("third"), "scenarios: []\n# edited elsewhere\n").unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("remove-confirm", cx)
+        })
+        .unwrap();
+    }
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        !view.read(cx).busy && view.read(cx).status.starts_with("Deleted 1 of 3 suites. ")
+    })
+    .await;
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(
+            this.status.contains("second.tests.yaml: "),
+            "{}",
+            this.status
+        );
+        assert!(
+            this.status
+                .contains("third.tests.yaml: File changed outside Regressify"),
+            "{}",
+            this.status
+        );
+        assert!(!this.status.contains("fourth"), "{}", this.status);
+        assert_eq!(
+            this.session
+                .suites
+                .iter()
+                .map(|suite| suite.name.as_str())
+                .collect::<Vec<_>>(),
+            ["third", "ui-test"]
+        );
+        // The open suite was not a target, so the editor keeps it.
+        assert_eq!(
+            this.session
+                .open
+                .as_ref()
+                .and_then(|open| open.entry.suite_name())
+                .as_deref(),
+            Some("ui-test")
+        );
+    });
+    assert!(!suite_file("fourth").exists());
+    assert_eq!(
+        std::fs::read_to_string(suite_file("third")).unwrap(),
+        "scenarios: []\n# edited elsewhere\n"
+    );
+    assert!(suite_file("ui-test").exists());
 }
 
 #[gpui_kit::test]
