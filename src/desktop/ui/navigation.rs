@@ -629,6 +629,15 @@ impl Workbench {
                 .map(|suite| suite.output_id.clone())
                 .collect::<Vec<_>>(),
         );
+        // Deleting from a selected row targets every selected suite, matching site removal.
+        let selected_entries = std::sync::Arc::new(
+            self.session
+                .suites
+                .iter()
+                .filter(|suite| runs.selected(&suite.name))
+                .map(|suite| suite.entry.clone())
+                .collect::<Vec<_>>(),
+        );
         let move_names = visible.clone();
         let move_paths = paths.clone();
         let toggle_names = visible.clone();
@@ -734,7 +743,11 @@ impl Workbench {
             let entry = entry.clone();
             let menu_entry = entry.clone();
             let rename_entry = entry.clone();
-            let delete_entry = entry.clone();
+            let delete_entries = if selected && selected_entries.len() > 1 {
+                selected_entries.clone()
+            } else {
+                std::sync::Arc::new(vec![entry.clone()])
+            };
             // Site status against the deployment target the suite list describes.
             let site = suite.and_then(|suite| {
                 Some((
@@ -997,7 +1010,7 @@ impl Workbench {
                     let delete_view = menu_view.clone();
                     let removal_view = menu_view.clone();
                     let rename_entry = rename_entry.clone();
-                    let delete_entry = delete_entry.clone();
+                    let delete_entries = delete_entries.clone();
                     let removal = removal.clone();
                     menu.action_context(menu_focus.clone())
                         .item(
@@ -1016,17 +1029,16 @@ impl Workbench {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new("Delete suite").on_click(move |_, window, cx| {
+                            PopupMenuItem::new(match delete_entries.len() {
+                                1 => "Delete suite".to_owned(),
+                                count => format!("Delete {count} selected suites"),
+                            })
+                            .on_click(move |_, window, cx| {
                                 let _ = delete_view.update(cx, |this, cx| {
                                     if this.suite_menu_epoch != menu_epoch {
                                         return;
                                     }
-                                    this.begin_suite_operation(
-                                        delete_entry.clone(),
-                                        files::Operation::Delete,
-                                        window,
-                                        cx,
-                                    )
+                                    this.begin_suite_deletion(delete_entries.to_vec(), window, cx)
                                 });
                             }),
                         )
@@ -1308,8 +1320,14 @@ impl Workbench {
                     .unwrap_or_else(|| open.entry.label())
             })
             .unwrap_or_else(|| "No suite selected".into());
+        // `owner` is presentation-only (it prefers displayName); run selection, logs, and
+        // references are keyed by the suite name, so lookups must use that identity.
+        let suite_name = open
+            .filter(|_| suite)
+            .and_then(|open| open.entry.suite_name())
+            .unwrap_or_default();
         let logged = if suite {
-            runs.scenarios_with_logs(&owner)
+            runs.scenarios_with_logs(&suite_name)
         } else {
             BTreeSet::new()
         };
@@ -1422,10 +1440,10 @@ impl Workbench {
             } else {
                 scenario_id
                     .as_ref()
-                    .is_some_and(|id| runs.scenario_selected(&owner, id))
+                    .is_some_and(|id| runs.scenario_selected(&suite_name, id))
             };
             let log_scenario = scenario_id.clone();
-            let log_suite = owner.clone();
+            let log_suite = suite_name.clone();
             let has_log = scenario_id
                 .as_ref()
                 .is_some_and(|id| logged.contains(id.as_str()));
@@ -1556,7 +1574,7 @@ impl Workbench {
                                             self.busy
                                                 || runs.running()
                                                 || scenario_id.is_none()
-                                                || !runs.has_reference(&owner),
+                                                || !runs.has_reference(&suite_name),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.run_scenario(

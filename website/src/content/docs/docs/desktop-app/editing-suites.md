@@ -32,6 +32,9 @@ Right-click a suite and choose **Rename suite** or **Delete suite** (`F2` or `De
 - The **Rename suite** dialog sets the **Filename** and **Display name** separately. Changing only the display name
   moves nothing.
 - Changing the filename of a suite without an explicit `id` also moves its references, saved runs, and reports.
+- To delete several suites at once, select them (`Ctrl`+click, `Cmd`+click on macOS, or `Shift`+click), right-click
+  one of them, and choose **Delete N selected suites**. If one can't be deleted, the others still are and the status
+  names the failure.
 - Deleting removes its references, test history, and local report entries. You confirm first, and **Undo** can't
   restore it. Deployed sites change only when you redeploy.
 - Don't run CLI commands while a rename or delete is in progress.
