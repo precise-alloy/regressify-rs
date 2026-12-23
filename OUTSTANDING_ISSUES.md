@@ -3,6 +3,14 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Cloudflare Worker-scoped deployments (2026-12-23)
+
+- Resolved: a public Worker with preserved routing still required
+  account-wide subdomain access. The [client](src/desktop/deployment/cloudflare.rs)
+  now handles HTTP 403/code 10000 by checking the selected Worker's own URL.
+  A live Worker Edit token reproduced that denial, then successfully published
+  a synthetic report and a cached redeployment without changing routing.
+
 ## Browser request overrides (2026-12-23)
 
 - Resolved: Chromium's binary POST preview could break [CDP decoding](src/test/cdp.rs),

@@ -1,6 +1,6 @@
 # Cloudflare Deployment
 
-Verified: 2026-11-16
+Verified: 2026-12-23
 
 - [CloudflareClient](../../src/desktop/deployment/cloudflare.rs) uses Workers Static
   Assets directly: MIME-aware manifest, missing-content raw/Base64 uploads,
@@ -12,6 +12,18 @@ Verified: 2026-11-16
   to public production. `workersDev: false` disables public/preview routes; explicit
   `null` preserves existing routing and creates missing Workers privately. DNS,
   custom domains, and Access remain unmanaged. Account subdomains must exist.
+- [Account subdomain](https://developers.cloudflare.com/api/workers/subdomains/methods/get/)
+  access excludes individual Worker roles. On HTTP 403/code 10000 the client
+  reads [Worker details](https://developers.cloudflare.com/api/workers/methods/get/)
+  and validates `name` and `subdomain.url` for public verification. URL presence
+  does not imply an enabled route. The `worker_scoped_` loopback tests cover
+  preserve-mode publication without route writes, denied reads and bad origins.
+- Live-verified with Worker Edit only (2026-12-23): the account lookup returned
+  403/10000 but the Worker lookup, asset upload session, upload, publication
+  and cached redeploy succeeded, with production enabled and previews unchanged.
+  During rollout, some paths still returned the previous 12-byte response after
+  the sampled files matched. `live_report_headers` waits for the expected bytes
+  or 404 per path before checking headers; it does not retry publication.
 - Workers rejects `/suites/* /index.html 200` with code 100324 (canonical HTML
   redirect loop). The client translates it to `/suites/* / 200` in API metadata,
   leaves Netlify output unchanged, and keeps missing assets as 404s by default.
@@ -68,8 +80,7 @@ Verified: 2026-11-16
   cannot displace them). Live-checked: a missing Worker is HTTP 404/code 10007 on both the legacy
   `workers/scripts/{name}/subdomain` and the newer `workers/workers/{name}`
   endpoints, and the `Cloudflare-Workers-Script-Api-Date` header changed nothing
-  observable, so it was not adopted. Not ported: Individual Workers Editor token
-  fallback (403/10000 then `GET workers/workers/{name}`), custom-domain URL
+  observable, so it was not adopted. Not ported: custom-domain URL
   discovery, `.assetsignore` variants and wrangler-config exclusions (only
   generated report trees are staged), and the upload-time file-identity check
   (hash revalidation covers it).
