@@ -33,10 +33,14 @@ Publish to Azure Static Web Apps, Netlify, or Cloudflare Workers without extra t
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Azure Static Web Apps | Deployment token. **Azure environment** blank means production.                                                                     |
 | Netlify               | An existing site's **Netlify Site ID** (shown as Project ID in Netlify) and a personal access token. Deploying replaces production. |
-| Cloudflare Workers    | **Cloudflare Account ID**, **Worker name**, and a token with Workers Scripts Write.                                                 |
+| Cloudflare Workers    | **Cloudflare Account ID**, **Worker name**, and an API token that can deploy Worker assets.                                         |
 
 For Cloudflare, **workers.dev** can be **Public (production)** (the default, which makes the report reachable at a
 public workers.dev address and needs a workers.dev subdomain), **Private**, or **Preserve existing routing**.
+Choose **Preserve existing routing** to update the report without changing production or preview URLs.
+You don't need DNS or Workers Routes permissions. Use **Editor** on the existing Worker
+or legacy **Workers Scripts Write** on the account. Creating a new Worker requires
+product-level **Workers Admin**.
 
 Reports ask search engines not to index them but aren't private. Use your provider's access controls.
 A successful public deployment queues one anonymous event, including its public URL. Delivery happens

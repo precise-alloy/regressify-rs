@@ -210,6 +210,37 @@ struct AccountSubdomain {
     subdomain: String,
 }
 
+#[derive(Deserialize)]
+struct WorkerDetails {
+    name: String,
+    subdomain: WorkerSubdomain,
+}
+
+#[derive(Deserialize)]
+struct WorkerSubdomain {
+    url: Option<String>,
+}
+
+impl WorkerDetails {
+    fn public_url(&self, worker: &str) -> Result<Url> {
+        ensure!(
+            self.name == worker,
+            "Cloudflare returned a different Worker"
+        );
+        let url = self.subdomain.url.as_deref().context(
+            "Cloudflare returned no workers.dev URL; check the account subdomain in Cloudflare",
+        )?;
+        // Extract only the account label. Never fetch an arbitrary URL from Worker metadata.
+        let label = url
+            .strip_suffix('/')
+            .unwrap_or(url)
+            .strip_prefix(&format!("https://{worker}."))
+            .and_then(|host| host.strip_suffix(".workers.dev"))
+            .context("Cloudflare returned an invalid workers.dev URL for the selected Worker")?;
+        worker_url(worker, label)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct WorkerRoute {
     enabled: bool,
@@ -239,7 +270,8 @@ struct ApiFailure {
     message: String,
     retryable: bool,
     retry_after: Option<Duration>,
-    missing_worker: bool,
+    not_found: bool,
+    authentication_error: bool,
     rejected: bool,
 }
 
@@ -257,7 +289,8 @@ impl ApiFailure {
             message: message.into(),
             retryable,
             retry_after: None,
-            missing_worker: false,
+            not_found: false,
+            authentication_error: false,
             rejected: false,
         }
     }
@@ -551,7 +584,8 @@ impl CloudflareClient {
                 },
                 true,
             )
-            .await?;
+            .await
+            .context("Cannot create the Cloudflare asset upload session")?;
         let upload_token = zeroize::Zeroizing::new(session.jwt);
         let upload_authorization = bearer(&upload_token)?;
         let manifest = Arc::new(manifest);
@@ -679,9 +713,31 @@ impl CloudflareClient {
 
     async fn public_worker_url(&self, account: &str, worker: &str) -> Result<Url> {
         validate_public_worker_name(worker)?;
-        let subdomain: AccountSubdomain = self.get(&format!("{account}/workers/subdomain")).await
-            .context("Cannot read workers.dev subdomain; register one in Cloudflare or disable the target's public route")?;
-        let url = worker_url(worker, &subdomain.subdomain)?;
+        let url = match self
+            .get::<AccountSubdomain>(&format!("{account}/workers/subdomain"))
+            .await
+        {
+            Ok(account) => worker_url(worker, &account.subdomain)?,
+            Err(error) => {
+                let failure = error.downcast_ref::<ApiFailure>();
+                if failure.is_some_and(|failure| failure.not_found) {
+                    return Err(error.context(
+                        "Cannot read workers.dev subdomain; register one in Cloudflare to use a public workers.dev route",
+                    ));
+                }
+                if !failure.is_some_and(|failure| failure.authentication_error) {
+                    return Err(error.context("Cannot read the account's workers.dev subdomain"));
+                }
+                // An individual Worker token can read its Worker but not the account subdomain.
+                let details: WorkerDetails = self
+                    .get(&format!("{account}/workers/workers/{worker}"))
+                    .await
+                    .with_context(|| {
+                        format!("Cannot read the Worker's URL after account subdomain lookup failed ({error:#})")
+                    })?;
+                details.public_url(worker)?
+            }
+        };
         #[cfg(test)]
         let url = self.verification_url.clone().unwrap_or(url);
         Ok(url)
@@ -706,7 +762,7 @@ impl CloudflareClient {
                 ensure!(route.previews_enabled.is_some(), "Cloudflare returned no preview routing state");
                 Ok((route, false))
             }
-            Err(error) if error.downcast_ref::<ApiFailure>().is_some_and(|failure| failure.missing_worker) => {
+            Err(error) if error.downcast_ref::<ApiFailure>().is_some_and(|failure| failure.not_found) => {
                 Ok((WorkerRoute { enabled: false, previews_enabled: Some(false) }, true))
             }
             Err(error) => Err(error.context("Cannot preserve existing workers.dev routing; choose an explicit routing setting only to intentionally override it")),
@@ -1242,7 +1298,9 @@ async fn api_response<Value: DeserializeOwned>(
         format!(": {detail}")
     };
     let hint = match status.as_u16() {
-        401 | 403 => "Check the API token's Workers Scripts Write permission and selected account",
+        401 | 403 => {
+            "Check the API token's access to the selected account and Worker. Creating a Worker requires product-level Workers Admin"
+        }
         404 => "Check the Account ID and Worker name",
         413 => "Check the 25 MiB per-file and account file-count limits",
         429 => "Cloudflare rate limit reached",
@@ -1250,6 +1308,10 @@ async fn api_response<Value: DeserializeOwned>(
     };
     // Truncated details already end in an ellipsis.
     let stop = if detail.ends_with('.') { "" } else { "." };
+    let single_code = match errors.as_slice() {
+        [error] if !envelope.success => Some(error.code),
+        _ => None,
+    };
     Err(ApiFailure {
         message: format!(
             "Cloudflare request failed (HTTP {}; codes: {codes}; request ID: {ray}){detail}{stop} {hint}",
@@ -1257,10 +1319,8 @@ async fn api_response<Value: DeserializeOwned>(
         ),
         retryable: status.is_server_error() || matches!(status.as_u16(), 408 | 429),
         retry_after,
-        missing_worker: status.as_u16() == 404
-            && !envelope.success
-            && errors.len() == 1
-            && errors[0].code == 10007,
+        not_found: status.as_u16() == 404 && single_code == Some(10007),
+        authentication_error: status.as_u16() == 403 && single_code == Some(10000),
         rejected: status.is_client_error()
             && status.as_u16() != 408
             && !envelope.success
@@ -2185,9 +2245,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_scoped_token_publishes_and_verifies_without_changing_routes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("index.html"), "report")?;
+        for initially_public in [true, false] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let site = crate::test::browser_tests::Site::new(move |request| {
+                let path = request.url().to_owned();
+                let method = request.method().as_str().to_owned();
+                if path.starts_with("/?regressify-verify=") {
+                    assert!(
+                        !request
+                            .headers()
+                            .iter()
+                            .any(|h| h.field.equiv("Authorization"))
+                    );
+                    let _ =
+                        request.respond(tiny_http::Response::from_string("report").with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap(),
+                        ));
+                    return;
+                }
+                let endpoint = path
+                    .strip_prefix("/api/accounts/0123456789abcdef0123456789abcdef/workers/")
+                    .unwrap();
+                let mut calls = captured.lock().unwrap();
+                calls.push(format!("{method} {endpoint}"));
+                let result = match endpoint {
+                    "scripts/report-worker/subdomain" => {
+                        let enabled =
+                            initially_public || calls.iter().any(|call| call.starts_with("PUT "));
+                        json!({"enabled":enabled,"previews_enabled":false})
+                    }
+                    "subdomain" => {
+                        let denied = json!({
+                            "success":false,
+                            "errors":[{"code":10000,"message":"Authentication error"}]
+                        });
+                        let _ = request.respond(
+                            tiny_http::Response::from_string(denied.to_string())
+                                .with_status_code(403),
+                        );
+                        return;
+                    }
+                    "workers/report-worker" => json!({
+                        "name":"report-worker",
+                        "subdomain":{"url":"https://report-worker.account.workers.dev","enabled":true}
+                    }),
+                    "scripts/report-worker/assets-upload-session" => {
+                        json!({"jwt":"cached","buckets":[]})
+                    }
+                    "scripts/report-worker" => json!({"id":"report-worker","has_assets":true}),
+                    _ => panic!("unexpected endpoint: {endpoint}"),
+                };
+                let _ = request.respond(tiny_http::Response::from_string(
+                    json!({"success":true,"result":result}).to_string(),
+                ));
+            })?;
+            let settings = CloudflareTarget {
+                workers_dev: None,
+                ..target()
+            };
+            assert_eq!(
+                client(&site.origin).deploy(root.path(), &settings).await?,
+                Some(format!("{}/", site.origin))
+            );
+            let mut expected = vec![
+                "GET scripts/report-worker/subdomain",
+                "POST scripts/report-worker/assets-upload-session",
+                "PUT scripts/report-worker",
+                "GET scripts/report-worker/subdomain",
+            ];
+            let lookup = if initially_public { 1 } else { expected.len() };
+            expected.splice(
+                lookup..lookup,
+                ["GET subdomain", "GET workers/report-worker"],
+            );
+            assert_eq!(*requests.lock().unwrap(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_scoped_lookup_only_follows_account_authentication_errors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("index.html"), "report")?;
+        for (status, errors, expected_requests) in [
+            (401, json!([{"code":10000}]), 1),
+            (404, json!([{"code":10007}]), 1),
+            (403, json!([{"code":10007}]), 1),
+            (403, json!([{"code":10000},{"code":10007}]), 1),
+            (403, json!([{"code":10000}]), 2),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let captured = requests.clone();
+            let site = crate::test::browser_tests::Site::new(move |request| {
+                assert_eq!(request.method().as_str(), "GET");
+                let endpoint = match captured.fetch_add(1, Ordering::SeqCst) {
+                    0 => "/workers/subdomain",
+                    1 => "/workers/workers/report-worker",
+                    _ => panic!("unexpected extra lookup"),
+                };
+                assert!(request.url().ends_with(endpoint));
+                let _ = request.respond(
+                    tiny_http::Response::from_string(
+                        json!({"success":false,"errors":errors}).to_string(),
+                    )
+                    .with_status_code(status),
+                );
+            })?;
+            let error = client(&site.origin)
+                .deploy(root.path(), &target())
+                .await
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("HTTP {status}")));
+            assert_eq!(
+                message.contains("register one in Cloudflare"),
+                status == 404
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_scoped_url_requires_the_selected_workers_exact_https_origin() -> Result<()> {
+        let details = |name: &str, url: Option<&str>| WorkerDetails {
+            name: name.into(),
+            subdomain: WorkerSubdomain {
+                url: url.map(String::from),
+            },
+        };
+        let valid = "https://report.account.workers.dev/";
+        assert_eq!(
+            details("report", Some(valid))
+                .public_url("report")?
+                .as_str(),
+            valid
+        );
+        assert!(details("other", Some(valid)).public_url("report").is_err());
+        assert!(details("report", None).public_url("report").is_err());
+        for url in [
+            "http://report.account.workers.dev",
+            "https://other.account.workers.dev",
+            "https://report.account.workers.dev.example.org",
+            "https://report.account.extra.workers.dev",
+            "https://report.account@other.workers.dev",
+            "https://report.account.workers.dev:8443/",
+            "https://report.account.workers.dev/path",
+            "https://report.account.workers.dev/?credential=secret",
+        ] {
+            let error = details("report", Some(url))
+                .public_url("report")
+                .unwrap_err();
+            assert!(!format!("{error:#}").contains(url));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn preserve_routing_rejects_permission_and_malformed_responses_without_writes()
     -> Result<()> {
         for (status, response) in [
+            (403, json!({"success":false,"errors":[{"code":10000}]})),
             (403, json!({"success":false,"errors":[{"code":10007}]})),
             (404, json!({"success":false,"errors":[{"code":10000}]})),
             (
@@ -2299,7 +2521,7 @@ mod tests {
             .is_some_and(|error| {
                 error
                     .downcast_ref::<ApiFailure>()
-                    .is_some_and(|failure| failure.missing_worker)
+                    .is_some_and(|failure| failure.not_found)
             });
         ensure!(
             absent,
@@ -2403,7 +2625,7 @@ mod tests {
             .is_some_and(|error| {
                 error
                     .downcast_ref::<ApiFailure>()
-                    .is_some_and(|failure| failure.missing_worker)
+                    .is_some_and(|failure| failure.not_found)
             });
         if !removed {
             if let Err(error) = &verification {
@@ -2959,6 +3181,79 @@ mod tests {
         Ok(())
     }
 
+    // Different paths can still serve the previous Worker after the sampled files have
+    // converged. Retry only the stale read, never publication or a failed header assertion.
+    async fn live_report_headers(
+        client: &CloudflareClient,
+        url: Url,
+        expected: Option<(&str, &Asset)>,
+    ) -> Result<reqwest::header::HeaderMap> {
+        for attempt in 0..client.verify_attempts {
+            let response = client
+                .client
+                .get(url.clone())
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await
+                .map_err(network_failure)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                if expected.is_none() {
+                    return Ok(headers);
+                }
+            } else {
+                ensure!(
+                    status.is_success(),
+                    "Unexpected Cloudflare report status: {status}"
+                );
+                if let Some((path, asset)) = expected {
+                    let bytes = response_bytes(response, MAX_FILE_BYTES as usize).await?;
+                    if bytes.len() as u64 == asset.size && asset_hash(&bytes, path) == asset.hash {
+                        return Ok(headers);
+                    }
+                }
+            }
+            if attempt + 1 < client.verify_attempts {
+                tokio::time::sleep(client.verify_interval).await;
+            }
+        }
+        if expected.is_some() {
+            bail!("Published asset or deep link did not match the staged report");
+        }
+        bail!("Missing assets or hosting policies must return 404")
+    }
+
+    #[tokio::test]
+    async fn live_report_checks_wait_for_fresh_bytes_but_reject_persistent_mismatches() -> Result<()>
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let site = crate::test::browser_tests::Site::new(move |request| {
+            let response = match captured.fetch_add(1, Ordering::SeqCst) {
+                1 => tiny_http::Response::from_string("report").with_header(
+                    tiny_http::Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+                ),
+                3 => tiny_http::Response::from_string("").with_status_code(404),
+                _ => tiny_http::Response::from_string("stale!"),
+            };
+            let _ = request.respond(response);
+        })?;
+        let client = client(&site.origin);
+        let asset = Asset {
+            hash: asset_hash(b"report", "/index.html"),
+            size: 6,
+        };
+        let expected = Some(("/index.html", &asset));
+        let url = Url::parse(&site.origin)?;
+        let headers = live_report_headers(&client, url.clone(), expected).await?;
+        assert_eq!(headers["X-Content-Type-Options"], "nosniff");
+        live_report_headers(&client, url.join("missing")?, None).await?;
+        assert!(live_report_headers(&client, url, expected).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "publishes CLOUDFLARE_REPORT_ROOT twice; requires API token, Account ID, Worker name, suite IDs and expected URL; replaces Worker assets"]
     async fn live_publish_cloudflare_reports() -> Result<()> {
@@ -2970,6 +3265,7 @@ mod tests {
                 .context("Set CLOUDFLARE_ACCOUNT_ID")?,
             worker_name: std::env::var("CLOUDFLARE_WORKER_NAME")
                 .context("Set CLOUDFLARE_WORKER_NAME")?,
+            workers_dev: None,
             ..CloudflareTarget::default()
         };
         target.validate()?;
@@ -2987,11 +3283,17 @@ mod tests {
             super::super::validate_suite_id(suite)?;
         }
         let client = CloudflareClient::new(&token)?;
-        let subdomain: AccountSubdomain = client
-            .get(&format!("accounts/{}/workers/subdomain", target.account_id))
+        let account = format!("accounts/{}", target.account_id);
+        let worker = format!("{account}/workers/scripts/{}", target.worker_name);
+        let (route, _) = client
+            .route_configuration(&worker, target.workers_dev)
+            .await?;
+        ensure!(route.enabled, "Expected an existing public Worker");
+        let url = client
+            .public_worker_url(&account, &target.worker_name)
             .await?;
         ensure!(
-            worker_url(&target.worker_name, &subdomain.subdomain)?.as_str() == expected_url,
+            url.as_str() == expected_url,
             "Cloudflare target does not match the explicitly authorized public URL"
         );
         let workspace =
@@ -3026,25 +3328,13 @@ mod tests {
         let base = Url::parse(&published)?;
         stream::iter(manifest.files.iter())
             .map(|(path, asset)| {
-                let client = &client.client;
+                let client = &client;
                 let mut url = base.clone();
                 async move {
                     url.set_path(if path == "/index.html" { "/" } else { path });
-                    let response = client
-                        .get(url)
-                        .timeout(Duration::from_secs(120))
-                        .send()
-                        .await
-                        .map_err(|_| {
-                            anyhow!("Cannot retrieve published Cloudflare report asset")
-                        })?;
+                    let headers = live_report_headers(client, url, Some((path, asset))).await?;
                     ensure!(
-                        response.status().is_success(),
-                        "A published Cloudflare asset is unavailable"
-                    );
-                    ensure!(
-                        response
-                            .headers()
+                        headers
                             .get("X-Content-Type-Options")
                             .and_then(|value| value.to_str().ok())
                             == Some("nosniff"),
@@ -3060,17 +3350,11 @@ mod tests {
                     .iter()
                     .any(|directory| path.starts_with(directory));
                     ensure!(
-                        response
-                            .headers()
+                        headers
                             .get("Cache-Control")
                             .and_then(|value| value.to_str().ok())
                             .is_some_and(|value| value.contains("immutable") == versioned),
                         "Published cache policy does not match the file's role"
-                    );
-                    let bytes = response_bytes(response, MAX_FILE_BYTES as usize).await?;
-                    ensure!(
-                        bytes.len() as u64 == asset.size && asset_hash(&bytes, path) == asset.hash,
-                        "Published asset differs from the staged report"
                     );
                     Ok::<_, anyhow::Error>(())
                 }
@@ -3089,28 +3373,18 @@ mod tests {
                 url.path_segments_mut()
                     .map_err(|_| anyhow!("Invalid public URL"))?
                     .extend(route);
-                let response = client
-                    .client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|_| anyhow!("Cannot retrieve suite deep link"))?;
+                let headers = live_report_headers(
+                    &client,
+                    url,
+                    Some(("index.html", &manifest.files["/index.html"])),
+                )
+                .await?;
                 ensure!(
-                    response.status().is_success(),
-                    "Suite deep link is unavailable"
-                );
-                ensure!(
-                    response
-                        .headers()
+                    headers
                         .get("Cache-Control")
                         .and_then(|value| value.to_str().ok())
                         == Some("no-cache"),
                     "Suite deep links must revalidate the report application"
-                );
-                let bytes = response_bytes(response, MAX_FILE_BYTES as usize).await?;
-                ensure!(
-                    asset_hash(&bytes, "index.html") == manifest.files["/index.html"].hash,
-                    "Suite deep link did not serve the report application"
                 );
             }
         }
@@ -3120,16 +3394,7 @@ mod tests {
             "_headers",
             "_redirects",
         ] {
-            let response = client
-                .client
-                .get(base.join(path)?)
-                .send()
-                .await
-                .map_err(|_| anyhow!("Cannot verify missing-asset behavior"))?;
-            ensure!(
-                response.status() == reqwest::StatusCode::NOT_FOUND,
-                "Missing assets or hosting policies must return 404"
-            );
+            live_report_headers(&client, base.join(path)?, None).await?;
         }
         println!(
             "Verified {} public report assets, suite deep links, security/cache headers, and missing-file 404s",

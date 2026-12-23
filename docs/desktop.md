@@ -617,8 +617,12 @@ contents with the selected reports. It does not create or delete Netlify sites,
 change domains, run builds, or require the Netlify CLI.
 
 For **Cloudflare Workers**, select the provider, enter an Account ID and dedicated
-Worker name, and provide an API token with **Workers Scripts Write** permission for that
-account. The Account ID is the 32-character hexadecimal identifier in the account
+Worker name, and provide an API token. Cloudflare's [Workers roles](https://developers.cloudflare.com/workers/authorization/workers/)
+allow **Editor** to deploy existing Workers and require product-level **Workers Admin**
+to create one. For an existing Worker, a token scoped to that Worker with **Edit**
+access can upload report assets. Legacy **Workers Scripts Write** tokens also work.
+
+The Account ID is the 32-character hexadecimal identifier in the account
 dashboard; it is also the first hostname component of an R2 S3 endpoint. R2 Access
 Key IDs and Secret Access Keys are not used. The desktop does not read `.env.local`;
 enter the token in its masked field to save it securely.
@@ -630,9 +634,12 @@ its `workers.dev` route. Register an account-level `workers.dev` subdomain in
 Cloudflare first. The desktop does not change DNS, custom domains, or Access
 policies, and does not require Wrangler, Bun, or Node.js.
 
-Choose **Private** to disable both the production `workers.dev` route and preview
-URLs, or **Preserve existing routing** to leave an existing Worker's routing
-untouched, including dashboard changes made during upload. Preserve mode creates
+Choose **Preserve existing routing** to update an existing report without changing
+its production or preview routes, including dashboard changes made during upload.
+No DNS or Workers Routes permission is needed. For a public Worker, if Cloudflare
+denies the account subdomain lookup (403/code 10000), the desktop reads the
+production URL from the selected Worker instead. **Private** disables both the
+production `workers.dev` route and preview URLs. Preserve mode creates
 a missing Worker privately; unreadable routing or permission errors never imply
 that a Worker is missing. A public deployment returns
 `https://<worker>.<account-subdomain>.workers.dev/` only after checking the published

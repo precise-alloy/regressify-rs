@@ -415,11 +415,11 @@ client translates that rewrite without changing Netlify output. Keep
 target explicitly disables HTML normalization (`htmlHandling: none`), the client
 retains the `index.html` rewrite instead.
 
-Desktop Cloudflare deployment creates missing Workers and publishes their
-production `workers.dev` route by default. Saved targets also support explicit
-private or preserve-routing modes and asset settings. Uploads support both raw
+Desktop Cloudflare deployment defaults to enabling the production `workers.dev`
+route. Choose **Preserve existing routing** to update an existing Worker's
+assets without changing routes. Uploads support both raw
 single-asset and Base64 multipart transport, with MIME-aware cache identities.
-See [desktop deployment](../docs/desktop.md#deploy-reports) for setup and limits.
+See [desktop deployment](../docs/desktop.md#deploy-reports) for token permissions and limits.
 
 Azure and Netlify share the global security policy, including
 `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. Change hosting
