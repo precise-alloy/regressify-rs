@@ -198,6 +198,13 @@ struct RequestCommand {
     index: usize,
 }
 
+/// A suite rename (`new` is `Some`) or deletion (`new` is `None`) applied to the run panel.
+#[derive(Clone, Copy)]
+pub(super) struct SuiteChange<'a> {
+    pub(super) old: &'a SuiteSummary,
+    pub(super) new: Option<&'a SuiteSummary>,
+}
+
 pub(super) struct RunPanel {
     root: Option<PathBuf>,
     command: RunCommand,
@@ -349,40 +356,58 @@ impl RunPanel {
         new: Option<&SuiteSummary>,
         cx: &mut Context<Self>,
     ) {
-        self.selection
-            .rename_suite(&old.name, new.map(|suite| suite.name.as_str()));
-        self.suites
-            .retain(|suite| suite.entry.path != old.entry.path);
-        if let Some(suite) = new {
-            self.suites.push(suite.clone());
-            self.suites.sort_by_key(|suite| suite.entry.label());
+        self.suites_changed(&[SuiteChange { old, new }], cx);
+    }
+
+    /// Applies a batch of suite renames/deletions with a single activity save.
+    pub(super) fn suites_changed(&mut self, changes: &[SuiteChange<'_>], cx: &mut Context<Self>) {
+        for &SuiteChange { old, new } in changes {
+            self.selection
+                .rename_suite(&old.name, new.map(|suite| suite.name.as_str()));
+            self.suites
+                .retain(|suite| suite.entry.path != old.entry.path);
+            if let Some(suite) = new {
+                self.suites.push(suite.clone());
+                self.suites.sort_by_key(|suite| suite.entry.label());
+            }
+            self.executed_suites.retain_mut(|(name, id)| {
+                if *id != old.output_id {
+                    return true;
+                }
+                if let Some(suite) = new {
+                    *name = suite.name.clone();
+                    *id = suite.output_id.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+            if self.expanded_selections.remove(&old.name)
+                && let Some(suite) = new
+            {
+                self.expanded_selections.insert(suite.name.clone());
+            }
         }
         self.suite_selection_anchor = None;
         self.scenario_selection_anchor = None;
-        self.executed_suites.retain_mut(|(name, id)| {
-            if *id != old.output_id {
-                return true;
-            }
-            if let Some(suite) = new {
-                *name = suite.name.clone();
-                *id = suite.output_id.clone();
-                true
-            } else {
-                false
-            }
-        });
-        if self.expanded_selections.remove(&old.name)
-            && let Some(suite) = new
-        {
-            self.expanded_selections.insert(suite.name.clone());
-        }
         self.confirmation = false;
         self.pending_request = None;
-        if let Err(error) = self.manager.remap_suite(
-            &old.name,
-            &old.output_id,
-            new.map(|suite| (suite.output_id.as_str(), suite.name.as_str())),
-        ) {
+        fn identity(suite: &SuiteSummary) -> crate::desktop::runner::SuiteIdentity<'_> {
+            crate::desktop::runner::SuiteIdentity {
+                name: &suite.name,
+                output_id: &suite.output_id,
+            }
+        }
+        let remaps = changes
+            .iter()
+            .map(
+                |&SuiteChange { old, new }| crate::desktop::runner::SuiteRemap {
+                    old: identity(old),
+                    new: new.map(identity),
+                },
+            )
+            .collect::<Vec<_>>();
+        if let Err(error) = self.manager.remap_suites(&remaps) {
             self.manager.persistence_error = Some(format!(
                 "Suite changed, but activity could not be updated: {error:#}"
             ));

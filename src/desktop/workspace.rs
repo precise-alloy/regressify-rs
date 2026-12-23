@@ -935,20 +935,22 @@ impl Workspace {
 
     /// Deletes each suite independently: a conflict or invalid suite fails only its own
     /// entry, and peers deleted before it stay deleted because each deletion commits its
-    /// artifacts atomically. Callers pass snapshots taken before the user confirmed, so files
-    /// changed on disk since then are refused rather than deleted.
+    /// staged artifact update on its own (rolled back on failure, but not crash-atomic).
+    /// Callers pass snapshots taken before the user confirmed, so files changed on disk
+    /// since then are refused rather than deleted. Exception to isolation: if any other
+    /// suite (including a target) becomes unparseable, artifact ownership cannot be
+    /// verified, so every remaining deletion is refused until that suite is fixed.
     pub fn delete_suites_in_outputs(
         &self,
-        suites: &[OpenDocument],
+        targets: Vec<(Entry, Result<OpenDocument>)>,
         outputs: &[PathBuf],
     ) -> Vec<(Entry, Result<()>)> {
-        suites
-            .iter()
-            .map(|open| {
-                (
-                    open.entry.clone(),
-                    self.delete_suite_in_outputs(open, outputs),
-                )
+        // A target whose snapshot could not be read keeps its error and is not deleted.
+        targets
+            .into_iter()
+            .map(|(entry, snapshot)| {
+                let result = snapshot.and_then(|open| self.delete_suite_in_outputs(&open, outputs));
+                (entry, result)
             })
             .collect()
     }
@@ -2208,9 +2210,18 @@ mod tests {
         let stale_path = workspace.resolve(&stale.entry.path).unwrap();
         fs::write(&stale_path, "scenarios: []\n# edited elsewhere\n").unwrap();
         fs::remove_file(workspace.resolve(&missing.entry.path).unwrap()).unwrap();
-        let targets = [first, stale, missing, second];
+        let unreadable = Entry {
+            path: "visual_tests/unreadable.tests.yaml".into(),
+            kind: DocumentKind::Suite,
+            editable: true,
+        };
+        let targets = [first, stale, missing, second]
+            .into_iter()
+            .map(|open| (open.entry.clone(), Ok(open)))
+            .chain([(unreadable, Err(anyhow!("Cannot read suite")))])
+            .collect::<Vec<_>>();
 
-        let results = workspace.delete_suites_in_outputs(&targets, &[]);
+        let results = workspace.delete_suites_in_outputs(targets, &[]);
 
         let outcomes = results
             .iter()
@@ -2223,7 +2234,12 @@ mod tests {
                 ("stale".to_owned(), false),
                 ("missing".to_owned(), false),
                 ("second".to_owned(), true),
+                ("unreadable".to_owned(), false),
             ]
+        );
+        assert_eq!(
+            format!("{:#}", results[4].1.as_ref().unwrap_err()),
+            "Cannot read suite"
         );
         for (name, file, artifacts) in [
             ("first", false, false),
@@ -2253,7 +2269,11 @@ mod tests {
             fs::read_to_string(stale_path).unwrap(),
             "scenarios: []\n# edited elsewhere\n"
         );
-        assert!(workspace.delete_suites_in_outputs(&[], &[]).is_empty());
+        assert!(
+            workspace
+                .delete_suites_in_outputs(Vec::new(), &[])
+                .is_empty()
+        );
     }
 
     #[test]

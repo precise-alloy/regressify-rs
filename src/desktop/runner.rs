@@ -910,6 +910,20 @@ fn read_stream(
     })
 }
 
+/// A suite's run-selection name and report output ID.
+#[derive(Clone, Copy, Debug)]
+pub struct SuiteIdentity<'a> {
+    pub name: &'a str,
+    pub output_id: &'a str,
+}
+
+/// A suite rename (`new` is `Some`) or deletion (`new` is `None`) for activity remapping.
+#[derive(Clone, Copy, Debug)]
+pub struct SuiteRemap<'a> {
+    pub old: SuiteIdentity<'a>,
+    pub new: Option<SuiteIdentity<'a>>,
+}
+
 #[derive(Default)]
 pub struct RunManager {
     active: Option<RunHandle>,
@@ -929,42 +943,42 @@ pub struct RunManager {
 }
 
 impl RunManager {
-    pub fn remap_suite(
-        &mut self,
-        old_name: &str,
-        old_id: &str,
-        new: Option<(&str, &str)>,
-    ) -> Result<()> {
+    /// Applies every suite change before one activity save: a save in progress counts as
+    /// running, so saving per change would reject the rest of a batch.
+    pub fn remap_suites(&mut self, changes: &[SuiteRemap<'_>]) -> Result<()> {
         ensure!(
             !self.running(),
             "Finish the active command before changing a suite"
         );
         self.suite_history = self.completed_suite_history();
-        for history in self.suite_history.values_mut() {
-            if let Some(counts) = history.remove(old_id)
-                && let Some((id, _)) = new
-            {
-                history.insert(id.into(), counts);
-            }
-        }
-        self.progress.remap_suite(old_id, new);
-        // Deletion retains historical filters: clearing them would mean "all suites" on replay.
-        if let Some(request) = &mut self.request
-            && let Some((id, name)) = new
-        {
-            let (old, updated) = if request.command.uses_output_suite_ids() {
-                (old_id, id)
-            } else {
-                (old_name, name)
-            };
-            for selected in &mut request.options.suites {
-                if *selected == glob::Pattern::escape(old) {
-                    *selected = glob::Pattern::escape(updated);
+        for &SuiteRemap { old, new } in changes {
+            for history in self.suite_history.values_mut() {
+                if let Some(counts) = history.remove(old.output_id)
+                    && let Some(new) = new
+                {
+                    history.insert(new.output_id.into(), counts);
                 }
             }
-            for filter in &mut request.options.scenarios {
-                if filter.suite == old {
-                    filter.suite = updated.into();
+            self.progress
+                .remap_suite(old.output_id, new.map(|new| (new.output_id, new.name)));
+            // Deletion retains historical filters: clearing them would mean "all suites" on replay.
+            if let Some(request) = &mut self.request
+                && let Some(new) = new
+            {
+                let (old, updated) = if request.command.uses_output_suite_ids() {
+                    (old.output_id, new.output_id)
+                } else {
+                    (old.name, new.name)
+                };
+                for selected in &mut request.options.suites {
+                    if *selected == glob::Pattern::escape(old) {
+                        *selected = glob::Pattern::escape(updated);
+                    }
+                }
+                for filter in &mut request.options.scenarios {
+                    if filter.suite == old {
+                        filter.suite = updated.into();
+                    }
                 }
             }
         }
@@ -1488,7 +1502,16 @@ pub(crate) mod tests {
         manager.progress.end(false, None);
         manager.outcome = Some(RunOutcome::Completed);
         manager
-            .remap_suite("shop", "shop", Some(("checkout", "checkout")))
+            .remap_suites(&[SuiteRemap {
+                old: SuiteIdentity {
+                    name: "shop",
+                    output_id: "shop",
+                },
+                new: Some(SuiteIdentity {
+                    name: "checkout",
+                    output_id: "checkout",
+                }),
+            }])
             .unwrap();
         assert_eq!(
             manager
@@ -1521,7 +1544,15 @@ pub(crate) mod tests {
         reopened
             .restore(RunSnapshot::load(&path, &root).unwrap().unwrap())
             .unwrap();
-        reopened.remap_suite("checkout", "checkout", None).unwrap();
+        reopened
+            .remap_suites(&[SuiteRemap {
+                old: SuiteIdentity {
+                    name: "checkout",
+                    output_id: "checkout",
+                },
+                new: None,
+            }])
+            .unwrap();
         assert!(
             reopened
                 .suite_counts(&root.join(".regressify"), "checkout")
