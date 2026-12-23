@@ -3,6 +3,13 @@
 Current verification gaps and dated resolution history. Entries marked resolved
 are historical evidence, not open implementation tasks.
 
+## Browser request overrides (2026-12-23)
+
+- Resolved: Chromium's binary POST preview could break [CDP decoding](src/test/cdp.rs),
+  causing navigation timeouts or `CDP connection closed` even for unmatched
+  requests. The [loopback regression](src/test/browser_tests.rs) checks exact
+  upload bytes, a rewrite, a subsequent request and screenshot confirmation.
+
 ## Browser request overrides (2026-12-22)
 
 - Resolved: [staging owner writes](src/helpers/io.rs) retain the temporary

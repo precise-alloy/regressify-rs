@@ -912,9 +912,11 @@ Do not put secrets in rules. They are omitted from the page's hook configuration
 The destination must have a fixed origin and the **same protocol** as the
 request. A regex that matches the wrong protocol fails the scenario rather
 than sending the original request. Use narrow patterns and trusted destinations:
-**all HTTP methods and bodies are preserved, even across origins**. A POST
-can therefore send form data to the new server. Across origins Regressify
-retains standard content and browser metadata (including CORS preflight fields),
+**all HTTP methods and bodies are preserved, even across origins**. Chromium
+sends the original bytes, including binary uploads, without converting the
+body to text. A POST can therefore send form data to the new server.
+Across origins Regressify retains standard content and browser metadata
+(including CORS preflight fields),
 drops the original credentials, custom headers and referrer, then applies the
 configured headers. That filtering continues through redirects, even when the
 next URL matches no rule. Each hop uses only its own configured overrides. Chromium
