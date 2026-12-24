@@ -1354,7 +1354,9 @@ Use Cmd instead of Ctrl on macOS. Scenario selection remains scoped to the open
 suite; other selected suites are preserved. The toolbar's All button still
 includes filtered-out rows. Shortcuts in search boxes, document fields, and
 source/log editors continue to operate on their text, not the surrounding lists.
-Selection shortcuts respect active-operation locks.
+Selection shortcuts respect active-operation locks. A suite file shadowed by a
+same-named higher-priority format (for example `.json` beside `.yaml`) still
+opens for editing, but it cannot be selected for runs or bulk deletion.
 
 Right-click a Test suites row for Rename suite or Delete suite. Right-clicking a
 row that is one of several selected suites shows Delete N selected suites

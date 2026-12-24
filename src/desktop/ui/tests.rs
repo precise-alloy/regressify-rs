@@ -14085,6 +14085,63 @@ async fn suite_panel_context_bulk_delete_cleans_activity_for_the_deleted_output_
 }
 
 #[gpui_kit::test]
+async fn suite_panel_shadowed_rows_cannot_join_the_selection(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor(cx, directory.path());
+    let row = |cx: &gpui_kit::App, file: &str| {
+        view.read(cx)
+            .session
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with(file))
+            .unwrap()
+    };
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            let workspace = this.session.workspace.as_ref().unwrap();
+            workspace.create_suite("second").unwrap();
+            // Shadowed by second.tests.yaml: same suite name, but never run or deleted as "second".
+            std::fs::write(
+                workspace.root.join("visual_tests/second.tests.json"),
+                "{\"scenarios\": []}\n",
+            )
+            .unwrap();
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            this.main_tab = 2;
+        });
+        window.render_frame(cx);
+        window.click(("file", row(cx, "ui-test.tests.yaml")), cx);
+        // Neither pointer nor keyboard toggles on the shadowed row may select the YAML suite.
+        window.click_with_modifiers(("file", row(cx, "second.tests.json")), control, cx);
+        assert_eq!(view.read(cx).runs.read(cx).selected_names(), ["ui-test"]);
+        // Space toggles the focused row, which is now the shadowed file.
+        window.press("space", cx);
+        assert_eq!(view.read(cx).runs.read(cx).selected_names(), ["ui-test"]);
+        window.press("space", cx);
+        assert_eq!(view.read(cx).runs.read(cx).selected_names(), ["ui-test"]);
+        window.render_frame(cx);
+        window.right_click(("suite-row", row(cx, "ui-test.tests.yaml")), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, _| {
+        assert_eq!(
+            window.within("popup-menu").find(1_usize).label(),
+            Some("Delete suite")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn suite_panel_f2_targets_focused_results_row_and_ignores_search(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let (handle, view) = editor(cx, directory.path());

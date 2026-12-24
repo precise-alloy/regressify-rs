@@ -206,6 +206,16 @@ impl Workbench {
         });
     }
 
+    /// The run-selection name of the catalog suite at exactly `path`, or `None` for files the
+    /// catalog does not run, such as one shadowed by a same-named higher-priority format.
+    fn catalog_suite_name(&self, path: &std::path::Path) -> Option<String> {
+        self.session
+            .suites
+            .iter()
+            .find(|suite| suite.entry.path == path)
+            .map(|suite| suite.name.clone())
+    }
+
     fn move_suite_list(
         &mut self,
         action: &lists::MoveListSelection,
@@ -229,8 +239,7 @@ impl Workbench {
             return;
         };
         if !action.focus_only()
-            && let Some(entry) = self.session.entries.iter().find(|entry| entry.path == path)
-            && let Some(name) = entry.suite_name()
+            && let Some(name) = self.catalog_suite_name(&path)
         {
             self.runs.update(cx, |panel, cx| {
                 panel.select_suite(&name, names, action.modifiers(), cx);
@@ -266,7 +275,7 @@ impl Workbench {
         };
         self.suite_list.focus_item(path, window, cx);
         if toggle {
-            if let Some(name) = entry.suite_name() {
+            if let Some(name) = self.catalog_suite_name(&entry.path) {
                 self.runs.update(cx, |panel, cx| {
                     panel.select_suite(
                         &name,
@@ -738,7 +747,11 @@ impl Workbench {
                 .map(|suite| suite.name.clone())
                 .or_else(|| entry.suite_name())
                 .unwrap_or_default();
-            let selected = runs.selected(&name);
+            // Selection is keyed by suite name, so only the catalog's exact entry may join it;
+            // a shadowed file sharing the stem would otherwise select (and bulk-delete) the
+            // winning suite instead.
+            let catalog_name = suite.map(|suite| suite.name.clone());
+            let selected = catalog_name.is_some() && runs.selected(&name);
             let visible = visible.clone();
             let entry = entry.clone();
             let menu_entry = entry.clone();
@@ -981,9 +994,11 @@ impl Workbench {
                             move |this, event: &gpui_kit::ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.suite_list.focus_item(entry.path.clone(), window, cx);
-                                this.runs.update(cx, |panel, cx| {
-                                    panel.select_suite(&name, &visible, event.modifiers(), cx);
-                                });
+                                if let Some(name) = &catalog_name {
+                                    this.runs.update(cx, |panel, cx| {
+                                        panel.select_suite(name, &visible, event.modifiers(), cx);
+                                    });
+                                }
                                 if this.main_tab == 2 {
                                     this.results.update(cx, |panel, cx| {
                                         panel.select_suite(&entry, window, cx);

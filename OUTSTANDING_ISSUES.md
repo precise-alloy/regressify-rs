@@ -14,6 +14,9 @@ are historical evidence, not open implementation tasks.
   confirming, refuses suites changed or reloaded meanwhile, reports unreadable
   targets per suite, and saves activity once. Known limit: any unparseable
   suite still blocks deletion because artifact ownership cannot be verified.
+- Resolved: a shadowed suite file (same stem, lower-priority format) could join
+  the name-keyed [suite selection](src/desktop/ui/navigation.rs) and put the
+  winning suite into a bulk deletion. Only exact catalog paths are selectable now.
 - Open: [bulk deletion](src/desktop/workspace.rs) verifies artifact ownership
   and stages shared report snapshots per target, so deleting N suites rescans
   the remaining suites and snapshot tree N times. Batching ownership checks
