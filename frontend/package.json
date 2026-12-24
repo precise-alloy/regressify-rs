@@ -38,7 +38,7 @@
     "parse5": "8.1.1",
     "pixelmatch": "^8.0.0",
     "pngjs": "7.0.0",
-    "postcss": "^8.5.34",
+    "postcss": "^8.5.35",
     "postcss-value-parser": "4.2.0",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
