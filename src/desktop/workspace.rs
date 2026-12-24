@@ -2266,6 +2266,65 @@ mod tests {
     }
 
     #[test]
+    fn bulk_suite_deletion_fails_closed_while_a_readable_target_is_malformed() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(directory.path()).unwrap();
+        let first = workspace.create_suite("first").unwrap();
+        let second = workspace.create_suite("second").unwrap();
+        for name in ["first", "second", "malformed"] {
+            let reference = directory
+                .path()
+                .join(format!(".regressify/{name}/bitmaps_reference/home.png"));
+            fs::create_dir_all(reference.parent().unwrap()).unwrap();
+            fs::write(reference, b"png").unwrap();
+        }
+        // Readable text that is not valid YAML still yields a snapshot, so the batch reaches
+        // the ownership scan with it instead of failing at the read.
+        let path = directory.path().join("visual_tests/malformed.tests.yaml");
+        fs::write(&path, "scenarios: [unclosed\n").unwrap();
+        let malformed = workspace
+            .open_document(Entry {
+                path: "visual_tests/malformed.tests.yaml".into(),
+                kind: DocumentKind::Suite,
+                editable: true,
+            })
+            .unwrap();
+        let targets = [first, malformed, second]
+            .into_iter()
+            .map(|open| (open.entry.clone(), Ok(open)))
+            .collect::<Vec<_>>();
+
+        let results = workspace.delete_suites_in_outputs(targets, &[]);
+
+        assert!(results.iter().all(|(_, result)| result.is_err()));
+        for (_, result) in [&results[0], &results[2]] {
+            let error = format!("{:#}", result.as_ref().unwrap_err());
+            assert!(
+                error.contains(
+                    "Cannot determine artifact ownership while 'visual_tests/malformed.tests.yaml'"
+                ),
+                "{error}"
+            );
+        }
+        for name in ["first", "second", "malformed"] {
+            assert!(
+                directory
+                    .path()
+                    .join(format!("visual_tests/{name}.tests.yaml"))
+                    .exists(),
+                "{name} suite file"
+            );
+            assert!(
+                directory
+                    .path()
+                    .join(format!(".regressify/{name}/bitmaps_reference/home.png"))
+                    .exists(),
+                "{name} artifacts"
+            );
+        }
+    }
+
+    #[test]
     fn bulk_suite_deletion_isolates_failures_and_refuses_changed_snapshots() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(directory.path()).unwrap();
