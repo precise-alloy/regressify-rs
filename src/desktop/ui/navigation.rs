@@ -1327,10 +1327,17 @@ impl Workbench {
             })
             .unwrap_or_else(|| "No suite selected".into());
         // `owner` is presentation-only (it prefers displayName); run selection, logs, and
-        // references are keyed by the suite name, so lookups must use that identity.
+        // references are keyed by the catalog suite name. Resolve it by exact path so a
+        // shadowed file sharing the stem (for example .json beside .yaml) borrows nothing.
         let suite_name = open
             .filter(|_| suite)
-            .and_then(|open| open.entry.suite_name())
+            .and_then(|open| {
+                self.session
+                    .suites
+                    .iter()
+                    .find(|catalog| catalog.entry.path == open.entry.path)
+            })
+            .map(|catalog| catalog.name.clone())
             .unwrap_or_default();
         let logged = if suite {
             runs.scenarios_with_logs(&suite_name)

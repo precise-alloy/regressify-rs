@@ -825,10 +825,20 @@ impl Workbench {
                         .role(Role::Status)
                         .aria_label(title.clone())
                         .test_support()
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .whitespace_normal()
-                        .child(labels.clone()),
+                        .child(
+                            // Named separately so screen readers can verify every target,
+                            // including suites hidden by the current search. No role of its
+                            // own: nesting a second status region can double or drop
+                            // announcements.
+                            div()
+                                .id("remove-targets")
+                                .aria_label(labels.clone())
+                                .test_support()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .whitespace_normal()
+                                .child(labels.clone()),
+                        ),
                 )
                 .child("Reference images, test runs, and local reports for these suites will also be deleted.")
                 .footer(
@@ -905,14 +915,19 @@ impl Workbench {
                 let mut removed_paths = Vec::new();
                 for (entry, result) in results {
                     match result {
-                        Ok(()) => {
+                        Ok(output_id) => {
                             deleted_open |= open_path.as_ref() == Some(&entry.path);
                             removed_paths.push(entry.path.clone());
+                            // The file's ID may have changed since the catalog loaded; clean
+                            // activity for the output whose artifacts were actually removed.
                             removed_suites.extend(
                                 prior_suites
                                     .iter()
                                     .find(|suite| suite.entry.path == entry.path)
-                                    .map(|old| runs::SuiteChange { old, new: None }),
+                                    .map(|suite| crate::desktop::workspace::SuiteSummary {
+                                        output_id,
+                                        ..suite.clone()
+                                    }),
                             );
                         }
                         Err(error) => failures.push(format!("{}: {error:#}", entry.label())),
@@ -934,8 +949,12 @@ impl Workbench {
                 // remap starts an activity save, and catalog updates are skipped while it runs.
                 this.sync_suites(cx);
                 if !removed_suites.is_empty() {
+                    let changes = removed_suites
+                        .iter()
+                        .map(|old| runs::SuiteChange { old, new: None })
+                        .collect::<Vec<_>>();
                     this.runs
-                        .update(cx, |panel, cx| panel.suites_changed(&removed_suites, cx));
+                        .update(cx, |panel, cx| panel.suites_changed(&changes, cx));
                 }
                 match refreshed_entries {
                     Ok(entries) => this.session.entries = entries,

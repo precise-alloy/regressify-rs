@@ -909,10 +909,16 @@ impl Workspace {
     }
 
     pub fn delete_suite(&self, open: &OpenDocument) -> Result<()> {
-        self.delete_suite_in_outputs(open, &[])
+        self.delete_suite_in_outputs(open, &[]).map(|_| ())
     }
 
-    pub fn delete_suite_in_outputs(&self, open: &OpenDocument, outputs: &[PathBuf]) -> Result<()> {
+    /// Returns the output ID whose artifacts were removed. It comes from the snapshot, not
+    /// the catalog, so callers clean activity for the ID that was actually deleted.
+    pub fn delete_suite_in_outputs(
+        &self,
+        open: &OpenDocument,
+        outputs: &[PathBuf],
+    ) -> Result<String> {
         ensure!(
             open.entry.kind == DocumentKind::Suite,
             "Only test suite files can be deleted here"
@@ -929,8 +935,10 @@ impl Workspace {
             None,
             None,
         )?;
-        update
-            .commit(|| fs::remove_file(self.check_unchanged(open)?).context("Cannot delete suite"))
+        update.commit(|| {
+            fs::remove_file(self.check_unchanged(open)?).context("Cannot delete suite")
+        })?;
+        Ok(old_id)
     }
 
     /// Deletes each suite independently: a conflict or invalid suite fails only its own
@@ -944,7 +952,7 @@ impl Workspace {
         &self,
         targets: Vec<(Entry, Result<OpenDocument>)>,
         outputs: &[PathBuf],
-    ) -> Vec<(Entry, Result<()>)> {
+    ) -> Vec<(Entry, Result<String>)> {
         // A target whose snapshot could not be read keeps its error and is not deleted.
         targets
             .into_iter()
@@ -1000,11 +1008,16 @@ impl Workspace {
             .into_iter()
             .filter(|entry| entry.kind == DocumentKind::Suite && entry.path != open.entry.path)
         {
-            let other = self.open_document(entry.clone())?;
-            let value = other
-                .document
-                .value()
-                .context("Cannot determine artifact ownership while another suite is invalid")?;
+            // Name the blocking file: a present suite that cannot be read or parsed refuses
+            // every rename/delete, unlike a missing target that only fails its own deletion.
+            let blocked = || {
+                format!(
+                    "Cannot determine artifact ownership while '{}' is unreadable or invalid",
+                    entry.path.display().to_string().replace('\\', "/")
+                )
+            };
+            let other = self.open_document(entry.clone()).with_context(blocked)?;
+            let value = other.document.value().with_context(blocked)?;
             let other_id = value["id"]
                 .as_str()
                 .map(str::to_owned)
@@ -2188,6 +2201,68 @@ mod tests {
         assert!(workspace.rename_suite(&mut copy, "original").is_err());
         workspace.delete_suite(&copy).unwrap();
         assert_eq!(workspace.entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bulk_suite_deletion_fails_closed_while_a_target_cannot_be_parsed() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(directory.path()).unwrap();
+        let first = workspace.create_suite("first").unwrap();
+        let second = workspace.create_suite("second").unwrap();
+        for name in ["first", "second", "broken"] {
+            let reference = directory
+                .path()
+                .join(format!(".regressify/{name}/bitmaps_reference/home.png"));
+            fs::create_dir_all(reference.parent().unwrap()).unwrap();
+            fs::write(reference, b"png").unwrap();
+        }
+        // A present but unreadable target cannot be checked for artifact ownership, so the
+        // readable peers are refused too instead of risking another suite's artifacts.
+        let broken = Entry {
+            path: "visual_tests/broken.tests.yaml".into(),
+            kind: DocumentKind::Suite,
+            editable: true,
+        };
+        fs::write(
+            workspace.resolve(&broken.path).unwrap(),
+            [0xff, 0xfe, b'\n'],
+        )
+        .unwrap();
+        let read_error = workspace.open_document(broken.clone()).unwrap_err();
+        let targets = vec![
+            (first.entry.clone(), Ok(first)),
+            (broken, Err(read_error)),
+            (second.entry.clone(), Ok(second)),
+        ];
+
+        let results = workspace.delete_suites_in_outputs(targets, &[]);
+
+        assert!(results.iter().all(|(_, result)| result.is_err()));
+        for (_, result) in [&results[0], &results[2]] {
+            assert!(
+                format!("{:#}", result.as_ref().unwrap_err()).contains(
+                    "Cannot determine artifact ownership while 'visual_tests/broken.tests.yaml'"
+                ),
+                "{:#}",
+                result.as_ref().unwrap_err()
+            );
+        }
+        for name in ["first", "second", "broken"] {
+            assert!(
+                directory
+                    .path()
+                    .join(format!("visual_tests/{name}.tests.yaml"))
+                    .exists(),
+                "{name} suite file"
+            );
+            assert!(
+                directory
+                    .path()
+                    .join(format!(".regressify/{name}/bitmaps_reference/home.png"))
+                    .exists(),
+                "{name} artifacts"
+            );
+        }
     }
 
     #[test]

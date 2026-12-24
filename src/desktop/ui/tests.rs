@@ -7124,6 +7124,58 @@ async fn navigator_scenario_selection_uses_suite_identity_not_display_name(
 }
 
 #[gpui_kit::test]
+async fn navigator_scenarios_of_a_shadowed_file_do_not_borrow_the_active_suite(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor_with_reference(cx, directory.path()).await;
+    // ui-test.tests.yaml wins discovery, so this file shares the stem but is never run.
+    let shadow = directory.path().join("visual_tests/ui-test.tests.json");
+    std::fs::write(
+        &shadow,
+        r#"{"displayName": "Shadow copy", "scenarios": [{"label": "Home", "url": "https://example.com"}]}"#,
+    )
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            let entry = this
+                .session
+                .entries
+                .iter()
+                .find(|entry| entry.path.ends_with("ui-test.tests.json"))
+                .cloned()
+                .unwrap();
+            this.open_location(entry, Selection::Root, window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        let this = view.read(cx);
+        !this.busy
+            && this
+                .session
+                .open
+                .as_ref()
+                .is_some_and(|open| open.entry.path.ends_with("ui-test.tests.json"))
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("scenario-suite").label(), Some("Shadow copy"));
+        assert!(view.read(cx).runs.read(cx).has_reference("ui-test"));
+        // The shadowed file has no catalog identity, so it shows none of the active suite's
+        // references, logs, or selection.
+        assert_eq!(
+            window.find(("sidebar-scenario-test", 0_usize)).disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn navigator_scenario_selection_supports_modifiers_filters_and_empty_space(
     cx: &mut TestAppContext,
 ) {
@@ -13551,6 +13603,11 @@ async fn suite_panel_context_delete_targets_selected_suites_in_bulk(cx: &mut Tes
             window.find("remove-target").label(),
             Some("Delete 2 suites and their data?")
         );
+        // Screen readers must be able to verify every target, not just the count.
+        assert_eq!(
+            window.find("remove-targets").label(),
+            Some("visual_tests/second.tests.yaml\nvisual_tests/ui-test.tests.yaml")
+        );
         window.click("remove-confirm", cx);
     })
     .unwrap();
@@ -13916,6 +13973,115 @@ async fn suite_panel_context_bulk_delete_removes_saved_activity_for_every_suite(
         );
     }
     cx.update(|cx| assert_eq!(view.read(cx).runs.read(cx).manager.persistence_error, None));
+}
+
+#[gpui_kit::test]
+async fn suite_panel_context_bulk_delete_cleans_activity_for_the_deleted_output_id(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        desktop::runner::{RunCommand, RunOptions, RunOutcome, RunRequest},
+        progress::{Event, Record},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = editor(cx, directory.path());
+    let history = directory.path().join("saved-activity.json");
+    let index_of = |cx: &gpui_kit::App, name: &str| {
+        view.read(cx)
+            .session
+            .entries
+            .iter()
+            .position(|entry| entry.suite_name().as_deref() == Some(name))
+            .unwrap()
+    };
+    let control = gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |this, cx| {
+            let workspace = this.session.workspace.as_ref().unwrap();
+            workspace.create_suite("second").unwrap();
+            let root = workspace.root.clone();
+            this.session.refresh().unwrap();
+            this.sync_suites(cx);
+            this.main_tab = 2;
+            this.runs.update(cx, |panel, _| {
+                panel.manager.set_storage_path(history.clone());
+                panel.manager.request = Some(RunRequest {
+                    root,
+                    command: RunCommand::Compare,
+                    options: RunOptions {
+                        suites: vec!["ui-test".into(), "second".into()],
+                        ..Default::default()
+                    },
+                });
+                for suite in ["ui-test", "second", "renamed-id"] {
+                    panel.manager.progress.apply(Record {
+                        version: 1,
+                        elapsed_ms: 1,
+                        event: Event::Compared {
+                            suite_id: suite.into(),
+                            capture: "home__FINAL".into(),
+                            label: "Home".into(),
+                            scenario_id: Some("home".into()),
+                            passed: true,
+                            error: None,
+                        },
+                    });
+                }
+                panel.manager.progress.end(false, None);
+                panel.manager.outcome = Some(RunOutcome::Completed);
+            });
+        });
+        window.render_frame(cx);
+        window.click(("file", index_of(cx, "ui-test")), cx);
+        window.click_with_modifiers(("file", index_of(cx, "second")), control, cx);
+        window.right_click(("suite-row", index_of(cx, "second")), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    // The catalog still says "second", but the file now owns another output ID when the
+    // confirmation reads it; deletion removes that ID's artifacts, so only it loses activity.
+    let second = directory.path().join("visual_tests/second.tests.yaml");
+    let source = std::fs::read_to_string(&second).unwrap();
+    std::fs::write(&second, format!("id: renamed-id\n{source}")).unwrap();
+    for id in ["second", "renamed-id"] {
+        let reference = directory
+            .path()
+            .join(format!(".regressify/{id}/bitmaps_reference/home.png"));
+        std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
+        std::fs::write(reference, b"png").unwrap();
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.within("popup-menu").click(1_usize, cx)
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+        window.try_find("remove-confirm").is_some()
+    })
+    .await;
+    settle_dialog(cx, handle).await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("remove-confirm", cx)
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        let this = view.read(cx);
+        !this.busy && !this.runs.read(cx).running() && this.status == "2 suites deleted"
+    })
+    .await;
+    assert!(!directory.path().join(".regressify/renamed-id").exists());
+    assert!(directory.path().join(".regressify/second").exists());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&history).unwrap()).unwrap();
+    let suites = &saved["progress"]["suites"];
+    assert!(suites.get("ui-test").is_none(), "{suites}");
+    assert!(suites.get("renamed-id").is_none(), "{suites}");
+    assert!(suites.get("second").is_some(), "{suites}");
 }
 
 #[gpui_kit::test]
