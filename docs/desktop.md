@@ -1362,9 +1362,11 @@ instead: one confirmation lists every selected suite, including rows hidden by
 search, and each is deleted independently, so a conflict or invalid suite is
 reported in the status while the others are still deleted. Suites are read
 before the confirmation opens; one changed or removed on disk while it is shown
-is kept and reported instead of deleted. If any suite in the workspace cannot
-be parsed, including one of the targets, Regressify cannot verify which suite
-owns each artifact, so deletions are refused until that file is fixed. With that panel
+is kept and reported instead of deleted. A target removed from disk fails
+only itself, but if any suite file in the workspace exists and cannot be read
+or parsed, including one of the targets, Regressify cannot verify which suite
+owns each artifact, so every deletion is refused and the status names that
+file until it is fixed. With that panel
 focused, F2 renames the focused suite and Delete opens its deletion confirmation.
 These keyboard commands and Rename target one row, including in Results; they do
 not intercept keys in text inputs. Active runs block every operation.
